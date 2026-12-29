@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::AudioCodec;
 use crate::constants::CONFIG_SCHEMA_VERSION;
 use crate::error::MambaError;
 use crate::ipc::FivemAudioMode;
@@ -139,6 +140,9 @@ impl Default for ReplayConfig {
 pub struct AudioConfig {
     /// Modo del grupo inteligente de FiveM (`unified` o `pro_split`).
     pub fivem_mode: FivemAudioMode,
+    /// Codec de audio para pistas del contenedor `fMP4` (`aac_lc` u `opus`).
+    #[serde(default)]
+    pub codec: AudioCodec,
     /// Bitrate por pista de audio AAC/Opus en kbps.
     pub track_bitrate_kbps: BitrateKbps,
     /// Cantidad de pistas activas (`1..=6`, Track 1 siempre es Master Mix).
@@ -151,6 +155,7 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             fivem_mode: FivemAudioMode::ProSplit,
+            codec: AudioCodec::AacLc,
             track_bitrate_kbps: BitrateKbps(192),
             active_tracks: 4,
             mic_rnnoise_enabled: true,

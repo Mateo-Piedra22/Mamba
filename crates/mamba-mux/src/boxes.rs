@@ -1,13 +1,19 @@
-//! Serialización ISO-BMFF (ISO/IEC 14496-12 / 14496-15) para **Fragmented MP4 (`fMP4`)**.
+//! Serialización ISO-BMFF (ISO/IEC 14496-12 / 14496-15 / 14496-3 / Opus-ISOBMFF)
+//! para **Fragmented MP4 (`fMP4`)** con video y hasta 6 pistas de audio simultáneas.
 //!
 //! Genera:
-//! - Segmento de inicialización (`ftyp` + `moov` con `mvhd`, `trak`, `stsd`, `mvex/trex`).
-//! - Fragmentos independientes (`moof` + `mdat`) con `tfdt` de 64 bits exacto en escala `90_000 Hz`.
+//! - Segmento de inicialización (`ftyp` + `moov` con `mvhd`, `trak` de video + `trak` de audio
+//!   AAC-LC `mp4a`/`esds` u `Opus`/`dOps`, y `mvex/trex`).
+//! - Fragmentos independientes (`moof` + `mdat`) multi-`traf` con `tfdt` de 64 bits exacto
+//!   (`90_000 Hz` para video, `48_000 Hz` para audio).
 
+use mamba_common::audio::{
+    AudioCodec, AudioTrackConfig, aac_lc_48k_stereo_specific_config, opus_48k_stereo_dops_config,
+};
 use mamba_common::config::VideoCodec;
-use mamba_common::constants::HNS_PER_SECOND;
+use mamba_common::constants::{AUDIO_SAMPLE_RATE_HZ, HNS_PER_SECOND};
 use mamba_common::error::MambaError;
-use mamba_common::types::Hns;
+use mamba_common::types::{Hns, TrackIndex};
 
 use crate::nal::{CodecInitData, construir_av1c, construir_avcc, construir_hvcc};
 
@@ -17,38 +23,66 @@ use crate::nal::{CodecInitData, construir_av1c, construir_avcc, construir_hvcc};
 /// eliminando cualquier error acumulado de redondeo en sesiones de varias horas.
 pub const VIDEO_TIMESCALE: u32 = 90_000;
 
+/// Escala de tiempo estándar de las pistas de audio (`48_000 Hz`).
+pub const AUDIO_TIMESCALE: u32 = AUDIO_SAMPLE_RATE_HZ;
+
 /// Identificador de la pista de video principal dentro del contenedor `fMP4`.
 pub const VIDEO_TRACK_ID: u32 = 1;
 
-/// Bandera de muestra sync (IDR / Keyframe) según ISO/IEC 14496-12 `trun`.
+/// Bandera de muestra sync (IDR / Keyframe o frame de audio independiente) según `trun`.
 pub const SAMPLE_FLAG_KEYFRAME: u32 = 0x0200_0000;
 
 /// Bandera de muestra no-sync (P/B frame dependiente) según ISO/IEC 14496-12 `trun`.
 pub const SAMPLE_FLAG_NON_KEYFRAME: u32 = 0x0101_0000;
 
-/// Muestra de video lista para empaquetarse en un fragmento `moof` + `mdat`.
+/// Convierte un [`TrackIndex`] lógico (`1..=6`) al `track_ID` MP4 correspondiente (`2..=7`).
+///
+/// El `track_ID = 1` está reservado para el video principal; así Track 1 (`Master Mix`)
+/// siempre ocupa el `track_ID = 2` (primera pista de audio) y Tracks 2..6 ocupan `3..=7`.
+#[must_use]
+pub const fn mp4_track_id_para_audio(track: TrackIndex) -> u32 {
+    VIDEO_TRACK_ID + (track.raw() as u32)
+}
+
+/// Muestra de video o audio lista para empaquetarse en un fragmento `moof` + `mdat`.
 #[derive(Debug, Clone)]
 pub struct FragmentSample {
-    /// Duración de la muestra en ticks de [`VIDEO_TIMESCALE`] (`90_000 Hz`).
+    /// Duración de la muestra en ticks del timescale de su pista.
     pub duration_ticks: u32,
-    /// Desplazamiento de composición (`PTS - DTS`) en ticks de `90_000 Hz`.
+    /// Desplazamiento de composición (`PTS - DTS`) en ticks (siempre `0` en audio).
     pub cts_offset_ticks: i32,
-    /// Marca si esta muestra es un Keyframe IDR.
+    /// Marca si esta muestra es un punto de sincronización (IDR en video o paquete de audio).
     pub is_keyframe: bool,
-    /// Payload ya normalizado al formato nativo `mdat` (length-prefixed en AVC/HEVC, OBU en AV1).
+    /// Payload ya normalizado al formato nativo `mdat`.
     pub payload: Vec<u8>,
+}
+
+/// Conjunto de muestras pertenecientes a una pista (`traf`) dentro de un fragmento `fMP4`.
+#[derive(Debug, Clone)]
+pub struct TrackFragmentData<'a> {
+    /// `track_ID` MP4 (`1` para video, `2..=7` para audio Track 1..6).
+    pub track_id: u32,
+    /// Tiempo base de decodificación (`tfdt`) en ticks de la pista.
+    pub base_decode_time_ticks: u64,
+    /// Muestras secuenciales de esta pista dentro del fragmento.
+    pub samples: &'a [FragmentSample],
+}
+
+/// Convierte un timestamp exacto [`Hns`] (`100 ns`) a ticks enteros para cualquier escala de tiempo.
+#[must_use]
+pub fn hns_a_ticks_con_escala(hns: Hns, timescale: u32) -> u64 {
+    if hns.raw() <= 0 || timescale == 0 {
+        return 0;
+    }
+    let numerador = i128::from(hns.raw()) * i128::from(timescale) + i128::from(HNS_PER_SECOND / 2);
+    let ticks = numerador / i128::from(HNS_PER_SECOND);
+    u64::try_from(ticks).unwrap_or(u64::MAX)
 }
 
 /// Convierte un timestamp exacto [`Hns`] (`100 ns`) a ticks enteros de [`VIDEO_TIMESCALE`].
 #[must_use]
 pub fn hns_a_ticks(hns: Hns) -> u64 {
-    if hns.raw() <= 0 {
-        return 0;
-    }
-    let numerador =
-        i128::from(hns.raw()) * i128::from(VIDEO_TIMESCALE) + i128::from(HNS_PER_SECOND / 2);
-    let ticks = numerador / i128::from(HNS_PER_SECOND);
-    u64::try_from(ticks).unwrap_or(u64::MAX)
+    hns_a_ticks_con_escala(hns, VIDEO_TIMESCALE)
 }
 
 /// Convierte una duración en [`Hns`] a ticks de `u32` (mínimo 1 tick si > 0).
@@ -61,7 +95,7 @@ pub fn hns_duracion_a_ticks_u32(duracion: Hns, default_fps: u32) -> u32 {
     u32::try_from(ticks.max(1)).unwrap_or(u32::MAX)
 }
 
-/// Construye el segmento de inicialización completo (`ftyp` + `moov`).
+/// Construye el segmento de inicialización completo (`ftyp` + `moov`) solo con video (retrocompatible M1).
 pub fn construir_segmento_inicial(
     width: u32,
     height: u32,
@@ -70,49 +104,97 @@ pub fn construir_segmento_inicial(
     init_data: &CodecInitData,
     is_hdr: bool,
 ) -> Result<Vec<u8>, MambaError> {
-    let mut out = Vec::with_capacity(1024);
+    construir_segmento_inicial_multipista(width, height, fps, codec, init_data, is_hdr, &[])
+}
+
+/// Construye el segmento de inicialización completo (`ftyp` + `moov`) con video y 0..=6 pistas de audio.
+pub fn construir_segmento_inicial_multipista(
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: VideoCodec,
+    init_data: &CodecInitData,
+    is_hdr: bool,
+    audio_tracks: &[AudioTrackConfig],
+) -> Result<Vec<u8>, MambaError> {
+    for track in audio_tracks {
+        track.validar()?;
+    }
+    let mut out = Vec::with_capacity(1024 + audio_tracks.len() * 512);
     escribir_ftyp(&mut out, codec);
-    escribir_moov(&mut out, width, height, fps, init_data, is_hdr)?;
+    escribir_moov(
+        &mut out,
+        width,
+        height,
+        fps,
+        init_data,
+        is_hdr,
+        audio_tracks,
+    )?;
     Ok(out)
 }
 
-/// Construye un fragmento independiente crash-safe (`moof` + `mdat`).
+/// Construye un fragmento independiente crash-safe (`moof` + `mdat`) de una sola pista de video.
 pub fn construir_fragmento(
     sequence_number: u32,
     base_decode_time_ticks: u64,
     samples: &[FragmentSample],
 ) -> Result<Vec<u8>, MambaError> {
-    if samples.is_empty() {
+    let track = TrackFragmentData {
+        track_id: VIDEO_TRACK_ID,
+        base_decode_time_ticks,
+        samples,
+    };
+    construir_fragmento_multipista(sequence_number, &[track])
+}
+
+/// Construye un fragmento independiente crash-safe (`moof` + `mdat`) con múltiples pistas (`traf`).
+///
+/// Cada `traf` apunta al desplazamiento exacto de sus muestras dentro del `mdat` contiguo,
+/// permitiendo multiplexar video y hasta 6 pistas de audio en un único flush atómico `<= 2 s`.
+pub fn construir_fragmento_multipista(
+    sequence_number: u32,
+    tracks: &[TrackFragmentData<'_>],
+) -> Result<Vec<u8>, MambaError> {
+    let pistas_activas: Vec<&TrackFragmentData<'_>> =
+        tracks.iter().filter(|t| !t.samples.is_empty()).collect();
+    if pistas_activas.is_empty() {
         return Err(MambaError::Muxer {
             detalle: "no se puede construir un fragmento fMP4 sin muestras".to_owned(),
         });
     }
 
-    let tiene_cts = samples.iter().any(|s| s.cts_offset_ticks != 0);
-    let mdat_payload_len: usize = samples.iter().map(|s| s.payload.len()).sum();
+    let zero_offsets = vec![0i32; pistas_activas.len()];
+    let moof_tam =
+        construir_moof_multipista(sequence_number, &pistas_activas, &zero_offsets)?.len();
 
-    // Primer pase de `moof` con data_offset = 0 para calcular su tamaño exacto
-    let moof_tam = construir_moof(
-        sequence_number,
-        base_decode_time_ticks,
-        samples,
-        tiene_cts,
-        0,
-    )?
-    .len();
-
-    let data_offset = i32::try_from(moof_tam + 8).map_err(|_| MambaError::Muxer {
-        detalle: "tamaño de box moof excede i32".to_owned(),
+    let mut offsets = Vec::with_capacity(pistas_activas.len());
+    let mut cursor_mdat = moof_tam.checked_add(8).ok_or_else(|| MambaError::Muxer {
+        detalle: "tamaño de box moof excede usize".to_owned(),
     })?;
+    let mut mdat_payload_len = 0usize;
 
-    let moof = construir_moof(
-        sequence_number,
-        base_decode_time_ticks,
-        samples,
-        tiene_cts,
-        data_offset,
-    )?;
+    for pista in &pistas_activas {
+        let offset_i32 = i32::try_from(cursor_mdat).map_err(|_| MambaError::Muxer {
+            detalle: "data_offset de traf excede i32".to_owned(),
+        })?;
+        offsets.push(offset_i32);
 
+        let bytes_pista: usize = pista.samples.iter().map(|s| s.payload.len()).sum();
+        cursor_mdat = cursor_mdat
+            .checked_add(bytes_pista)
+            .ok_or_else(|| MambaError::Muxer {
+                detalle: "tamaño acumulado de mdat excede usize".to_owned(),
+            })?;
+        mdat_payload_len =
+            mdat_payload_len
+                .checked_add(bytes_pista)
+                .ok_or_else(|| MambaError::Muxer {
+                    detalle: "tamaño total de mdat excede usize".to_owned(),
+                })?;
+    }
+
+    let moof = construir_moof_multipista(sequence_number, &pistas_activas, &offsets)?;
     let mdat_total = mdat_payload_len
         .checked_add(8)
         .and_then(|v| u32::try_from(v).ok())
@@ -124,16 +206,18 @@ pub fn construir_fragmento(
     out.extend_from_slice(&moof);
     out.extend_from_slice(&mdat_total.to_be_bytes());
     out.extend_from_slice(b"mdat");
-    for sample in samples {
-        out.extend_from_slice(&sample.payload);
+    for pista in &pistas_activas {
+        for sample in pista.samples {
+            out.extend_from_slice(&sample.payload);
+        }
     }
     Ok(out)
 }
 
 fn escribir_ftyp(dst: &mut Vec<u8>, codec: VideoCodec) {
     let mut body = Vec::with_capacity(28);
-    body.extend_from_slice(b"isom"); // major_brand
-    body.extend_from_slice(&0x0000_0200u32.to_be_bytes()); // minor_version
+    body.extend_from_slice(b"isom");
+    body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
     body.extend_from_slice(b"isom");
     body.extend_from_slice(b"iso5");
     body.extend_from_slice(b"iso6");
@@ -154,31 +238,41 @@ fn escribir_moov(
     fps: u32,
     init_data: &CodecInitData,
     is_hdr: bool,
+    audio_tracks: &[AudioTrackConfig],
 ) -> Result<(), MambaError> {
-    let mut moov_body = Vec::with_capacity(768);
-    escribir_mvhd(&mut moov_body);
-    escribir_trak(&mut moov_body, width, height, init_data, is_hdr)?;
-    escribir_mvex(&mut moov_body, fps);
+    let max_track_id = audio_tracks
+        .iter()
+        .map(|t| mp4_track_id_para_audio(t.track))
+        .max()
+        .unwrap_or(VIDEO_TRACK_ID);
+
+    let mut moov_body = Vec::with_capacity(768 + audio_tracks.len() * 448);
+    escribir_mvhd(&mut moov_body, max_track_id + 1);
+    escribir_trak_video(&mut moov_body, width, height, init_data, is_hdr)?;
+    for audio in audio_tracks {
+        escribir_trak_audio(&mut moov_body, audio)?;
+    }
+    escribir_mvex(&mut moov_body, fps, audio_tracks);
     escribir_box(dst, b"moov", &moov_body);
     Ok(())
 }
 
-fn escribir_mvhd(dst: &mut Vec<u8>) {
+fn escribir_mvhd(dst: &mut Vec<u8>, next_track_id: u32) {
     let mut body = Vec::with_capacity(108);
-    body.extend_from_slice(&0u64.to_be_bytes()); // creation_time
-    body.extend_from_slice(&0u64.to_be_bytes()); // modification_time
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&VIDEO_TIMESCALE.to_be_bytes());
-    body.extend_from_slice(&0u64.to_be_bytes()); // duration (0 = fragmentado)
-    body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
-    body.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
-    body.extend_from_slice(&[0u8; 10]); // reserved
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    body.extend_from_slice(&0x0100u16.to_be_bytes());
+    body.extend_from_slice(&[0u8; 10]);
     escribir_matriz_identidad(&mut body);
-    body.extend_from_slice(&[0u8; 24]); // pre_defined
-    body.extend_from_slice(&(VIDEO_TRACK_ID + 1).to_be_bytes()); // next_track_ID
+    body.extend_from_slice(&[0u8; 24]);
+    body.extend_from_slice(&next_track_id.to_be_bytes());
     escribir_full_box(dst, b"mvhd", 1, 0, &body);
 }
 
-fn escribir_trak(
+fn escribir_trak_video(
     dst: &mut Vec<u8>,
     width: u32,
     height: u32,
@@ -186,32 +280,31 @@ fn escribir_trak(
     is_hdr: bool,
 ) -> Result<(), MambaError> {
     let mut trak_body = Vec::with_capacity(512);
-    escribir_tkhd(&mut trak_body, width, height);
-    escribir_mdia(&mut trak_body, width, height, init_data, is_hdr)?;
+    escribir_tkhd_video(&mut trak_body, width, height);
+    escribir_mdia_video(&mut trak_body, width, height, init_data, is_hdr)?;
     escribir_box(dst, b"trak", &trak_body);
     Ok(())
 }
 
-fn escribir_tkhd(dst: &mut Vec<u8>, width: u32, height: u32) {
+fn escribir_tkhd_video(dst: &mut Vec<u8>, width: u32, height: u32) {
     let mut body = Vec::with_capacity(96);
-    body.extend_from_slice(&0u64.to_be_bytes()); // creation_time
-    body.extend_from_slice(&0u64.to_be_bytes()); // modification_time
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&VIDEO_TRACK_ID.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    body.extend_from_slice(&0u64.to_be_bytes()); // duration
-    body.extend_from_slice(&[0u8; 8]); // reserved
-    body.extend_from_slice(&0i16.to_be_bytes()); // layer
-    body.extend_from_slice(&0i16.to_be_bytes()); // alternate_group
-    body.extend_from_slice(&0i16.to_be_bytes()); // volume (video = 0)
-    body.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&[0u8; 8]);
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
     escribir_matriz_identidad(&mut body);
-    body.extend_from_slice(&(width << 16).to_be_bytes()); // fixed 16.16
-    body.extend_from_slice(&(height << 16).to_be_bytes()); // fixed 16.16
-    // flags: 0x000003 = track_enabled | track_in_movie
+    body.extend_from_slice(&(width << 16).to_be_bytes());
+    body.extend_from_slice(&(height << 16).to_be_bytes());
     escribir_full_box(dst, b"tkhd", 1, 0x0000_0003, &body);
 }
 
-fn escribir_mdia(
+fn escribir_mdia_video(
     dst: &mut Vec<u8>,
     width: u32,
     height: u32,
@@ -219,45 +312,84 @@ fn escribir_mdia(
     is_hdr: bool,
 ) -> Result<(), MambaError> {
     let mut mdia_body = Vec::with_capacity(384);
-
-    // mdhd (version 1)
-    let mut mdhd = Vec::with_capacity(32);
-    mdhd.extend_from_slice(&0u64.to_be_bytes()); // creation_time
-    mdhd.extend_from_slice(&0u64.to_be_bytes()); // modification_time
-    mdhd.extend_from_slice(&VIDEO_TIMESCALE.to_be_bytes());
-    mdhd.extend_from_slice(&0u64.to_be_bytes()); // duration
-    mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // language = "und"
-    mdhd.extend_from_slice(&0u16.to_be_bytes());
-    escribir_full_box(&mut mdia_body, b"mdhd", 1, 0, &mdhd);
-
-    // hdlr
-    let mut hdlr = Vec::with_capacity(36);
-    hdlr.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
-    hdlr.extend_from_slice(b"vide");
-    hdlr.extend_from_slice(&[0u8; 12]); // reserved
-    hdlr.extend_from_slice(b"Mamba Video\0");
-    escribir_full_box(&mut mdia_body, b"hdlr", 0, 0, &hdlr);
-
-    // minf
-    escribir_minf(&mut mdia_body, width, height, init_data, is_hdr)?;
+    escribir_mdhd(&mut mdia_body, VIDEO_TIMESCALE);
+    escribir_hdlr(&mut mdia_body, b"vide", "Mamba Video");
+    escribir_minf_video(&mut mdia_body, width, height, init_data, is_hdr)?;
     escribir_box(dst, b"mdia", &mdia_body);
     Ok(())
 }
 
-fn escribir_minf(
-    dst: &mut Vec<u8>,
-    width: u32,
-    height: u32,
-    init_data: &CodecInitData,
-    is_hdr: bool,
-) -> Result<(), MambaError> {
-    let mut minf_body = Vec::with_capacity(300);
+fn escribir_trak_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<(), MambaError> {
+    let track_id = mp4_track_id_para_audio(audio.track);
+    let mut trak_body = Vec::with_capacity(448);
 
-    // vmhd
-    let vmhd = [0u8; 8];
-    escribir_full_box(&mut minf_body, b"vmhd", 0, 1, &vmhd);
+    // Track 1 (Master Mix) habilitado por defecto (track_enabled | track_in_movie);
+    // Tracks 2..6 quedan en el mismo alternate_group como stems seleccionables.
+    let flags = if audio.track.is_master() {
+        0x0000_0003
+    } else {
+        0x0000_0002
+    };
+    escribir_tkhd_audio(&mut trak_body, track_id, flags);
+    escribir_mdia_audio(&mut trak_body, audio)?;
+    escribir_box(dst, b"trak", &trak_body);
+    Ok(())
+}
 
-    // dinf -> dref -> url
+fn escribir_tkhd_audio(dst: &mut Vec<u8>, track_id: u32, flags: u32) {
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&track_id.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&[0u8; 8]);
+    body.extend_from_slice(&0i16.to_be_bytes()); // layer
+    body.extend_from_slice(&1i16.to_be_bytes()); // alternate_group = 1 (pistas alternativas de audio)
+    body.extend_from_slice(&0x0100i16.to_be_bytes()); // volume = 1.0 (8.8 fixed)
+    body.extend_from_slice(&0u16.to_be_bytes());
+    escribir_matriz_identidad(&mut body);
+    body.extend_from_slice(&0u32.to_be_bytes()); // width = 0
+    body.extend_from_slice(&0u32.to_be_bytes()); // height = 0
+    escribir_full_box(dst, b"tkhd", 1, flags, &body);
+}
+
+fn escribir_mdia_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<(), MambaError> {
+    let mut mdia_body = Vec::with_capacity(320);
+    escribir_mdhd(&mut mdia_body, audio.sample_rate_hz);
+    let nombre = if audio.name.trim().is_empty() {
+        format!("Track {}", audio.track.raw())
+    } else {
+        audio.name.clone()
+    };
+    escribir_hdlr(&mut mdia_body, b"soun", &nombre);
+    escribir_minf_audio(&mut mdia_body, audio)?;
+    escribir_box(dst, b"mdia", &mdia_body);
+    Ok(())
+}
+
+fn escribir_mdhd(dst: &mut Vec<u8>, timescale: u32) {
+    let mut mdhd = Vec::with_capacity(32);
+    mdhd.extend_from_slice(&0u64.to_be_bytes());
+    mdhd.extend_from_slice(&0u64.to_be_bytes());
+    mdhd.extend_from_slice(&timescale.to_be_bytes());
+    mdhd.extend_from_slice(&0u64.to_be_bytes());
+    mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // language = "und"
+    mdhd.extend_from_slice(&0u16.to_be_bytes());
+    escribir_full_box(dst, b"mdhd", 1, 0, &mdhd);
+}
+
+fn escribir_hdlr(dst: &mut Vec<u8>, handler_type: &[u8; 4], name: &str) {
+    let mut hdlr = Vec::with_capacity(24 + name.len() + 1);
+    hdlr.extend_from_slice(&0u32.to_be_bytes());
+    hdlr.extend_from_slice(handler_type);
+    hdlr.extend_from_slice(&[0u8; 12]);
+    hdlr.extend_from_slice(name.as_bytes());
+    hdlr.push(0);
+    escribir_full_box(dst, b"hdlr", 0, 0, &hdlr);
+}
+
+fn escribir_dinf(dst: &mut Vec<u8>) {
     let mut url_box = Vec::with_capacity(12);
     escribir_full_box(&mut url_box, b"url ", 0, 1, &[]);
     let mut dref_body = Vec::with_capacity(16);
@@ -265,15 +397,41 @@ fn escribir_minf(
     dref_body.extend_from_slice(&url_box);
     let mut dinf_body = Vec::with_capacity(28);
     escribir_full_box(&mut dinf_body, b"dref", 0, 0, &dref_body);
-    escribir_box(&mut minf_body, b"dinf", &dinf_body);
+    escribir_box(dst, b"dinf", &dinf_body);
+}
 
-    // stbl
-    escribir_stbl(&mut minf_body, width, height, init_data, is_hdr)?;
+fn escribir_tablas_vacias_fmp4(stbl_body: &mut Vec<u8>) {
+    escribir_full_box(stbl_body, b"stts", 0, 0, &0u32.to_be_bytes());
+    escribir_full_box(stbl_body, b"stsc", 0, 0, &0u32.to_be_bytes());
+    escribir_full_box(stbl_body, b"stsz", 0, 0, &[0u8; 8]);
+    escribir_full_box(stbl_body, b"stco", 0, 0, &0u32.to_be_bytes());
+}
+
+fn escribir_minf_video(
+    dst: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    init_data: &CodecInitData,
+    is_hdr: bool,
+) -> Result<(), MambaError> {
+    let mut minf_body = Vec::with_capacity(300);
+    escribir_full_box(&mut minf_body, b"vmhd", 0, 1, &[0u8; 8]);
+    escribir_dinf(&mut minf_body);
+    escribir_stbl_video(&mut minf_body, width, height, init_data, is_hdr)?;
     escribir_box(dst, b"minf", &minf_body);
     Ok(())
 }
 
-fn escribir_stbl(
+fn escribir_minf_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<(), MambaError> {
+    let mut minf_body = Vec::with_capacity(256);
+    escribir_full_box(&mut minf_body, b"smhd", 0, 0, &[0u8; 4]);
+    escribir_dinf(&mut minf_body);
+    escribir_stbl_audio(&mut minf_body, audio)?;
+    escribir_box(dst, b"minf", &minf_body);
+    Ok(())
+}
+
+fn escribir_stbl_video(
     dst: &mut Vec<u8>,
     width: u32,
     height: u32,
@@ -282,7 +440,6 @@ fn escribir_stbl(
 ) -> Result<(), MambaError> {
     let mut stbl_body = Vec::with_capacity(256);
 
-    // stsd
     let mut sample_entry = Vec::with_capacity(160);
     let (fourcc, config_fourcc, config_bytes): (&[u8; 4], &[u8; 4], Vec<u8>) = match init_data {
         CodecInitData::Avc { sps, pps } => (b"avc1", b"avcC", construir_avcc(sps, pps)?),
@@ -299,78 +456,184 @@ fn escribir_stbl(
         detalle: format!("alto {height} excede u16 en VisualSampleEntry"),
     })?;
 
-    sample_entry.extend_from_slice(&[0u8; 6]); // reserved
-    sample_entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    sample_entry.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
+    sample_entry.extend_from_slice(&[0u8; 6]);
+    sample_entry.extend_from_slice(&1u16.to_be_bytes());
+    sample_entry.extend_from_slice(&[0u8; 16]);
     sample_entry.extend_from_slice(&width_u16.to_be_bytes());
     sample_entry.extend_from_slice(&height_u16.to_be_bytes());
-    sample_entry.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horizresolution 72 dpi
-    sample_entry.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vertresolution 72 dpi
-    sample_entry.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    sample_entry.extend_from_slice(&1u16.to_be_bytes()); // frame_count
-    sample_entry.extend_from_slice(&[0u8; 32]); // compressorname
-    sample_entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
-    sample_entry.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined = -1
+    sample_entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    sample_entry.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    sample_entry.extend_from_slice(&0u32.to_be_bytes());
+    sample_entry.extend_from_slice(&1u16.to_be_bytes());
+    sample_entry.extend_from_slice(&[0u8; 32]);
+    sample_entry.extend_from_slice(&0x0018u16.to_be_bytes());
+    sample_entry.extend_from_slice(&(-1i16).to_be_bytes());
 
     escribir_box(&mut sample_entry, config_fourcc, &config_bytes);
 
-    // colr (nclx): Rec.709 para SDR o BT.2020/PQ para HDR10
     let mut colr = Vec::with_capacity(11);
     colr.extend_from_slice(b"nclx");
     if is_hdr {
-        colr.extend_from_slice(&9u16.to_be_bytes()); // BT.2020 primaries
-        colr.extend_from_slice(&16u16.to_be_bytes()); // SMPTE ST 2084 PQ
-        colr.extend_from_slice(&9u16.to_be_bytes()); // BT.2020 NCL matrix
+        colr.extend_from_slice(&9u16.to_be_bytes());
+        colr.extend_from_slice(&16u16.to_be_bytes());
+        colr.extend_from_slice(&9u16.to_be_bytes());
     } else {
-        colr.extend_from_slice(&1u16.to_be_bytes()); // BT.709 primaries
-        colr.extend_from_slice(&1u16.to_be_bytes()); // BT.709 transfer
-        colr.extend_from_slice(&1u16.to_be_bytes()); // BT.709 matrix
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
     }
-    colr.push(0x00); // full_range_flag = 0 (TV/limited NV12 standard)
+    colr.push(0x00);
     escribir_box(&mut sample_entry, b"colr", &colr);
 
     let mut stsd_body = Vec::with_capacity(sample_entry.len() + 12);
-    stsd_body.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
     escribir_box(&mut stsd_body, fourcc, &sample_entry);
     escribir_full_box(&mut stbl_body, b"stsd", 0, 0, &stsd_body);
 
-    // Tablas vacías obligatorias para fMP4
-    escribir_full_box(&mut stbl_body, b"stts", 0, 0, &0u32.to_be_bytes());
-    escribir_full_box(&mut stbl_body, b"stsc", 0, 0, &0u32.to_be_bytes());
-    escribir_full_box(&mut stbl_body, b"stsz", 0, 0, &[0u8; 8]);
-    escribir_full_box(&mut stbl_body, b"stco", 0, 0, &0u32.to_be_bytes());
-
+    escribir_tablas_vacias_fmp4(&mut stbl_body);
     escribir_box(dst, b"stbl", &stbl_body);
     Ok(())
 }
 
-fn escribir_mvex(dst: &mut Vec<u8>, fps: u32) {
-    let mut trex = Vec::with_capacity(20);
-    trex.extend_from_slice(&VIDEO_TRACK_ID.to_be_bytes());
-    trex.extend_from_slice(&1u32.to_be_bytes()); // default_sample_description_index
-    trex.extend_from_slice(&(VIDEO_TIMESCALE / fps.max(1)).to_be_bytes());
-    trex.extend_from_slice(&0u32.to_be_bytes()); // default_sample_size
-    trex.extend_from_slice(&SAMPLE_FLAG_NON_KEYFRAME.to_be_bytes());
+fn escribir_stbl_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<(), MambaError> {
+    let mut stbl_body = Vec::with_capacity(224);
 
-    let mut mvex_body = Vec::with_capacity(32);
-    escribir_full_box(&mut mvex_body, b"trex", 0, 0, &trex);
+    // AudioSampleEntry (ISO/IEC 14496-12)
+    let mut sample_entry = Vec::with_capacity(96);
+    sample_entry.extend_from_slice(&[0u8; 6]); // reserved
+    sample_entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    sample_entry.extend_from_slice(&[0u8; 8]); // reserved[2]
+    sample_entry.extend_from_slice(&audio.channels.to_be_bytes());
+    sample_entry.extend_from_slice(&16u16.to_be_bytes()); // samplesize = 16 bits
+    sample_entry.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+    sample_entry.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    sample_entry.extend_from_slice(&(audio.sample_rate_hz << 16).to_be_bytes()); // 16.16 fixed
+
+    let default_aac = aac_lc_48k_stereo_specific_config();
+    let default_opus = opus_48k_stereo_dops_config();
+    let fourcc: &[u8; 4] = match audio.codec {
+        AudioCodec::AacLc => {
+            let asc = if audio.codec_private_data.is_empty() {
+                default_aac.as_slice()
+            } else {
+                audio.codec_private_data.as_slice()
+            };
+            let esds_body = construir_esds_aac(
+                mp4_track_id_para_audio(audio.track),
+                audio.bitrate_kbps.raw().saturating_mul(1_000),
+                asc,
+            )?;
+            escribir_full_box(&mut sample_entry, b"esds", 0, 0, &esds_body);
+            b"mp4a"
+        }
+        AudioCodec::Opus => {
+            let dops = if audio.codec_private_data.len() >= 11 {
+                audio.codec_private_data.as_slice()
+            } else {
+                default_opus.as_slice()
+            };
+            escribir_box(&mut sample_entry, b"dOps", dops);
+            b"Opus"
+        }
+    };
+
+    let mut stsd_body = Vec::with_capacity(sample_entry.len() + 12);
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    escribir_box(&mut stsd_body, fourcc, &sample_entry);
+    escribir_full_box(&mut stbl_body, b"stsd", 0, 0, &stsd_body);
+
+    escribir_tablas_vacias_fmp4(&mut stbl_body);
+    escribir_box(dst, b"stbl", &stbl_body);
+    Ok(())
+}
+
+/// Construye el cuerpo `ES_Descriptor` (ISO/IEC 14496-1) para AAC-LC dentro del box `esds`.
+fn construir_esds_aac(
+    es_id: u32,
+    bitrate_bps: u32,
+    audio_specific_config: &[u8],
+) -> Result<Vec<u8>, MambaError> {
+    if audio_specific_config.len() > 64 {
+        return Err(MambaError::Muxer {
+            detalle: "AudioSpecificConfig AAC-LC excede el límite esperado de 64 bytes".to_owned(),
+        });
+    }
+    let asc_len = u8::try_from(audio_specific_config.len()).map_err(|_| MambaError::Muxer {
+        detalle: "longitud de AudioSpecificConfig fuera de u8".to_owned(),
+    })?;
+
+    // DecoderSpecificInfo (tag 0x05)
+    let mut dec_spec = Vec::with_capacity(2 + audio_specific_config.len());
+    dec_spec.push(0x05);
+    dec_spec.push(asc_len);
+    dec_spec.extend_from_slice(audio_specific_config);
+
+    // DecoderConfigDescriptor (tag 0x04)
+    let dec_cfg_payload_len = 13 + dec_spec.len();
+    let dec_cfg_len_u8 = u8::try_from(dec_cfg_payload_len).map_err(|_| MambaError::Muxer {
+        detalle: "DecoderConfigDescriptor excede longitud de 1 byte".to_owned(),
+    })?;
+    let mut dec_cfg = Vec::with_capacity(2 + dec_cfg_payload_len);
+    dec_cfg.push(0x04);
+    dec_cfg.push(dec_cfg_len_u8);
+    dec_cfg.push(0x40); // objectTypeIndication = Audio ISO/IEC 14496-3 (MPEG-4 Audio)
+    dec_cfg.push(0x15); // streamType = 0x05 (AudioStream) << 2 | upstream=0 | reserved=1
+    dec_cfg.extend_from_slice(&[0x00, 0x00, 0x00]); // bufferSizeDB
+    dec_cfg.extend_from_slice(&bitrate_bps.to_be_bytes()); // maxBitrate
+    dec_cfg.extend_from_slice(&bitrate_bps.to_be_bytes()); // avgBitrate
+    dec_cfg.extend_from_slice(&dec_spec);
+
+    // SLConfigDescriptor (tag 0x06)
+    let sl_cfg = [0x06u8, 0x01, 0x02];
+
+    // ES_Descriptor (tag 0x03)
+    let es_payload_len = 3 + dec_cfg.len() + sl_cfg.len();
+    let es_len_u8 = u8::try_from(es_payload_len).map_err(|_| MambaError::Muxer {
+        detalle: "ES_Descriptor excede longitud de 1 byte".to_owned(),
+    })?;
+    let es_id_u16 = u16::try_from(es_id).unwrap_or(2);
+    let mut out = Vec::with_capacity(2 + es_payload_len);
+    out.push(0x03);
+    out.push(es_len_u8);
+    out.extend_from_slice(&es_id_u16.to_be_bytes());
+    out.push(0x00); // flags
+    out.extend_from_slice(&dec_cfg);
+    out.extend_from_slice(&sl_cfg);
+    Ok(out)
+}
+
+fn escribir_mvex(dst: &mut Vec<u8>, fps: u32, audio_tracks: &[AudioTrackConfig]) {
+    let mut mvex_body = Vec::with_capacity(32 * (1 + audio_tracks.len()));
+
+    // trex de video
+    let mut trex_vid = Vec::with_capacity(20);
+    trex_vid.extend_from_slice(&VIDEO_TRACK_ID.to_be_bytes());
+    trex_vid.extend_from_slice(&1u32.to_be_bytes());
+    trex_vid.extend_from_slice(&(VIDEO_TIMESCALE / fps.max(1)).to_be_bytes());
+    trex_vid.extend_from_slice(&0u32.to_be_bytes());
+    trex_vid.extend_from_slice(&SAMPLE_FLAG_NON_KEYFRAME.to_be_bytes());
+    escribir_full_box(&mut mvex_body, b"trex", 0, 0, &trex_vid);
+
+    // trex por cada pista de audio
+    for audio in audio_tracks {
+        let mut trex_aud = Vec::with_capacity(20);
+        trex_aud.extend_from_slice(&mp4_track_id_para_audio(audio.track).to_be_bytes());
+        trex_aud.extend_from_slice(&1u32.to_be_bytes());
+        trex_aud.extend_from_slice(&audio.codec.frame_samples_48k().to_be_bytes());
+        trex_aud.extend_from_slice(&0u32.to_be_bytes());
+        trex_aud.extend_from_slice(&SAMPLE_FLAG_KEYFRAME.to_be_bytes());
+        escribir_full_box(&mut mvex_body, b"trex", 0, 0, &trex_aud);
+    }
+
     escribir_box(dst, b"mvex", &mvex_body);
 }
 
-fn construir_moof(
+fn construir_moof_multipista(
     sequence_number: u32,
-    base_decode_time_ticks: u64,
-    samples: &[FragmentSample],
-    tiene_cts: bool,
-    data_offset: i32,
+    pistas: &[&TrackFragmentData<'_>],
+    offsets: &[i32],
 ) -> Result<Vec<u8>, MambaError> {
-    let sample_count = u32::try_from(samples.len()).map_err(|_| MambaError::Muxer {
-        detalle: "la cantidad de muestras por fragmento excede u32".to_owned(),
-    })?;
-
-    let mut moof_body = Vec::with_capacity(64 + samples.len() * 16);
-
-    // mfhd
+    let mut moof_body = Vec::with_capacity(64 + pistas.len() * 128);
     escribir_full_box(
         &mut moof_body,
         b"mfhd",
@@ -379,8 +642,27 @@ fn construir_moof(
         &sequence_number.to_be_bytes(),
     );
 
-    // traf
-    let mut traf_body = Vec::with_capacity(48 + samples.len() * 16);
+    for (idx, pista) in pistas.iter().enumerate() {
+        let data_offset = offsets.get(idx).copied().unwrap_or(0);
+        escribir_traf(&mut moof_body, pista, data_offset)?;
+    }
+
+    let mut moof = Vec::with_capacity(moof_body.len() + 8);
+    escribir_box(&mut moof, b"moof", &moof_body);
+    Ok(moof)
+}
+
+fn escribir_traf(
+    moof_body: &mut Vec<u8>,
+    pista: &TrackFragmentData<'_>,
+    data_offset: i32,
+) -> Result<(), MambaError> {
+    let sample_count = u32::try_from(pista.samples.len()).map_err(|_| MambaError::Muxer {
+        detalle: "la cantidad de muestras por fragmento excede u32".to_owned(),
+    })?;
+    let tiene_cts = pista.samples.iter().any(|s| s.cts_offset_ticks != 0);
+
+    let mut traf_body = Vec::with_capacity(48 + pista.samples.len() * 16);
 
     // tfhd (flags = 0x020000: default-base-is-moof)
     escribir_full_box(
@@ -388,7 +670,7 @@ fn construir_moof(
         b"tfhd",
         0,
         0x02_0000,
-        &VIDEO_TRACK_ID.to_be_bytes(),
+        &pista.track_id.to_be_bytes(),
     );
 
     // tfdt (version 1: baseMediaDecodeTime de 64 bits)
@@ -397,22 +679,21 @@ fn construir_moof(
         b"tfdt",
         1,
         0,
-        &base_decode_time_ticks.to_be_bytes(),
+        &pista.base_decode_time_ticks.to_be_bytes(),
     );
 
-    // trun
     let mut trun_flags: u32 = 0x00_0001 | 0x00_0100 | 0x00_0200 | 0x00_0400;
     if tiene_cts {
         trun_flags |= 0x00_0800;
     }
     let trun_version: u8 = u8::from(tiene_cts);
 
-    let mut trun_body = Vec::with_capacity(8 + samples.len() * 16);
+    let mut trun_body = Vec::with_capacity(8 + pista.samples.len() * 16);
     trun_body.extend_from_slice(&sample_count.to_be_bytes());
     trun_body.extend_from_slice(&data_offset.to_be_bytes());
-    for s in samples {
+    for s in pista.samples {
         let size = u32::try_from(s.payload.len()).map_err(|_| MambaError::Muxer {
-            detalle: "el tamaño de una muestra de video excede u32".to_owned(),
+            detalle: "el tamaño de una muestra excede u32".to_owned(),
         })?;
         let flags = if s.is_keyframe {
             SAMPLE_FLAG_KEYFRAME
@@ -434,11 +715,8 @@ fn construir_moof(
         &trun_body,
     );
 
-    escribir_box(&mut moof_body, b"traf", &traf_body);
-
-    let mut moof = Vec::with_capacity(moof_body.len() + 8);
-    escribir_box(&mut moof, b"moof", &moof_body);
-    Ok(moof)
+    escribir_box(moof_body, b"traf", &traf_body);
+    Ok(())
 }
 
 fn escribir_matriz_identidad(dst: &mut Vec<u8>) {
@@ -470,15 +748,16 @@ mod tests {
 
     #[test]
     fn conversion_hns_a_ticks_es_exacta_para_todos_los_fps_soportados() {
-        // 1 segundo exacto = 10_000_000 HNS = 90_000 ticks
         assert_eq!(hns_a_ticks(Hns(10_000_000)), 90_000);
-        // 2 segundos exactos
         assert_eq!(hns_a_ticks(Hns(20_000_000)), 180_000);
-        // 1 cuadro a 60 FPS = 166_667 HNS -> 1500 ticks
         assert_eq!(hns_a_ticks(Hns(166_667)), 1_500);
-        // 1 cuadro a 144 FPS = 69_444 HNS -> 625 ticks
         assert_eq!(hns_a_ticks(Hns(69_444)), 625);
-        // 1 cuadro a 240 FPS = 41_667 HNS -> 375 ticks
         assert_eq!(hns_a_ticks(Hns(41_667)), 375);
+        // Audio 48 kHz: 1 segundo exacto = 48_000 ticks, 20 ms Opus = 960 ticks
+        assert_eq!(
+            hns_a_ticks_con_escala(Hns(10_000_000), AUDIO_TIMESCALE),
+            48_000
+        );
+        assert_eq!(hns_a_ticks_con_escala(Hns(200_000), AUDIO_TIMESCALE), 960);
     }
 }

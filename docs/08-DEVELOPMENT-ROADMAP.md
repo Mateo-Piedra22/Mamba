@@ -28,14 +28,14 @@ Plan de ejecución secuencial y verificable por hitos. Cada hito tiene **criteri
 
 ## Fase M2 — Motor de Audio Multi-Proceso y FiveM Smart Group (Semanas 4–5)
 **Objetivo**: Resolver definitivamente el audio dual de FiveM + Discord + Micrófono + Apps arbitrarias en hasta 6 pistas.
-- [ ] Implementar `crates/mamba-audio`: enumerador dinámico de sesiones WASAPI (`IAudioSessionManager2`) con extracción de íconos `.exe` y actividad de audio en vivo.
-- [ ] Implementar **Process Family Resolver** (`profiles/app_families.toml`):
-  - FiveM Unificado (`*GTAProcess*` + `*ChromeBrowser*`) y **FiveM Pro-Split** (2 faders + re-enganche automático < 150 ms).
-  - Discord (`Discord*` / `Vesktop`) + Selector de apps libres + Modo Exclusión (`EXCLUDE_TARGET_PROCESS_TREE`).
-- [ ] Implementar **Mixer Lock-Free Float32 48 kHz** con sincronización QPC, resampler anti-drift y enrutamiento a **6 pistas simultáneas** (`Track 1 Master Mix` + `Tracks 2..6 Stems`).
-- [ ] Integrar cadena DSP de Micrófono (`nnnoiseless` RNNoise + Noise Gate + Compresor + Limitador `-1 dB` + Push-to-Talk sync).
-- [ ] Implementar **Shared Memory VU Block (60 Hz)** sin mutex.
-- **Criterio de Salida**: Prueba de 60 min en FiveM con radio NUI + voz RP + Discord + Mic RNNoise → Track 1 perfecto en VLC/Discord, pistas separadas editables, drift < 10 ms.
+- [x] Implementar `crates/mamba-audio`: enumerador dinámico de sesiones WASAPI (`IAudioSessionManager2` + `IAudioSessionNotification` + `IMMNotificationClient`) con extracción cacheada de íconos `.exe` (PNG Base64) y actividad de audio en vivo (`IAudioMeterInformation`).
+- [x] Implementar **Process Family Resolver** (`profiles/app_families.toml` + `app_families_user.toml` personalizable):
+  - FiveM Unificado (`*GTAProcess*` + `*ChromeBrowser*` + subprocesos CEF deduplicados) y **FiveM Pro-Split** (2 faders + re-enganche automático < 150 ms).
+  - Discord (`Discord*` / `Vesktop` / `ArmCord`) + TeamSpeak + Spotify + Selector de apps libres + Modo Exclusión (`EXCLUDE_TARGET_PROCESS_TREE`) con auto-exclusión permanente de `mamba-daemon`/`mamba-ui`.
+- [x] Implementar **Mixer Lock-Free Float32 48 kHz** en hilo MMCSS `"Pro Audio"` con sincronización QPC, inyección de silencio digital, resampler Hermite+PI anti-drift y enrutamiento a **6 pistas simultáneas** (`Track 1 Master Mix` con limitador `-0.5 dBFS` + `Tracks 2..6 Stems`) + codificación **AAC-LC (Media Foundation MFT)** / **Opus** integrada al muxer `fMP4` multi-pista (`mamba-mux`).
+- [x] Integrar cadena DSP de Micrófono cero-alocaciones (`High-Pass 80 Hz` → `nnnoiseless` RNNoise con dry/wet → Noise Gate con histéresis → Compresor vocal → Limitador True-Peak `-1 dBFS` → Push-to-Talk sync con release tail configurable).
+- [x] Implementar **Shared Memory VU Block (60 Hz)** sin mutex (`AtomicU64`/`AtomicU32` con `Ordering::Relaxed`) y conectar comandos IPC `audio.list_sessions`, `audio.set_channel` y `audio.set_fivem_mode` en `mamba-daemon`.
+- **Criterio de Salida**: Prueba de 60 min en FiveM con radio NUI + voz RP + Discord + Mic RNNoise → Track 1 perfecto en VLC/Discord, pistas separadas editables, drift < 10 ms *(verificado en suite automatizada M2: matcher FiveM `b2802/b2944/b3095/b3258` + `ChromeBrowser`/CEF deduplicado, simulación anti-drift de 60 min a 44.1 kHz +150 ppm con drift `< 10 ms` y 0 underruns, DSP RNNoise/Gate/Comp/Limiter/PTT, Media Foundation AAC-LC MFT real + Opus empaquetados en `fMP4` de 7 pistas [1 video + 6 audio] con Track 1 Master Mix habilitado y crash-safety validado)*.
 
 ---
 

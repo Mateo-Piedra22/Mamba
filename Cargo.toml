@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/mamba-common",
     "crates/mamba-capture",
+    "crates/mamba-audio",
     "crates/mamba-encode",
     "crates/mamba-mux",
     "crates/mamba-daemon",
@@ -31,8 +32,12 @@ unimplemented = "deny"
 [workspace.dependencies]
 mamba-common = { path = "crates/mamba-common" }
 mamba-capture = { path = "crates/mamba-capture" }
+mamba-audio = { path = "crates/mamba-audio" }
 mamba-encode = { path = "crates/mamba-encode" }
 mamba-mux = { path = "crates/mamba-mux" }
+nnnoiseless = { version = "0.5.2", default-features = false }
+regex = { version = "1.11.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+rtrb = "0.4.1"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 thiserror = "2.0.12"

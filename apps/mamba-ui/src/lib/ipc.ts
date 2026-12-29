@@ -206,6 +206,105 @@ export interface ToggleReplayResult {
   tray_state: TrayState;
 }
 
+/** Codec de audio soportado por el muxer multi-pista. */
+export type AudioCodec = "aac_lc" | "opus";
+
+/** Modo de captura WASAPI de un canal del mezclador. */
+export type AudioCaptureMode =
+  | "include_tree"
+  | "include_tree_root"
+  | "exclude_tree"
+  | "default_output_device"
+  | "microphone";
+
+/** Configuración de la cadena DSP de micrófono en tiempo real. */
+export interface AudioDspConfig {
+  high_pass_enabled: boolean;
+  high_pass_hz: number;
+  rnnoise_enabled: boolean;
+  rnnoise_wet: number;
+  gate_enabled: boolean;
+  gate_open_db: number;
+  gate_close_db: number;
+  gate_attack_ms: number;
+  gate_hold_ms: number;
+  gate_release_ms: number;
+  compressor_enabled: boolean;
+  compressor_threshold_db: number;
+  compressor_ratio: number;
+  compressor_attack_ms: number;
+  compressor_release_ms: number;
+  compressor_auto_makeup: boolean;
+  limiter_ceiling_db: number;
+  ptt_enabled: boolean;
+  ptt_release_tail_ms: number;
+  ptt_key_label: string | null;
+}
+
+/** Sesión de audio activa detectada por WASAPI (`audio.list_sessions`). */
+export interface AudioSessionInfo {
+  pid: number;
+  parent_pid: number | null;
+  exe_name: string;
+  exe_path: string | null;
+  display_name: string;
+  icon_b64: string | null;
+  is_emitting_audio: boolean;
+  peak_level: number;
+  matched_family: string | null;
+  matched_group: string | null;
+  is_internal_excluded: boolean;
+}
+
+/** Configuración viva de un canal del mezclador de audio. */
+export interface AudioChannelConfig {
+  channel_id: string;
+  display_name: string;
+  volume_db: number;
+  muted: boolean;
+  tracks: number[];
+  mode: AudioCaptureMode;
+  dsp?: AudioDspConfig;
+}
+
+/** Respuesta del comando `audio.list_sessions`. */
+export interface ListAudioSessionsResult {
+  sessions: AudioSessionInfo[];
+  fivem_mode: FivemAudioMode;
+  process_loopback_supported: boolean;
+  channels: AudioChannelConfig[];
+  warnings: string[];
+}
+
+/** Parámetros del comando `audio.set_channel`. */
+export interface SetAudioChannelParams {
+  channel_id: string;
+  display_name?: string;
+  volume_db: number;
+  muted: boolean;
+  tracks: number[];
+  mode?: AudioCaptureMode;
+  dsp?: AudioDspConfig;
+}
+
+/** Respuesta del comando `audio.set_channel`. */
+export interface SetAudioChannelResult {
+  ok: boolean;
+  channel: AudioChannelConfig;
+}
+
+/** Parámetros del comando `audio.set_fivem_mode`. */
+export interface SetFivemModeParams {
+  mode: FivemAudioMode;
+}
+
+/** Respuesta del comando `audio.set_fivem_mode`. */
+export interface SetFivemModeResult {
+  ok: boolean;
+  mode: FivemAudioMode;
+  channels: AudioChannelConfig[];
+}
+
 /** Codifica la cabecera de 4 bytes little-endian del protocolo Named Pipe. */
 export function encodeFrameHeader(payloadLen: number): Uint8Array {
   if (!Number.isInteger(payloadLen) || payloadLen <= 0 || payloadLen > IPC_MAX_FRAME_BYTES) {

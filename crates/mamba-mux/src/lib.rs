@@ -18,5 +18,8 @@ pub mod inspect;
 pub mod nal;
 pub mod writer;
 
-pub use inspect::{Fmp4Inspection, FragmentSummary, inspeccionar_fmp4, truncar_y_validar_fmp4};
-pub use writer::{AsyncFmp4Muxer, Fmp4Muxer, Fmp4MuxerConfig, MuxStats};
+pub use inspect::{
+    Fmp4Inspection, FragmentSummary, TrackSummary, TrafSummary, inspeccionar_fmp4,
+    truncar_y_validar_fmp4,
+};
+pub use writer::{AsyncAudioPacketSender, AsyncFmp4Muxer, Fmp4Muxer, Fmp4MuxerConfig, MuxStats};

@@ -75,8 +75,10 @@ fn main() -> Result<()> {
     let vu_shm_name = vu_shm_name_para_sid_hash(&sid_hash);
 
     // 6. Bloque Shared Memory VU (RAII) + archivo de sesión mamba.lock (RAII)
-    let _vu_shm = VuShmGuard::crear(&vu_shm_name)
-        .context("No se pudo inicializar el bloque Shared Memory VU")?;
+    let vu_shm = Arc::new(
+        VuShmGuard::crear(&vu_shm_name)
+            .context("No se pudo inicializar el bloque Shared Memory VU")?,
+    );
 
     let session_info = DaemonSessionInfo {
         pid: Pid(std::process::id()),
@@ -88,13 +90,14 @@ fn main() -> Result<()> {
         .context("No se pudo escribir mamba.lock")?;
 
     // 7. Contexto de control y servidor IPC Named Pipe
-    let ctx = DaemonContext::nuevo(
+    let ctx = DaemonContext::nuevo_con_vu(
         config,
         paths.config_path(),
         paths.data_dir().to_path_buf(),
         db,
         pipe_name.clone(),
         vu_shm_name,
+        Some(vu_shm),
     );
 
     let ctx_ipc = ctx.clone();

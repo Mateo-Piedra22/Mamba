@@ -4,6 +4,7 @@
 //! este módulo comparte el `ID3D11Device` multihilo entre captura y Media Foundation Async MFT
 //! para mantener **0 bytes de video sin comprimir copiados al CPU**.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,14 +12,16 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use mamba_audio::{ActiveAudioRecording, AtomicChannelControl, VuSharedSink};
 use mamba_capture::sys::WindowsCaptureSource;
 use mamba_capture::sys::d3d11::D3D11GpuContext;
 use mamba_capture::sys::targets::WindowsTargetEnumerator;
 use mamba_capture::{CaptureSessionConfig, FrameSource, TargetEnumerator};
+use mamba_common::audio::{AudioChannelConfig, AudioTrackConfig};
 use mamba_common::config::MambaConfig;
 use mamba_common::constants::HNS_PER_SECOND;
 use mamba_common::error::MambaError;
-use mamba_common::ipc::{ListCaptureTargetsResult, StartRecordingParams};
+use mamba_common::ipc::{FivemAudioMode, ListCaptureTargetsResult, StartRecordingParams};
 use mamba_common::media::{
     CaptureBackendKind, CaptureTarget, DEFAULT_GPU_TEXTURE_POOL_SIZE, RecordingStats,
     VideoEncodingConfig, normalizar_dimension_par,
@@ -75,7 +78,21 @@ pub struct FinishedRecording {
     pub stats: RecordingStats,
 }
 
-/// Sesión de grabación de video Zero-Copy actualmente en ejecución.
+/// Plan de audio multi-pista (1..=6 pistas) adjuntado a una sesión de grabación.
+pub struct AudioRecordingPlan {
+    /// Pistas declaradas en `moov` (Track 1 siempre es Master Mix).
+    pub tracks: Vec<AudioTrackConfig>,
+    /// Canales configurados del mezclador.
+    pub channels: Vec<AudioChannelConfig>,
+    /// Controles atómicos lock-free compartidos con IPC para ajustes en vivo sin mutex.
+    pub live_controls: HashMap<String, Arc<AtomicChannelControl>>,
+    /// Modo actual del grupo inteligente FiveM (`Unified` o `ProSplit`).
+    pub fivem_mode: FivemAudioMode,
+    /// Bloque Shared Memory VU para publicar niveles a 60 Hz.
+    pub vu_sink: Option<Arc<dyn VuSharedSink>>,
+}
+
+/// Sesión de grabación de video Zero-Copy (con audio multi-pista opcional) en ejecución.
 pub struct ActiveRecordingSession {
     info: RecordingStartupInfo,
     stop_flag: Arc<AtomicBool>,
@@ -84,11 +101,22 @@ pub struct ActiveRecordingSession {
 }
 
 impl ActiveRecordingSession {
-    /// Inicia el hilo dedicado de captura/codificación GPU y espera el handshake de arranque.
+    /// Inicia el hilo dedicado de captura/codificación GPU sin pistas de audio (retrocompatible M1).
     pub fn iniciar(
         config: &MambaConfig,
         data_dir: &Path,
         params: &StartRecordingParams,
+    ) -> Result<Self, MambaError> {
+        Self::iniciar_con_audio(config, data_dir, params, None)
+    }
+
+    /// Inicia captura/codificación GPU Zero-Copy y, si `audio_plan` está presente, el motor de
+    /// audio multi-pista MMCSS `"Pro Audio"` multiplexando en el mismo archivo `fMP4`.
+    pub fn iniciar_con_audio(
+        config: &MambaConfig,
+        data_dir: &Path,
+        params: &StartRecordingParams,
+        audio_plan: Option<AudioRecordingPlan>,
     ) -> Result<Self, MambaError> {
         let enumerator = WindowsTargetEnumerator;
         let (monitors, windows) = enumerator.listar_objetivos()?;
@@ -149,6 +177,11 @@ impl ActiveRecordingSession {
         let file_name = format!("Mamba_{}_{stamp}.mp4", sanitizar_nombre(&game_name));
         let file_path = out_dir.join(file_name);
 
+        let audio_tracks_for_mux = audio_plan
+            .as_ref()
+            .map(|p| p.tracks.clone())
+            .unwrap_or_default();
+
         let mux_cfg = Fmp4MuxerConfig {
             width: out_width,
             height: out_height,
@@ -156,7 +189,12 @@ impl ActiveRecordingSession {
             codec: encode_cfg.codec,
             max_fragment_duration: encode_cfg.gop_duration_hns(),
             is_hdr: !video_cfg.hdr_to_sdr,
-            io_queue_capacity: 24,
+            io_queue_capacity: if audio_tracks_for_mux.is_empty() {
+                24
+            } else {
+                128
+            },
+            audio_tracks: audio_tracks_for_mux,
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -176,6 +214,7 @@ impl ActiveRecordingSession {
                     capture_cfg,
                     encode_cfg,
                     mux_cfg,
+                    audio_plan,
                     &path_worker,
                     &stop_worker,
                     &tel_worker,
@@ -319,10 +358,12 @@ pub fn detectar_etiqueta_encoder_principal() -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ejecutar_hilo_grabacion_gpu(
     capture_cfg: CaptureSessionConfig,
     encode_cfg: VideoEncodingConfig,
     mux_cfg: Fmp4MuxerConfig,
+    audio_plan: Option<AudioRecordingPlan>,
     file_path: &Path,
     stop_flag: &AtomicBool,
     telemetry: &LivePipelineTelemetry,
@@ -366,6 +407,41 @@ fn ejecutar_hilo_grabacion_gpu(
                 detalle: "fallo creando archivo fMP4 de salida".to_owned(),
             });
         }
+    };
+
+    // Si hay plan de audio multi-pista, arrancamos el mezclador MMCSS Pro Audio en paralelo
+    let audio_session = if let Some(plan) = audio_plan
+        && !plan.tracks.is_empty()
+    {
+        match muxer.clon_emisor_audio() {
+            Ok(audio_tx) => {
+                let on_packet = Box::new(move |pkt| {
+                    let _ = audio_tx.intentar_enviar(pkt)?;
+                    Ok(())
+                });
+                match ActiveAudioRecording::iniciar(
+                    plan.tracks,
+                    plan.channels,
+                    plan.live_controls,
+                    plan.fivem_mode,
+                    Hns::ZERO,
+                    plan.vu_sink,
+                    on_packet,
+                ) {
+                    Ok(ses) => Some(ses),
+                    Err(err) => {
+                        warn!(error = %err, "No se pudo iniciar captura de audio; continuando solo video");
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "No se pudo clonar canal de audio del muxer");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let backend_kind = source.backend_kind();
@@ -421,7 +497,13 @@ fn ejecutar_hilo_grabacion_gpu(
         }
     }
 
-    // Drenado ordenado del codificador hardware y vaciado del último fragmento fMP4
+    // Drenado ordenado del audio multi-pista y del codificador hardware antes de cerrar el fMP4
+    if let Some(audio_ses) = audio_session
+        && let Err(err) = audio_ses.detener()
+    {
+        warn!(error = %err, "Error deteniendo sesión de audio al finalizar grabación");
+    }
+
     if let Ok(remaining) = encoder.drain() {
         for pkt in remaining {
             telemetry.frames_encoded.fetch_add(1, Ordering::Relaxed);
@@ -551,6 +633,7 @@ pub fn ejecutar_pipeline_simulado(
             max_fragment_duration: Hns(2 * HNS_PER_SECOND),
             is_hdr: false,
             io_queue_capacity: 16,
+            audio_tracks: Vec::new(),
         },
     )?;
 
@@ -725,6 +808,7 @@ mod tests {
                 max_fragment_duration: Hns(HNS_PER_SECOND),
                 is_hdr: false,
                 io_queue_capacity: 24,
+                audio_tracks: Vec::new(),
             },
         )?;
 

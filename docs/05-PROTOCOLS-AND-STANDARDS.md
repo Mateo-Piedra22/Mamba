@@ -26,9 +26,9 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 | `capture.toggle_replay` | `{ enabled: bool }` | `{ enabled: bool }` |
 | `capture.add_bookmark` | `{ label?: string }` | `{ bookmark_id, timestamp_ms }` |
 | `capture.screenshot` | `{ format: "png" \| "webp" }` | `{ file_path }` |
-| `audio.list_sessions` | `{}` | Lista de apps activas (`pid`, `exe`, `icon_b64`, `is_emitting_audio`, `matched_family`) |
-| `audio.set_channel` | `{ channel_id, volume_db, muted, tracks: u8[], dsp? }` | `{ ok: true }` |
-| `audio.set_fivem_mode` | `{ mode: "unified" \| "pro_split" }` | `{ ok: true }` |
+| `audio.list_sessions` | `{}` | `{ sessions: AudioSessionInfo[], fivem_mode, process_loopback_supported, channels: AudioChannelConfig[], warnings }` |
+| `audio.set_channel` | `{ channel_id, display_name?, volume_db, muted, tracks: u8[], mode?, dsp? }` | `{ ok: true, channel: AudioChannelConfig }` |
+| `audio.set_fivem_mode` | `{ mode: "unified" \| "pro_split" }` | `{ ok: true, mode, channels: AudioChannelConfig[] }` |
 | `config.update` | `{ patch: PartialConfig }` | `{ applied: bool, restart_pipeline: bool }` |
 | `library.list_clips` | `{ filter, game?, sort, limit, offset }` | `{ items: ClipMeta[], total: u32 }` |
 | `studio.export_clip` | `{ clip_id, in_ms, out_ms, mode: "lossless" \| "reencode" \| "discord_target", target_mb?, track_gains?, copy_clipboard: bool }` | `{ job_id }` |
@@ -50,7 +50,7 @@ Para que los medidores VU en la UI se muevan fluidos a 60 FPS **sin serializar J
   ```rust
   #[repr(C)]
   pub struct VuChannelSlot {
-      pub channel_hash: u64,
+      pub channel_hash: AtomicU64,
       pub rms_left_bits: AtomicU32,   // f32::to_bits()
       pub rms_right_bits: AtomicU32,
       pub peak_left_bits: AtomicU32,

@@ -158,4 +158,16 @@ Todo el procesamiento DSP corre en un hilo de audio de alta prioridad (**MMCSS `
 | **Reloj de hardware distinto (Mic USB 44.1 kHz vs. Auriculares 48 kHz)** | Resampler polifásico ligero (`rubato` o resampler lineal/sinc SIMD) + control PI de deriva (micro-ajuste de ratio `±0.1 %` si el nivel del buffer se aleja del objetivo) -> sincronización milimétrica incluso en grabaciones de 6 horas. |
 | **Desconexión de auriculares / cambio de salida en vivo** | `IMMNotificationClient::OnDefaultDeviceChanged` detecta el cambio y re-inicializa limpiamente el endpoint en caliente sin detener la grabación ni corromper el archivo. |
 | **Modo Exclusivo en app externa** | Si una app bloquea el dispositivo en Exclusive Mode, Mamba emite un aviso no intrusivo en el mixer indicando exactamente qué dispositivo tiene conflicto y el botón para abrir Configuración de Sonido de Windows. |
-| **Windows 10 < Build 20348 (sin Process Loopback)** | Detección automática de versión de OS al inicio: degrada elegantemente a captura por dispositivo WASAPI clásico e informa en UI qué actualización de Windows habilita la captura por aplicación. |
+| **Windows 10 < Build 20348 (sin Process Loopback)** | Detección automática de versión de OS al inicio (`ntdll!RtlGetVersion` / `GetVersionExW`): degrada elegantemente a captura por dispositivo WASAPI clásico e informa en UI qué actualización de Windows habilita la captura por aplicación. |
+
+---
+
+## 7. Arquitectura de Implementación (`crates/mamba-audio` — Fase M2)
+
+El crate `crates/mamba-audio` sigue estrictamente Arquitectura Hexagonal y aislamiento `unsafe` en `sys/`:
+- `families.rs`: `ProcessFamilyResolver` (SSOT desde `profiles/app_families.toml` + overrides en `app_families_user.toml`), deduplicación transitiva de árbol padre-hijo (`deduplicar_arbol_procesos`), soporte FiveM Unificado / Pro-Split, Modo Exclusión con auto-exclusión interna y `RebindPlan` para re-enganche `< 150 ms`.
+- `dsp.rs`: Static Pipeline cero-alocaciones (`MicDspChain`: High-Pass 80 Hz Butterworth → `nnnoiseless` RNNoise con dry/wet → Noise Gate con histéresis → Compresor vocal → Limitador True-Peak `-1.0 dBFS` → Push-to-Talk con release tail) y `TruePeakLimiter` master (`-0.5 dBFS`) para Track 1.
+- `resampler.rs`: `AntiDriftResampler` Hermite cúbico de 4 puntos con lazo PI post-consumo (drift `< 10 ms` verificado en simulación continua de 60 min) e inyección de silencio digital sin drift cuando una app está muda.
+- `mixer.rs`: `AudioMatrixMixer` lock-free Float32 Stereo 48 kHz sobre ring buffers SPSC (`rtrb`), controles atómicos (`AtomicChannelControl`), matriz de 6 pistas y publicación atómica 60 Hz sobre `VuSharedBlock`.
+- `audio_encoder.rs`, `engine.rs`, `session.rs`: puertos hexagonales (`AudioTrackEncoder`, `AudioSessionEnumerator`, `VuSharedSink`), `AudioEngine` para IPC `audio.*` y `ActiveAudioRecording` en hilo MMCSS `"Pro Audio"`.
+- `sys/`: `guards.rs` (RAII COM/MMCSS/MF/Win32), `sessions.rs` (`IAudioSessionManager2` + `IAudioMeterInformation` + `IMMNotificationClient` + `IAudioSessionNotification`), `icons.rs` (extracción cacheada `.exe` a PNG Base64 sin dependencias pesadas), `loopback.rs` (`ActivateAudioInterfaceAsync` Process Loopback + Micrófono) y `aac_mft.rs` (codificador nativo Windows Media Foundation AAC-LC MFT con `AudioSpecificConfig`).

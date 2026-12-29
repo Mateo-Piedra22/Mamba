@@ -8,13 +8,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use mamba_audio::{AudioEngine, VuSharedSink};
 use mamba_common::config::MambaConfig;
 use mamba_common::constants::IPC_PROTOCOL_VERSION;
 use mamba_common::error::MambaError;
 use mamba_common::ipc::{
     DaemonMode, DaemonStatus, IpcMethod, IpcRequest, IpcResponse, ListClipsResult, PingResult,
-    SetFivemModeParams, StartRecordingParams, StartRecordingResult, StopRecordingResult,
-    ToggleReplayParams, ToggleReplayResult, TrayState,
+    SetAudioChannelParams, SetFivemModeParams, StartRecordingParams, StartRecordingResult,
+    StopRecordingResult, ToggleReplayParams, ToggleReplayResult, TrayState,
 };
 use mamba_common::types::{Milliseconds, Pid};
 use serde_json::{Value, json};
@@ -23,17 +24,20 @@ use tracing::{info, warn};
 use crate::db::Database;
 use crate::db::repositories::{ClipRepository, NuevoClip};
 use crate::pipeline::{
-    ActiveRecordingSession, detectar_etiqueta_encoder_principal, listar_objetivos_y_encoders,
+    ActiveRecordingSession, AudioRecordingPlan, detectar_etiqueta_encoder_principal,
+    listar_objetivos_y_encoders,
 };
 use crate::state::DaemonStateMachine;
 use crate::sys::metrics::ProcessMetricsSampler;
 use crate::sys::tray::TrayController;
+use crate::sys::vu_shm::VuShmGuard;
 
 /// Estado mutable interno protegido por mutex de control (nunca usado en hot paths de media).
 struct EstadoInterno {
     fsm: DaemonStateMachine,
     config: MambaConfig,
     db: Database,
+    audio: AudioEngine,
     metrics: ProcessMetricsSampler,
     tray: Option<TrayController>,
     recording: Option<ActiveRecordingSession>,
@@ -50,10 +54,11 @@ pub struct DaemonContext {
     data_dir: PathBuf,
     pipe_name: String,
     vu_shm_name: String,
+    vu_shm: Option<Arc<VuShmGuard>>,
 }
 
 impl DaemonContext {
-    /// Construye el contexto con la FSM, configuración y base SQLite WAL ya inicializadas.
+    /// Construye el contexto sin bloque VU externo (conveniente en tests unitarios/integración).
     #[must_use]
     pub fn nuevo(
         config: MambaConfig,
@@ -63,13 +68,60 @@ impl DaemonContext {
         pipe_name: String,
         vu_shm_name: String,
     ) -> Self {
+        Self::nuevo_con_vu(
+            config,
+            config_path,
+            data_dir,
+            db,
+            pipe_name,
+            vu_shm_name,
+            None,
+        )
+    }
+
+    /// Construye el contexto con la FSM, configuración, SQLite WAL, motor de audio y bloque VU SHM.
+    #[must_use]
+    pub fn nuevo_con_vu(
+        config: MambaConfig,
+        config_path: PathBuf,
+        data_dir: PathBuf,
+        db: Database,
+        pipe_name: String,
+        vu_shm_name: String,
+        vu_shm: Option<Arc<VuShmGuard>>,
+    ) -> Self {
         let fsm = DaemonStateMachine::nuevo(config.replay.enabled_on_startup);
         let detected_encoder = detectar_etiqueta_encoder_principal();
+        let user_families = data_dir.join("app_families_user.toml");
+        let audio = AudioEngine::nuevo(
+            config.audio.fivem_mode,
+            config.audio.mic_rnnoise_enabled,
+            None,
+            Some(&user_families),
+        )
+        .or_else(|err| {
+            warn!(error = %err, "Error cargando reglas personalizadas de audio; usando SSOT por defecto");
+            AudioEngine::nuevo(
+                config.audio.fivem_mode,
+                config.audio.mic_rnnoise_enabled,
+                None,
+                None,
+            )
+        })
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "Fallback de motor de audio sin reglas externas");
+            AudioEngine::fallback_sin_reglas(
+                config.audio.fivem_mode,
+                config.audio.mic_rnnoise_enabled,
+            )
+        });
+
         Self {
             interno: Arc::new(Mutex::new(EstadoInterno {
                 fsm,
                 config,
                 db,
+                audio,
                 metrics: ProcessMetricsSampler::nuevo(),
                 tray: None,
                 recording: None,
@@ -81,6 +133,7 @@ impl DaemonContext {
             data_dir,
             pipe_name,
             vu_shm_name,
+            vu_shm,
         }
     }
 
@@ -242,6 +295,21 @@ impl DaemonContext {
                 };
                 serializar_valor(res)
             }
+            IpcMethod::AudioListSessions => {
+                let mut guard = self.bloquear()?;
+                let res = guard.audio.listar_sesiones()?;
+                serializar_valor(res)
+            }
+            IpcMethod::AudioSetChannel => {
+                let params: SetAudioChannelParams = serde_json::from_value(req.params.clone())
+                    .map_err(|e| MambaError::Validacion {
+                        campo: "params".to_owned(),
+                        detalle: format!("parámetros inválidos para audio.set_channel: {e}"),
+                    })?;
+                let mut guard = self.bloquear()?;
+                let res = guard.audio.configurar_canal(&params)?;
+                serializar_valor(res)
+            }
             IpcMethod::AudioSetFivemMode => {
                 let params: SetFivemModeParams = serde_json::from_value(req.params.clone())
                     .map_err(|e| MambaError::Validacion {
@@ -249,9 +317,10 @@ impl DaemonContext {
                         detalle: format!("parámetros inválidos para set_fivem_mode: {e}"),
                     })?;
                 let mut guard = self.bloquear()?;
+                let res = guard.audio.cambiar_modo_fivem(params.mode);
                 guard.config.audio.fivem_mode = params.mode;
                 guard.config.guardar_atomico(&self.config_path)?;
-                Ok(json!({ "ok": true }))
+                serializar_valor(res)
             }
             IpcMethod::LibraryListClips => {
                 let limit = req
@@ -273,7 +342,6 @@ impl DaemonContext {
                 let (items, total) = repo.listar(limit, offset)?;
                 serializar_valor(ListClipsResult { items, total })
             }
-            IpcMethod::AudioListSessions => Ok(json!({ "sessions": [] })),
             IpcMethod::ConfigUpdate => {
                 let guard = self.bloquear()?;
                 guard.config.guardar_atomico(&self.config_path)?;
@@ -291,11 +359,10 @@ impl DaemonContext {
             IpcMethod::CaptureSaveReplay
             | IpcMethod::CaptureAddBookmark
             | IpcMethod::CaptureScreenshot
-            | IpcMethod::AudioSetChannel
             | IpcMethod::StudioExportClip => Err(MambaError::Validacion {
                 campo: req.method.as_str().to_owned(),
                 detalle:
-                    "comando reservado para fases posteriores (M2–M4); contrato IPC activo desde M0"
+                    "comando reservado para fases posteriores (M3–M4); contrato IPC activo desde M0"
                         .to_owned(),
             }),
         }
@@ -305,7 +372,7 @@ impl DaemonContext {
         &self,
         params: &StartRecordingParams,
     ) -> Result<StartRecordingResult, MambaError> {
-        let config_snapshot = {
+        let (config_snapshot, audio_plan) = {
             let guard = self.bloquear()?;
             if !guard.fsm.puede_iniciar_grabacion() || guard.recording.is_some() {
                 return Err(MambaError::TransicionEstadoInvalida {
@@ -313,11 +380,32 @@ impl DaemonContext {
                     hacia: "Recording".to_owned(),
                 });
             }
-            guard.config.clone()
+            let tracks = guard.audio.pistas_para_muxer(
+                guard.config.audio.codec,
+                guard.config.audio.track_bitrate_kbps,
+                guard.config.audio.active_tracks,
+            )?;
+            let vu_sink: Option<Arc<dyn VuSharedSink>> = self
+                .vu_shm
+                .as_ref()
+                .map(|g| Arc::clone(g) as Arc<dyn VuSharedSink>);
+            let plan = AudioRecordingPlan {
+                tracks,
+                channels: guard.audio.canales(),
+                live_controls: guard.audio.clonar_controles_vivos(),
+                fivem_mode: guard.audio.fivem_mode(),
+                vu_sink,
+            };
+            (guard.config.clone(), plan)
         };
 
-        // Inicializamos GPU/WGC/Encoder fuera del mutex de control para no bloquear pings IPC
-        let session = ActiveRecordingSession::iniciar(&config_snapshot, &self.data_dir, params)?;
+        // Inicializamos GPU/WGC/Encoder + Audio MMCSS fuera del mutex de control
+        let session = ActiveRecordingSession::iniciar_con_audio(
+            &config_snapshot,
+            &self.data_dir,
+            params,
+            Some(audio_plan),
+        )?;
         let info = session.info().clone();
 
         let mut guard = self.bloquear()?;

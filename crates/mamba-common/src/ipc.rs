@@ -8,11 +8,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::audio::{AudioCaptureMode, AudioChannelConfig, AudioDspConfig, AudioSessionInfo};
 use crate::config::VideoCodec;
 use crate::constants::{IPC_MAX_FRAME_BYTES, IPC_PIPE_PREFIX, IPC_PROTOCOL_VERSION, VU_SHM_PREFIX};
 use crate::error::MambaError;
 use crate::media::{CaptureBackendKind, CaptureTarget, EncoderInfo};
-use crate::types::{Milliseconds, Pid};
+use crate::types::{Decibels, Milliseconds, Pid};
 
 /// Todos los comandos IPC soportados desde `mamba-ui` hacia `mamba-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -415,11 +416,69 @@ pub struct ToggleReplayResult {
     pub tray_state: TrayState,
 }
 
+/// Respuesta del comando `audio.list_sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListAudioSessionsResult {
+    /// Sesiones de audio activas enumeradas por WASAPI con su familia y estado en vivo.
+    pub sessions: Vec<AudioSessionInfo>,
+    /// Modo actual del grupo inteligente FiveM (`unified` o `pro_split`).
+    pub fivem_mode: FivemAudioMode,
+    /// Indica si el sistema soporta WASAPI Process Loopback (Windows 10 Build 20348+ / Win11).
+    pub process_loopback_supported: bool,
+    /// Estado actual de los canales configurados en el mezclador.
+    pub channels: Vec<AudioChannelConfig>,
+    /// Avisos no intrusivos (ej. degradación en Windows antiguo o conflicto Exclusive Mode).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Parámetros del comando `audio.set_channel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetAudioChannelParams {
+    /// Identificador del canal a configurar (ej. `"fivem"`, `"fivem-game"`, `"fivem-nui"`, `"mic"`, `"discord"`).
+    pub channel_id: String,
+    /// Nombre visible opcional (requerido al crear un canal personalizado nuevo).
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Ganancia del canal en decibeles (`-96.0..=+12.0 dB`).
+    pub volume_db: Decibels,
+    /// Silencia el canal en todas sus pistas.
+    pub muted: bool,
+    /// Pistas asignadas (`1..=6`).
+    pub tracks: Vec<u8>,
+    /// Modo de captura opcional (por defecto preserva el modo actual del canal).
+    #[serde(default)]
+    pub mode: Option<AudioCaptureMode>,
+    /// Configuración DSP opcional (aplicable al micrófono).
+    #[serde(default)]
+    pub dsp: Option<AudioDspConfig>,
+}
+
+/// Respuesta del comando `audio.set_channel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetAudioChannelResult {
+    /// Confirma que el ajuste fue aplicado al motor de audio.
+    pub ok: bool,
+    /// Estado consolidado del canal tras aplicar los cambios.
+    pub channel: AudioChannelConfig,
+}
+
 /// Parámetros del comando `audio.set_fivem_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetFivemModeParams {
     /// Modo deseado del grupo inteligente FiveM.
     pub mode: FivemAudioMode,
+}
+
+/// Respuesta del comando `audio.set_fivem_mode`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFivemModeResult {
+    /// Confirma que el modo fue aplicado y persistido en `config.toml`.
+    pub ok: bool,
+    /// Modo activo resultante (`unified` o `pro_split`).
+    pub mode: FivemAudioMode,
+    /// Canales actualizados tras el cambio de modo.
+    pub channels: Vec<AudioChannelConfig>,
 }
 
 /// Metadatos de un clip indexado en SQLite.

@@ -95,6 +95,12 @@ impl VuShmGuard {
     }
 }
 
+impl mamba_audio::VuSharedSink for VuShmGuard {
+    fn bloque_vu(&self) -> &VuSharedBlock {
+        self.bloque()
+    }
+}
+
 impl Drop for VuShmGuard {
     fn drop(&mut self) {
         if !self.view.Value.is_null() {

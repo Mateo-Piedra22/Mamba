@@ -98,6 +98,13 @@ pub enum MambaError {
         detalle: String,
     },
 
+    /// Error en el motor de audio multi-proceso WASAPI, DSP o codificación de audio.
+    #[error("Error del motor de audio: {detalle}")]
+    Audio {
+        /// Descripción técnica en español del fallo de audio.
+        detalle: String,
+    },
+
     /// Error de sistema operativo o entrada/salida.
     #[error("Error de entrada/salida ({contexto}): {source}")]
     Io {
@@ -133,6 +140,7 @@ impl MambaError {
             Self::Captura { .. } => "MAMBA_CAPTURA_ERROR",
             Self::Encoder { .. } => "MAMBA_ENCODER_ERROR",
             Self::Muxer { .. } => "MAMBA_MUXER_ERROR",
+            Self::Audio { .. } => "MAMBA_AUDIO_ERROR",
             Self::Io { .. } => "MAMBA_IO_ERROR",
             Self::Serializacion { .. } => "MAMBA_SERIALIZACION",
         }

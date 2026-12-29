@@ -10,8 +10,8 @@ use crate::constants::{VU_MAX_CHANNELS, VU_SHM_MAGIC, VU_SHM_VERSION};
 /// Ranura atómica de telemetría VU estéreo para un canal de audio.
 #[repr(C)]
 pub struct VuChannelSlot {
-    /// Hash estable del identificador de canal.
-    pub channel_hash: u64,
+    /// Hash estable del identificador de canal (escrito atómicamente con `Ordering::Relaxed`).
+    pub channel_hash: AtomicU64,
     /// Nivel RMS del canal izquierdo codificado con `f32::to_bits()`.
     pub rms_left_bits: AtomicU32,
     /// Nivel RMS del canal derecho codificado con `f32::to_bits()`.
@@ -31,7 +31,7 @@ impl VuChannelSlot {
     #[must_use]
     pub const fn nuevo_vacio() -> Self {
         Self {
-            channel_hash: 0,
+            channel_hash: AtomicU64::new(0),
             rms_left_bits: AtomicU32::new(0),
             rms_right_bits: AtomicU32::new(0),
             peak_left_bits: AtomicU32::new(0),
@@ -62,6 +62,11 @@ impl VuChannelSlot {
         self.clipped_flag
             .store(u32::from(clipped), Ordering::Relaxed);
         self.active_pids_count.store(active_pids, Ordering::Relaxed);
+    }
+
+    /// Registra el hash FNV-1a del canal de forma atómica (`Ordering::Relaxed`).
+    pub fn escribir_hash(&self, channel_hash: u64) {
+        self.channel_hash.store(channel_hash, Ordering::Relaxed);
     }
 }
 

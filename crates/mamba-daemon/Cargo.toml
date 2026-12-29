@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+mamba-audio.workspace = true
 mamba-capture.workspace = true
 mamba-common.workspace = true
 mamba-encode.workspace = true

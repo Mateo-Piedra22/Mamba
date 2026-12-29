@@ -118,6 +118,23 @@ function main() {
     errores.push("fixtures/vectores_paridad.json no contiene vectores de 'costos.bitrate_discord'.");
   }
 
+  // Verificar presencia de contratos tipados de audio en Rust y TypeScript (Fase M2)
+  const tiposAudioRequeridos = [
+    "ListAudioSessionsResult",
+    "SetAudioChannelParams",
+    "SetAudioChannelResult",
+    "SetFivemModeParams",
+    "SetFivemModeResult",
+  ];
+  for (const tipo of tiposAudioRequeridos) {
+    if (!rustSource.includes(`pub struct ${tipo}`)) {
+      errores.push(`[Audio IPC] Falta 'pub struct ${tipo}' en Rust (crates/mamba-common/src/ipc.rs)`);
+    }
+    if (!tsSource.includes(`export interface ${tipo}`)) {
+      errores.push(`[Audio IPC] Falta 'export interface ${tipo}' en TypeScript (apps/mamba-ui/src/lib/ipc.ts)`);
+    }
+  }
+
   if (errores.length > 0) {
     console.error("FALLO en auditoría SSOT de IPC (scripts/verificar-ipc.mjs):");
     for (const err of errores) {

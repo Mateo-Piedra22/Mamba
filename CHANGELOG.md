@@ -6,7 +6,24 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 
 ---
 
-## [Unreleased] — Fase M1 Completada (Pipeline de Video Zero-Copy GPU y fMP4 Crash-Safe)
+## [Unreleased] — Fase M2 Completada (Motor de Audio WASAPI Multi-Proceso, FiveM Smart Group, 6 Pistas y DSP RNNoise)
+
+### Nuevo (Fase M2)
+- **Crate `mamba-audio` (Arquitectura Hexagonal + `unsafe` aislado en `sys/` con `// SAFETY:` y Guardas RAII)**:
+  - **Enumerador Dinámico WASAPI (`sys/sessions.rs` + `sys/icons.rs`)**: descubre sesiones activas con `IAudioSessionManager2`, mide actividad sonora en vivo vía `IAudioMeterInformation`, extrae y cachea íconos `.exe` en PNG Base64 (codificador PNG + Base64 propio cero dependencias pesadas), resuelve árboles padre-hijo Win32 y escucha cambios de dispositivos/sesiones en vivo con `IMMNotificationClient` (hot-swap) e `IAudioSessionNotification`.
+  - **Process Family Resolver SSOT (`families.rs`)**: carga declarativamente `profiles/app_families.toml` y overrides del usuario (`app_families_user.toml`). Resuelve FiveM completo (`FiveM_*GTAProcess.exe` + `FiveM_*ChromeBrowser.exe` en builds `b2802`/`b2944`/`b3095`/`b3258` + subprocesos CEF bajo ruta FiveM), deduplica árboles padre-hijo para jamás capturar doble, soporta switch 1-click **Unificado** ↔ **Pro-Split** con re-enganche rápido `< 150 ms`, resuelve Discord/PTB/Canary/Vesktop/ArmCord, TeamSpeak, Spotify, apps personalizadas y Modo Exclusión (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`), auto-excluyendo siempre `mamba-daemon` y `mamba-ui`.
+  - **Mezclador Lock-Free Float32 Stereo 48 kHz (`mixer.rs` + `resampler.rs` + `sys/loopback.rs`)**: corre en hilo MMCSS `"Pro Audio"` sobre ring buffers SPSC `rtrb` con cero alocaciones y cero `Mutex::lock()` en callbacks; reloj exacto por `Samples` → `Hns`, inyección de silencio digital cuando una app no emite audio, resampler Hermite cúbico con controlador PI anti-drift (`< 10 ms` en 60 min), matriz de **6 pistas simultáneas** (**Track 1 siempre Master Mix** con limitador `-0.5 dBFS` + Tracks 2..6 Stems) y escritura atómica a 60 Hz en `VuSharedBlock`.
+  - **Cadena DSP de Micrófono Zero-Alloc (`dsp.rs`)**: Static Pipeline pre-asignado: High-Pass 80 Hz Butterworth opcional → RNNoise (`nnnoiseless` sin default-features, mezcla Dry/Wet `0–100 %`) → Noise Gate con histéresis → Compresor vocal con auto makeup → Limitador True-Peak (`-1.0 dBFS`) → Push-to-Talk sync con *release tail* configurable.
+  - **Codificación AAC-LC / Opus (`sys/aac_mft.rs` + `audio_encoder.rs`)**: codificador nativo Windows Media Foundation AAC-LC MFT (raw AAC + `AudioSpecificConfig` real) y soporte Opus (`dOps`) integrados en `ActiveAudioRecording` (`session.rs`).
+- **Extensión Multi-Pista en `mamba-mux` (`#![forbid(unsafe_code)]`)**:
+  - Soporte `fMP4` crash-safe para video + hasta **6 pistas de audio simultáneas** (`mp4a`/`esds` para AAC-LC y `Opus`/`dOps` para Opus) con múltiples `traf` por fragmento `moof`+`mdat`, Track 1 Master Mix habilitado por defecto (`alternate_group = 1`) y validador estructural multi-pista en `inspeccionar_fmp4`.
+- **Contratos SSOT e Integración IPC en `mamba-common`, `mamba-daemon` y `mamba-ui`**:
+  - Nuevo módulo `mamba_common::audio`, error `MambaError::Audio`, `VuChannelSlot::channel_hash: AtomicU64`, contratos tipados `ListAudioSessionsResult`, `SetAudioChannelParams`/`Result` y `SetFivemModeResult` reflejados en `apps/mamba-ui/src/lib/ipc.ts` y validados por `scripts/verificar-ipc.mjs`.
+  - Comandos IPC `audio.list_sessions`, `audio.set_channel` y `audio.set_fivem_mode` conectados al `AudioEngine` real y al `VuShmGuard` en `mamba-daemon`, junto con grabación `fMP4` multi-pista integrada en `pipeline.rs`.
+
+### Verificación (Fase M2)
+- Simulación continua de 60 minutos (360 000 bloques de 10 ms) con fuente a 44.1 kHz y deriva +150 ppm: **drift < 10 ms** y **0 underruns**.
+- Integración end-to-end 6 pistas (Mezclador lock-free + DSP RNNoise + Media Foundation AAC-LC MFT real + Opus + `mamba-mux` `fMP4`): 7 pistas verificadas (`1 vide + 6 soun`), Track 1 `"Master Mix"` habilitado y recuperación crash-safe íntegra tras truncado abrupto.
 
 ### Nuevo (Fase M1)
 - **Crate `mamba-capture` (Zero-Copy GPU D3D11 / WGC / DXGI)**:
