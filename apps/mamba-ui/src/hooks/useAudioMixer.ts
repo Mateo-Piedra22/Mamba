@@ -95,6 +95,7 @@ export function useAudioMixer(active = true, pollVu = true): UseAudioMixerResult
         duration_secs: 5,
       });
       setMonitorStatus(res);
+      daemonStore.clearError();
       if (res.active) {
         daemonStore.showToast("info", `Escuchando monitor de micrófono (${res.remaining_secs} s)`);
       }

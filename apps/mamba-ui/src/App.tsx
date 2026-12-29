@@ -155,7 +155,7 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
         <main
           id="contenido-principal"
           tabIndex={-1}
-          className="flex min-h-0 flex-1 flex-col overflow-y-auto p-5"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto p-5"
         >
           {daemon.lastError ? (
             <div

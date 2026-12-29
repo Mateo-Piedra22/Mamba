@@ -484,7 +484,13 @@ fn generar_pistas_y_waveforms_respaldo(
 }
 
 fn construir_svg_thumbnail(clip: &ClipMeta) -> String {
-    let titulo = escapar_xml(&clip.game_name);
+    // El título se acota para que nunca desborde el viewBox de 320 px del SVG.
+    let titulo_crudo: String = clip.game_name.chars().take(24).collect();
+    let titulo = if clip.game_name.chars().count() > 24 {
+        escapar_xml(&format!("{titulo_crudo}…"))
+    } else {
+        escapar_xml(&clip.game_name)
+    };
     let res = format!("{}×{} · {} FPS", clip.width, clip.height, clip.fps);
     let codec = clip.codec.to_ascii_uppercase();
     let accent = if clip.game_name.to_ascii_lowercase().contains("fivem") {

@@ -98,11 +98,15 @@ function ClipCard({
           </div>
         )}
 
-        {/* Badges superiores */}
-        <div className="absolute top-2 left-2 flex items-center gap-1.5">
-          <Badge tone={isFivem ? "fivem" : "venom"}>{clip.game_name}</Badge>
+        {/* Badges superiores (el nombre largo se trunca para no pisar los controles) */}
+        <div className="absolute top-2 left-2 right-20 flex min-w-0 items-center gap-1.5 overflow-hidden">
+          <Badge tone={isFivem ? "fivem" : "venom"} className="min-w-0">
+            <span className="min-w-0 truncate" title={clip.game_name}>
+              {clip.game_name}
+            </span>
+          </Badge>
           {clip.bookmark_count > 0 ? (
-            <Badge tone="info">
+            <Badge tone="info" className="shrink-0">
               <IconBookmark className="h-3 w-3" />
               {clip.bookmark_count}
             </Badge>
@@ -116,7 +120,7 @@ function ClipCard({
             checked={selectedForStitch}
             aria-label={`Seleccionar clip #${clip.id} para unir`}
             onChange={() => onToggleSelect(clip.id)}
-            className="mamba-slider h-4 w-4 cursor-pointer"
+            className="h-4 w-4 cursor-pointer accent-venom"
           />
           <button
             type="button"
@@ -155,11 +159,11 @@ function ClipCard({
       {/* Metadatos y acciones rápidas */}
       <div className="flex flex-1 flex-col justify-between p-3">
         <div className="space-y-1">
-          <div className="mamba-tabular flex items-center justify-between text-xs text-text-secondary">
-            <span>
+          <div className="mamba-tabular flex items-center justify-between gap-2 text-xs text-text-secondary">
+            <span className="truncate">
               {clip.height}p{clip.fps} · {clip.codec.toUpperCase()} · {clip.audio_tracks_count} pistas
             </span>
-            <strong className="text-text-primary">{formatearBytes(clip.size_bytes)}</strong>
+            <strong className="shrink-0 text-text-primary">{formatearBytes(clip.size_bytes)}</strong>
           </div>
           <p className="mamba-tabular text-[11px] text-text-muted">
             {clip.capture_kind === "replay" ? "Instant Replay" : "Grabación"} ·{" "}
@@ -173,7 +177,7 @@ function ClipCard({
             size="sm"
             variant="primary"
             onClick={() => onOpenTrimmer(clip.id)}
-            className="flex-1"
+            className="flex-1 whitespace-nowrap"
           >
             <IconScissors className="h-3.5 w-3.5" />
             Recortar
@@ -250,7 +254,7 @@ export function ClipsView({
   };
 
   return (
-    <div className="mx-auto flex h-full max-w-6xl flex-col gap-4">
+    <div className="mx-auto flex h-full w-full min-w-0 max-w-6xl flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-text-primary">
@@ -262,9 +266,9 @@ export function ClipsView({
         </div>
 
         {/* Barra de cuota de disco + Auto-Prune */}
-        <div className="mamba-border-default flex items-center gap-3 rounded-xl border bg-surface px-3.5 py-2">
-          <div className="min-w-40">
-            <div className="mamba-tabular flex justify-between text-[11px] text-text-secondary">
+        <div className="mamba-border-default flex shrink-0 items-center gap-3 rounded-xl border bg-surface px-3.5 py-2">
+          <div className="min-w-60">
+            <div className="mamba-tabular flex items-center justify-between gap-3 whitespace-nowrap text-[11px] text-text-secondary">
               <span>Cuota de disco</span>
               <strong className={quotaPct >= 85 ? "text-warn" : "text-venom"}>
                 {formatearBytes(quotaUsedBytes)} / {formatearBytes(quotaMaxBytes)}

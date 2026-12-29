@@ -249,14 +249,17 @@ export function TrimmerView({
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <ActionButton size="sm" variant="secondary" onClick={onBackToClips}>
+    <div className="mx-auto w-full min-w-0 max-w-6xl space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <ActionButton size="sm" variant="secondary" className="shrink-0" onClick={onBackToClips}>
             ← Clips
           </ActionButton>
-          <div>
-            <h1 className="font-display text-lg font-bold text-text-primary">
+          <div className="min-w-0 flex-1">
+            <h1
+              className="font-display truncate text-lg font-bold text-text-primary"
+              title={`${clip.game_name} — ${nombreArchivoBase(clip.file_path)}`}
+            >
               {clip.game_name} — {nombreArchivoBase(clip.file_path)}
             </h1>
             <p className="mamba-tabular text-xs text-text-secondary">
@@ -266,7 +269,7 @@ export function TrimmerView({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <ActionButton
             size="sm"
             variant="secondary"
@@ -306,15 +309,15 @@ export function TrimmerView({
         }
       >
         <div className="space-y-3">
-          <div className="mamba-border-subtle relative flex h-60 items-center justify-center overflow-hidden rounded-xl border bg-canvas">
+          <div className="mamba-border-subtle relative mx-auto flex aspect-video w-full max-w-3xl items-center justify-center overflow-hidden rounded-xl border bg-canvas">
             {clip.thumbnail_data_url ? (
               <img
                 src={clip.thumbnail_data_url}
                 alt={`Vista previa de ${clip.game_name}`}
-                className="h-full w-full object-contain"
+                className="h-full w-full object-cover"
               />
             ) : null}
-            <div className="absolute bottom-3 left-3 flex items-center gap-2">
+            <div className="absolute inset-x-3 bottom-3 flex flex-wrap items-center gap-2">
               <Badge tone={isPlaying ? "venom" : "neutral"}>
                 {isPlaying ? `Reproduciendo ${playbackRate}x` : "Pausado"}
               </Badge>
@@ -485,11 +488,14 @@ export function TrimmerView({
                     <div
                       key={wf.track_index}
                       onClick={(e) => e.stopPropagation()}
-                      className="mamba-border-subtle grid grid-cols-1 items-center gap-2 rounded-lg border bg-surface p-2 md:grid-cols-12"
+                      className="mamba-border-subtle grid min-w-0 grid-cols-1 items-center gap-2 rounded-lg border bg-surface p-2 md:grid-cols-12"
                     >
                       <div className="flex items-center justify-between gap-2 md:col-span-4">
                         <div className="min-w-0">
-                          <p className="truncate text-xs font-semibold text-text-primary">
+                          <p
+                            className="truncate text-xs font-semibold text-text-primary"
+                            title={wf.label}
+                          >
                             {wf.label}
                           </p>
                           <p className="mamba-tabular text-[11px] text-text-muted">
@@ -522,7 +528,7 @@ export function TrimmerView({
                         )}
                       </div>
 
-                      <div className="md:col-span-6">
+                      <div className="min-w-0 md:col-span-6">
                         <WaveformCanvas
                           waveform={wf}
                           muted={!isMaster && gain.muted}
@@ -530,7 +536,7 @@ export function TrimmerView({
                         />
                       </div>
 
-                      <div className="md:col-span-2">
+                      <div className="min-w-0 md:col-span-2">
                         {!isMaster ? (
                           <input
                             type="range"

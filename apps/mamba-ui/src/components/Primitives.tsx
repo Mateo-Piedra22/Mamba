@@ -18,7 +18,7 @@ export function Panel({ title, subtitle, badge, children, className = "" }: Pane
       className={`mamba-border-default mamba-card-shadow rounded-xl border bg-surface p-4 ${className}`}
     >
       <header className="mb-3 flex items-start justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h2 className="font-display text-sm font-semibold tracking-wide text-text-primary uppercase">
             {title}
           </h2>
@@ -50,7 +50,7 @@ const BADGE_CLASSES: Record<SemanticTone, string> = {
 export function Badge({ tone = "neutral", children, className = "" }: BadgeProps) {
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${BADGE_CLASSES[tone]} ${className}`}
+      className={`inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${BADGE_CLASSES[tone]} ${className}`}
     >
       {children}
     </span>

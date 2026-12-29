@@ -70,7 +70,7 @@ export function Sidebar({
   return (
     <aside
       aria-label="Barra lateral de Mamba Studio"
-      className={`mamba-border-subtle mamba-transition flex shrink-0 flex-col justify-between border-r bg-surface p-2 ${
+      className={`mamba-border-subtle mamba-transition flex min-h-0 shrink-0 flex-col justify-between overflow-y-auto border-r bg-surface p-2 ${
         collapsed ? "w-16" : "w-52"
       }`}
     >
@@ -123,7 +123,7 @@ export function Sidebar({
         </nav>
       </div>
 
-      <div className="space-y-2">
+      <div className="shrink-0 space-y-2 pt-2">
         {!collapsed ? (
           <div className="mamba-border-subtle rounded-lg border bg-elevated p-2.5 text-[11px] text-text-secondary">
             <p className="font-semibold text-text-primary">0 MB WebView2 al jugar</p>
