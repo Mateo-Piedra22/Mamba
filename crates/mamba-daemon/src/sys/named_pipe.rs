@@ -694,11 +694,30 @@ mod tests {
     use super::*;
 
     fn enviar_ping(pipe_name: &str, id: u64) -> Result<(IpcResponse, Vec<IpcPushEvent>), String> {
-        let mut client = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_name)
-            .map_err(|e| format!("cliente #{id} no pudo conectar al Named Pipe: {e}"))?;
+        // El servidor crea instancias nuevas bajo demanda; ante carrera de conexión
+        // Windows devuelve ERROR_PIPE_BUSY (231). Reintentamos con backoff acotado.
+        let mut client = None;
+        for intento in 0..20 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(pipe_name)
+            {
+                Ok(handle) => {
+                    client = Some(handle);
+                    break;
+                }
+                Err(err) if err.raw_os_error() == Some(231) && intento < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(format!("cliente #{id} no pudo conectar al Named Pipe: {err}"));
+                }
+            }
+        }
+        let mut client = client.ok_or_else(|| {
+            format!("cliente #{id} no pudo conectar al Named Pipe tras 20 reintentos")
+        })?;
 
         let req = IpcRequest {
             id,
