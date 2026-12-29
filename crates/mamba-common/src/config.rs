@@ -61,6 +61,19 @@ pub enum UpdateChannel {
     Beta,
 }
 
+/// Preferencia de comportamiento del actualizador automático.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Descarga automáticamente en segundo plano e instala al cerrar / terminar grabación.
+    Auto,
+    /// Solo notifica cuando hay nueva versión; el usuario decide cuándo descargar.
+    #[default]
+    Notify,
+    /// Cero peticiones de red en segundo plano; solo consulta cuando el usuario hace click.
+    Manual,
+}
+
 /// Configuración de captura y codificación de video.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoConfig {
@@ -324,6 +337,15 @@ pub struct UpdaterConfig {
     pub channel: UpdateChannel,
     /// Verifica actualizaciones automáticamente al iniciar.
     pub auto_check: bool,
+    /// Modo de comportamiento del actualizador (`auto`, `notify` o `manual`).
+    #[serde(default)]
+    pub mode: UpdateMode,
+    /// Muestra automáticamente el modal "Qué hay de nuevo" la primera vez tras actualizar.
+    #[serde(default = "default_show_whats_new")]
+    pub show_whats_new: bool,
+    /// Última versión cuyo modal de novedades ya fue visto por el usuario.
+    #[serde(default)]
+    pub last_seen_version: Option<String>,
 }
 
 impl Default for UpdaterConfig {
@@ -331,8 +353,15 @@ impl Default for UpdaterConfig {
         Self {
             channel: UpdateChannel::Stable,
             auto_check: true,
+            mode: UpdateMode::Notify,
+            show_whats_new: true,
+            last_seen_version: None,
         }
     }
+}
+
+const fn default_show_whats_new() -> bool {
+    true
 }
 
 /// Configuración raíz persistida en `config.toml`.

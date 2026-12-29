@@ -9,6 +9,7 @@ import type {
   ClipMeta,
   DaemonStatus,
   ExportClipResult,
+  ExportDiagnosticsResult,
   GameProfileItem,
   GetClipDetailResult,
   GetConfigResult,
@@ -20,13 +21,20 @@ import type {
   StartRecordingResult,
   StopRecordingResult,
   StorageUsageSummary,
+  UpdaterStatusResult,
 } from "../lib/ipc";
 
 /** Estado de conexión entre `mamba-ui` y `mamba-daemon`. */
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
 /** Sección principal activa en la navegación de Studio UI. */
-export type StudioSection = "captura" | "audio" | "clips" | "trimmer" | "ajustes";
+export type StudioSection =
+  | "captura"
+  | "audio"
+  | "clips"
+  | "trimmer"
+  | "ajustes"
+  | "novedades";
 
 /** Notificación breve anunciada en la región `aria-live="polite"`. */
 export interface StudioToast {
@@ -63,6 +71,8 @@ export interface DaemonMirrorSnapshot {
   lastClip: StopRecordingResult | null;
   lastExport: ExportClipResult | null;
   isExporting: boolean;
+  updaterStatus: UpdaterStatusResult | null;
+  lastDiagnostics: ExportDiagnosticsResult | null;
   lastError: string | null;
   toast: StudioToast | null;
   isBusy: boolean;
@@ -88,6 +98,8 @@ const INITIAL_SNAPSHOT: DaemonMirrorSnapshot = {
   lastClip: null,
   lastExport: null,
   isExporting: false,
+  updaterStatus: null,
+  lastDiagnostics: null,
   lastError: null,
   toast: null,
   isBusy: false,
@@ -211,6 +223,20 @@ class DaemonMirrorStore {
     this.update({
       activeRecording: null,
       lastClip: clip,
+      lastError: null,
+    });
+  }
+
+  applyUpdaterStatus(updaterStatus: UpdaterStatusResult): void {
+    this.update({
+      updaterStatus,
+      lastError: null,
+    });
+  }
+
+  applyDiagnostics(lastDiagnostics: ExportDiagnosticsResult): void {
+    this.update({
+      lastDiagnostics,
       lastError: null,
     });
   }

@@ -9,12 +9,13 @@ members = [
     "crates/mamba-replay",
     "crates/mamba-watcher",
     "crates/mamba-hud",
+    "crates/mamba-updater",
     "crates/mamba-daemon",
     "apps/mamba-ui/src-tauri",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -41,6 +42,14 @@ mamba-mux = { path = "crates/mamba-mux" }
 mamba-replay = { path = "crates/mamba-replay" }
 mamba-watcher = { path = "crates/mamba-watcher" }
 mamba-hud = { path = "crates/mamba-hud" }
+mamba-updater = { path = "crates/mamba-updater" }
+base64 = "0.22.1"
+crc32fast = "1.5.6"
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["fast", "std"] }
+flate2 = "1.2.0"
+semver = "1.0.28"
+sha2 = "0.10.9"
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }
 nnnoiseless = { version = "0.5.2", default-features = false }
 regex = { version = "1.11.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 rtrb = "0.4.1"

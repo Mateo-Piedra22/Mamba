@@ -10,8 +10,8 @@ Cada tag `vX.Y.Z` publicado en GitHub genera automáticamente:
 
 | Artefacto | Descripción | Tamaño Objetivo |
 | :--- | :--- | :---: |
-| `Mamba-Setup-X.Y.Z-x64.exe` | **Instalador NSIS moderno** (sin privilegios de admin por defecto: instala en `%LOCALAPPDATA%\Programs\Mamba`, registra acceso directo, desinstalador limpio y opción "Iniciar con Windows"). | **≤ 15 MB** |
-| `Mamba-Portable-X.Y.Z-x64.zip` | **Versión Portable** (guarda `config.toml` y DB en `./portable_data/`, ideal para pendrive o pruebas sin instalar). | **≤ 14 MB** |
+| `Mamba-Setup-X.Y.Z-x64.exe` | **Instalador NSIS moderno** (`installer/mamba.nsi`, sin privilegios de admin por defecto: instala en `%LOCALAPPDATA%\Programs\Mamba`, registra acceso directo, desinstalador limpio y opción "Iniciar con Windows"). | **≤ 15 MB** *(v1.0.0 medido: **3.96 MiB**)* |
+| `Mamba-Portable-X.Y.Z-x64.zip` | **Versión Portable** (incluye `mamba.portable`, guarda `config.toml` y DB en `./portable_data/`, ideal para pendrive o pruebas sin instalar). | **≤ 14 MB** *(v1.0.0 medido: **5.37 MiB**)* |
 | `latest.json` | Manifiesto oficial leído por el Auto-Updater de Mamba (incluye versión, URLs, firma **Ed25519**, SHA-256 y changelog estructurado). | < 10 KB |
 | `SHA256SUMS.txt` | Hashes verificables de todos los binarios publicados. | < 1 KB |
 
@@ -43,9 +43,10 @@ stateDiagram-v2
 1. **Nunca Interrumpe una Grabación**:
    - Si `mamba-daemon` está en estado `Recording` o con un juego fullscreen activo, **jamás fuerza un reinicio**. Muestra un badge discreto en la UI y espera a que termines o a que presiones *"Reiniciar e Instalar"*.
 2. **Verificación Criptográfica Doble (Zero Trust)**:
-   - La clave pública **Ed25519** está embebida en el binario compilado (`mamba-updater`).
-   - La clave privada vive exclusivamente en **GitHub Actions Secrets** (`MAMBA_SIGNING_PRIVATE_KEY`).
-   - Antes de ejecutar cualquier instalador descargado, Mamba verifica tanto el `SHA-256` del archivo como la firma `Ed25519` del manifiesto. Si falla, borra el archivo temporal y aborta con alerta.
+   - La clave pública **Ed25519** está embebida en el binario compilado (`crates/mamba-updater/src/crypto.rs`, inyectada automáticamente en release CI mediante `MAMBA_SIGNING_PUBLIC_KEY_B64` derivada de `MAMBA_SIGNING_PRIVATE_KEY`).
+   - La clave privada vive exclusivamente en **GitHub Actions Secrets** (`MAMBA_SIGNING_PRIVATE_KEY`, PEM PKCS#8 o semilla raw de 32 bytes Base64/Hex — jamás en el repositorio).
+   - El mensaje canónico firmado enlaza versión, canal, hash y tamaño exacto: `mamba-release-v1:{version}:{channel}:{sha256_hex}:{size_bytes}` (generado y validado de forma idéntica por `scripts/generar-latest-json.mjs` y `crates/mamba-updater`).
+   - Antes de ejecutar cualquier instalador descargado, Mamba verifica tanto el `SHA-256` del archivo como la firma `Ed25519` del manifiesto. Si falla, borra el archivo temporal `.part` inmediatamente y aborta con alerta.
 3. **Canales de Actualización**:
    - `Estable` (por defecto): solo releases probados (`v1.x.y`).
    - `Beta / Pre-release` (opt-in en Ajustes): para probar mejoras experimentales de FiveM o encoders antes del lanzamiento general.
@@ -145,9 +146,9 @@ Para que Mamba muestre **changelogs hermosos, categorizados y nativos** (no un m
 2. **Frontend Check**: `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm build`.
 3. **Verificación de Tamaño**: valida que los binarios en modo `release` (`lto = "fat"`, `codegen-units = 1`, `strip = true`, `opt-level = "s"` o `3`) respeten el presupuesto de tamaño.
 
-### Workflow 2: `release.yml` (al hacer push de tag `v*.*.*`)
-1. Compila `mamba-daemon.exe` y `mamba-ui.exe` en `windows-latest` (MSVC x86_64, perfil `release` con LTO).
-2. Genera íconos `.ico` desde `assets/brand/mamba-app-icon.svg`.
-3. Empaqueta `Mamba-Setup-X.Y.Z-x64.exe` con **NSIS** y `Mamba-Portable-X.Y.Z-x64.zip`.
-4. (Opcional futuro) Firma Authenticode del `.exe` (via Azure Trusted Signing / SignPath para proyectos Open Source — elimina advertencias de Windows SmartScreen).
-5. Firma los hashes con la llave privada **Ed25519**, construye `latest.json` extrayendo las secciones de `CHANGELOG.md` y publica todo en **GitHub Releases**.
+### Workflow 2: `release.yml` (al hacer push de tag `v*.*.*` o `workflow_dispatch`)
+1. Deriva `MAMBA_SIGNING_PUBLIC_KEY_B64` desde `secrets.MAMBA_SIGNING_PRIVATE_KEY` (`node scripts/generar-latest-json.mjs --derivar-publica`) para embeber la clave pública oficial en la compilación Rust.
+2. Genera íconos `.ico` multi-resolución (7 tamaños: `16, 24, 32, 48, 64, 128, 256 px`) desde `assets/brand/mamba-app-icon.svg` y `assets/brand/mamba-tray-*.svg` mediante `scripts/generar-iconos.mjs`.
+3. Compila `mamba-ui` (Vite + Tauri v2) y `mamba-daemon.exe` en `windows-latest` (MSVC x86_64, perfil `release` con `lto = "fat"`, `strip = true`, `opt-level = "s"`).
+4. Empaqueta `Mamba-Setup-X.Y.Z-x64.exe` con **NSIS** (`installer/mamba.nsi`, compresión `/SOLID lzma`) y `Mamba-Portable-X.Y.Z-x64.zip` + `SHA256SUMS.txt` con `scripts/empaquetar-release.mjs` (validando `<= 15 MB` y `<= 14 MB`).
+5. Firma el manifiesto canónico con **Ed25519** y construye `latest.json` desde `CHANGELOG.md` con `scripts/generar-latest-json.mjs`, publicando todo automáticamente en **GitHub Releases**.

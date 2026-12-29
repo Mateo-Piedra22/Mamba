@@ -392,6 +392,68 @@ async function inyectarDaemonMock(
                 audio_remixed: true,
               },
             };
+          case "updater.status":
+            return {
+              id: req.id,
+              ok: true,
+              result: {
+                phase: "ready_to_install",
+                current_version: "1.0.0-rc1",
+                channel: "stable",
+                mode: "notify",
+                downloaded_bytes: 9_800_000,
+                total_bytes: 9_800_000,
+                speed_mbps: 24.5,
+                sha256_verified: true,
+                ed25519_verified: true,
+                can_apply_now: false,
+                deferred_reason:
+                  "Juego activo detectado (FiveM). La actualización se aplicará al cerrar el juego.",
+                pending_release: {
+                  version: "1.0.0",
+                  channel: "stable",
+                  pub_date: "2026-12-29T18:00:00Z",
+                  min_os_build: 19041,
+                  headline: "Mamba v1.0.0 Estable",
+                  highlights: ["Auto-Updater Ed25519 y Changelogs In-App"],
+                  sections: [
+                    {
+                      category: "perf",
+                      label: "Rendimiento",
+                      items: [
+                        {
+                          title: "Instalador NSIS compacto",
+                          detail: "Por debajo del presupuesto de 15 MB.",
+                          metric_badge: "< 15 MB",
+                        },
+                      ],
+                    },
+                  ],
+                  platforms: {
+                    "windows-x86_64": {
+                      url: "https://github.com/Mateo-Piedra22/Mamba/releases/download/v1.0.0/Mamba-Setup-1.0.0-x64.exe",
+                      sha256: "b".repeat(64),
+                      signature: "ZmFrZV9zaWc=",
+                      size_bytes: 9_800_000,
+                    },
+                  },
+                },
+                history: [],
+                show_whats_new_modal: false,
+              },
+            };
+          case "diagnostics.export_bundle":
+            return {
+              id: req.id,
+              ok: true,
+              result: {
+                zip_path:
+                  "C:\\Users\\Test\\AppData\\Local\\Mamba\\diagnostics\\Mamba-Diagnostico-E2E.zip",
+                size_bytes: 32_768,
+                files_included: ["sistema.json", "config_sanitizado.toml", "LEEME.txt"],
+                sanitized: true,
+              },
+            };
           default:
             return { id: req.id, ok: true, result: { ok: true } };
         }
@@ -459,12 +521,23 @@ test.describe("Mamba Studio E2E (Fase M4)", () => {
     await page.getByRole("button", { name: /Para Discord \(10 MB\) \+ Copiar/i }).click();
     await expect(page.getByText(/En portapapeles ✓/i)).toBeVisible();
 
-    // 6. Vista 5 (Ajustes): Impacto Estimado SSOT
+    // 6. Vista 5 (Ajustes): Impacto Estimado SSOT + Diagnóstico (.zip)
     await page.getByRole("button", { name: /^Ajustes/i }).click();
     await expect(page.getByText("Impacto Estimado en tu PC")).toBeVisible();
     await expect(page.getByText("~9.35 GB/h")).toBeVisible();
+    await page.getByRole("tab", { name: "Diagnóstico" }).click();
+    await page.getByRole("button", { name: "Exportar Paquete de Diagnóstico (.zip)" }).click();
+    await expect(page.getByText(/Mamba-Diagnostico-E2E\.zip/i)).toBeVisible();
 
-    // 7. Cierre limpio de mamba-ui.exe (0 MB WebView2)
+    // 7. Vista 6 (Novedades): Changelogs editorial + Firma Ed25519 + diferimiento FiveM
+    await page.getByRole("button", { name: /^Novedades/i }).click();
+    await expect(page.getByRole("heading", { name: "Novedades y Actualizador" })).toBeVisible();
+    await expect(page.getByText("Firma Ed25519 verificada ✓", { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Instalar al terminar grabación" }),
+    ).toBeVisible();
+
+    // 8. Cierre limpio de mamba-ui.exe (0 MB WebView2)
     await page.getByRole("button", { name: "Cerrar Mamba Studio" }).click();
     const exited = await page.evaluate(
       () =>

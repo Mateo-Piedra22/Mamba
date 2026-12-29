@@ -126,6 +126,13 @@ pub enum MambaError {
         detalle: String,
     },
 
+    /// Error en el actualizador automático Ed25519 o generación de respaldos.
+    #[error("Error del actualizador: {detalle}")]
+    Updater {
+        /// Descripción técnica en español del fallo de actualización.
+        detalle: String,
+    },
+
     /// Error de sistema operativo o entrada/salida.
     #[error("Error de entrada/salida ({contexto}): {source}")]
     Io {
@@ -165,6 +172,7 @@ impl MambaError {
             Self::Replay { .. } => "MAMBA_REPLAY_ERROR",
             Self::Watcher { .. } => "MAMBA_WATCHER_ERROR",
             Self::Hud { .. } => "MAMBA_HUD_ERROR",
+            Self::Updater { .. } => "MAMBA_UPDATER_ERROR",
             Self::Io { .. } => "MAMBA_IO_ERROR",
             Self::Serializacion { .. } => "MAMBA_SERIALIZACION",
         }

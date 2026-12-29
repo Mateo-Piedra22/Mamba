@@ -1,0 +1,27 @@
+[package]
+name = "mamba-updater"
+description = "Actualizador automático Ed25519 + SHA-256, caché offline de changelogs, respaldos pre-actualización y empaquetador ZIP puro para Mamba"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+crc32fast.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+mamba-common.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+resvg.workspace = true

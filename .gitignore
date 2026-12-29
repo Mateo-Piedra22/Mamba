@@ -1,5 +1,7 @@
 # Rust / Cargo
 /target/
+/dist-release/
+/assets/icons/
 **/*.rs.bk
 *.pdb
 

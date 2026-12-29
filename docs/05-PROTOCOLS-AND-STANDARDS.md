@@ -41,8 +41,12 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 | `studio.export_clip` | `{ clip_id, in_ms, out_ms, mode: "lossless" \| "reencode" \| "discord_target", target_mb?, track_gains?, copy_clipboard: bool }` | `{ job_id, output_clip_id, output_path, mode, duration_ms, size_bytes, elapsed_ms, target_video_kbps?, copied_to_clipboard, audio_remixed }` |
 | `studio.stitch_clips` | `{ clip_ids: i64[], output_title?, copy_clipboard?: bool }` | `{ output_clip_id, output_path, clips_merged, duration_ms, size_bytes, elapsed_ms, copied_to_clipboard }` |
 | `studio.copy_to_clipboard` | `{ file_path }` | `{ copied: bool, file_path }` |
-| `updater.check` | `{ channel: "stable" \| "beta" }` | `{ update_available: bool, release?: ReleaseManifest }` |
-| `updater.install` | `{ defer_until_idle: bool }` | `{ scheduled: bool }` |
+| `updater.status` | `{}` | `{ phase, current_version, channel, mode, downloaded_bytes, total_bytes, speed_mbps, sha256_verified, ed25519_verified, can_apply_now, deferred_reason?, backup_path?, pending_release?, history, show_whats_new_modal, whats_new_release? }` |
+| `updater.check` | `{ channel?: "stable" \| "beta", force?: bool }` | `{ update_available: bool, current_version, release?: ReleaseManifest, status }` |
+| `updater.download` | `{ version?: string }` | `{ verified: bool, installer_path, sha256, ed25519_verified, size_bytes, status }` |
+| `updater.install` | `{ defer_until_idle?: bool }` | `{ scheduled: bool, applied_immediately: bool, deferred: bool, backup_path?, message, status }` |
+| `updater.dismiss_whats_new` | `{ version, disable_future?: bool }` | `{ ok: true, last_seen_version, show_whats_new }` |
+| `diagnostics.export_bundle` | `{ sanitize_user_paths?: bool }` | `{ zip_path, size_bytes, files_included[], sanitized }` |
 
 #### Eventos Push (Daemon → UI)
 - `event.state_changed` (Idle / ReplayArmed / Recording / Saving)

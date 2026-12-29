@@ -23,4 +23,5 @@ pub mod media;
 pub mod paths;
 pub mod studio_ipc;
 pub mod types;
+pub mod updater_ipc;
 pub mod vu;

@@ -75,7 +75,8 @@ Todo el diseño, arquitectura, protocolos, reglas y roadmap está especificado a
 - [x] **M2**: Motor de Audio WASAPI Multi-Proceso + FiveM Smart Group (Unificado / Pro-Split) + 6 Pistas + DSP RNNoise (**Completada y verificada**).
 - [x] **M3**: Instant Replay Ring Buffer (RAM/Disk) + Prepend Buffer + Bookmarks/Screenshots + Game Watcher + HUD DirectComposition Cero-Hook (**Completada y verificada**).
 - [x] **M4**: Studio UI "Obsidian & Venom", Onboarding 30 s, Mixer VU 60 FPS, Biblioteca SQLite Virtualizada + Auto-Prune, Trimmer Multi-Pista + Remix + Stitcher y Compresor Discord 1-Click `CF_HDROP` (**Completada y verificada**).
-- [ ] **M5**: Instalador `.exe`, Auto-Updater Ed25519 y Visor de Changelogs (`v1.0.0`).
+- [x] **M5**: Instalador `.exe` NSIS (`3.96 MiB ≤ 15 MB`), Portable `.zip` (`5.37 MiB`), Auto-Updater Ed25519 + SHA-256, Visor de Changelogs In-App, Paquete de Diagnóstico `.zip` sanitizado, Workflow `release.yml` y Batería de 6 Benchmarks (**Completada y lista para `v1.0.0`**).
+- [ ] **M6**: Ecosistema de Add-ons Opt-In (FiveM Log Bookmarks, Vertical 9:16, Cloudflare R2/S3, Whisper Local, Stream Deck WS).
 
 ---
 

@@ -55,7 +55,12 @@ fn generar_iconos_desde_svg(svg_path: &Path, icons_dir: &Path) -> Result<(), Str
     fs::write(icons_dir.join("128x128.png"), &bytes_128)
         .map_err(|e| format!("error escribiendo 128x128.png: {e}"))?;
 
-    let ico = construir_ico_desde_png(&bytes_128, 128);
+    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
+    let mut pngs = Vec::with_capacity(sizes.len());
+    for size in sizes {
+        pngs.push((size, renderizar_png(&tree, size)?));
+    }
+    let ico = construir_ico_multiresolucion(&pngs);
     fs::write(icons_dir.join("icon.ico"), ico)
         .map_err(|e| format!("error escribiendo icon.ico: {e}"))?;
 
@@ -75,20 +80,36 @@ fn renderizar_png(tree: &resvg::usvg::Tree, size: u32) -> Result<Vec<u8>, String
         .map_err(|e| format!("error codificando PNG {size}x{size}: {e}"))
 }
 
-fn construir_ico_desde_png(png_bytes: &[u8], dimension: u8) -> Vec<u8> {
-    let mut ico = Vec::with_capacity(22 + png_bytes.len());
-    // ICONDIR (6 bytes): reserved=0, type=1 (ICO), count=1
-    ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
-    // ICONDIRENTRY (16 bytes)
-    ico.push(dimension); // width
-    ico.push(dimension); // height
-    ico.push(0); // color count
-    ico.push(0); // reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
-    let len_u32 = u32::try_from(png_bytes.len()).unwrap_or(0);
-    ico.extend_from_slice(&len_u32.to_le_bytes()); // bytes in resource
-    ico.extend_from_slice(&22u32.to_le_bytes()); // image offset
-    ico.extend_from_slice(png_bytes);
+fn construir_ico_multiresolucion(imagenes: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let count = u16::try_from(imagenes.len()).unwrap_or(1);
+    let header_size = 6usize + 16usize * imagenes.len();
+    let total_payload: usize = imagenes.iter().map(|(_, p)| p.len()).sum();
+    let mut ico = Vec::with_capacity(header_size + total_payload);
+    ico.extend_from_slice(&0u16.to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = header_size;
+    for (size, png_bytes) in imagenes {
+        let dim = if *size >= 256 {
+            0u8
+        } else {
+            u8::try_from(*size).unwrap_or(0)
+        };
+        ico.push(dim);
+        ico.push(dim);
+        ico.push(0);
+        ico.push(0);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        let len_u32 = u32::try_from(png_bytes.len()).unwrap_or(0);
+        let off_u32 = u32::try_from(offset).unwrap_or(0);
+        ico.extend_from_slice(&len_u32.to_le_bytes());
+        ico.extend_from_slice(&off_u32.to_le_bytes());
+        offset += png_bytes.len();
+    }
+    for (_, png_bytes) in imagenes {
+        ico.extend_from_slice(png_bytes);
+    }
     ico
 }

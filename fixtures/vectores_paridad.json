@@ -30,8 +30,12 @@
       "studio.export_clip",
       "studio.stitch_clips",
       "studio.copy_to_clipboard",
+      "updater.status",
       "updater.check",
-      "updater.install"
+      "updater.download",
+      "updater.install",
+      "updater.dismiss_whats_new",
+      "diagnostics.export_bundle"
     ],
     "events": [
       "event.state_changed",

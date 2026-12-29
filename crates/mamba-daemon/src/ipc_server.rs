@@ -22,15 +22,16 @@ use mamba_common::constants::IPC_PROTOCOL_VERSION;
 use mamba_common::error::MambaError;
 use mamba_common::ipc::{
     AddBookmarkParams, AddBookmarkResult, BookmarkItem, ClipAction, ClipSavedEvent,
-    CopyClipboardParams, CopyClipboardResult, DaemonMode, DaemonStatus, ExportClipParams,
-    ExportProgressEvent, FivemAudioMode, GameProfileItem, GetClipDetailParams, GetConfigResult,
-    IpcEventName, IpcMethod, IpcPushEvent, IpcRequest, IpcResponse, ListClipsParams,
-    ListClipsResult, PingResult, RunPruneParams, SaveProfileAction, SaveProfileParams,
-    SaveProfileResult, SaveReplayParams, SaveReplayResult, ScreenshotFormat, ScreenshotParams,
-    ScreenshotResult, SetAudioChannelParams, SetFivemModeParams, StartRecordingParams,
-    StartRecordingResult, StateChangedEvent, StitchClipsParams, StopRecordingResult,
-    TestMonitorParams, TestMonitorResult, ToggleReplayParams, ToggleReplayResult, TrayState,
-    UpdateClipParams, UpdateClipResult, VuMeterSample, VuSnapshotResult, WarningEvent,
+    CopyClipboardParams, CopyClipboardResult, DaemonMode, DaemonStatus, DismissWhatsNewParams,
+    DismissWhatsNewResult, ExportClipParams, ExportDiagnosticsParams, ExportProgressEvent,
+    FivemAudioMode, GameProfileItem, GetClipDetailParams, GetConfigResult, IpcEventName, IpcMethod,
+    IpcPushEvent, IpcRequest, IpcResponse, ListClipsParams, ListClipsResult, PingResult,
+    RunPruneParams, SaveProfileAction, SaveProfileParams, SaveProfileResult, SaveReplayParams,
+    SaveReplayResult, ScreenshotFormat, ScreenshotParams, ScreenshotResult, SetAudioChannelParams,
+    SetFivemModeParams, StartRecordingParams, StartRecordingResult, StateChangedEvent,
+    StitchClipsParams, StopRecordingResult, TestMonitorParams, TestMonitorResult,
+    ToggleReplayParams, ToggleReplayResult, TrayState, UpdateClipParams, UpdateClipResult,
+    UpdaterCheckParams, UpdaterInstallParams, VuMeterSample, VuSnapshotResult, WarningEvent,
     fnv1a_hex_64,
 };
 use mamba_common::media::{ChapterBookmark, EncodedVideoPacket};
@@ -39,6 +40,7 @@ use mamba_hud::{HudCommand, HudController, HudPillState, HudSoundCue, HudToastKi
 use mamba_replay::{
     PrependPlan, ReplayBufferConfig, ReplayRingBuffer, ReplayStats, guardar_captura_pantalla,
 };
+use mamba_updater::{HttpReleaseTransport, ProcessInstallerLauncher, UpdaterManager};
 use mamba_watcher::profiles::GameProfileRule;
 use mamba_watcher::recovery::{RecoveryReport, recuperar_grabaciones_interrumpidas};
 use mamba_watcher::watcher::WatcherEvent;
@@ -48,6 +50,7 @@ use tracing::{info, warn};
 use crate::config_patch::aplicar_parche_config;
 use crate::db::Database;
 use crate::db::repositories::{BookmarkRepository, ClipRepository, NuevoClip, ProfileRepository};
+use crate::diagnostics::exportar_paquete_diagnostico;
 use crate::pipeline::{
     ActiveRecordingSession, AudioRecordingPlan, MuxFmp4Validator,
     detectar_etiqueta_encoder_principal, listar_objetivos_y_encoders, resolver_carpeta_grabaciones,
@@ -87,6 +90,7 @@ struct EstadoInterno {
     detected_encoder: String,
     last_dropped_frames: u64,
     mic_monitor_until: Option<Instant>,
+    updater: UpdaterManager,
     push_events: VecDeque<IpcPushEvent>,
 }
 
@@ -226,6 +230,12 @@ impl DaemonContext {
         };
 
         let base_config = config.clone();
+        let updater = UpdaterManager::nuevo(
+            env!("CARGO_PKG_VERSION").to_owned(),
+            data_dir.clone(),
+            config.updater.channel,
+            config.updater.mode,
+        );
 
         Self {
             interno: Arc::new(Mutex::new(EstadoInterno {
@@ -247,6 +257,7 @@ impl DaemonContext {
                 detected_encoder,
                 last_dropped_frames: 0,
                 mic_monitor_until: None,
+                updater,
                 push_events: VecDeque::with_capacity(MAX_RETAINED_PUSH_EVENTS),
             })),
             started_at: Instant::now(),
@@ -512,6 +523,16 @@ impl DaemonContext {
                         let base_replay_secs = guard.config.replay.duration_secs;
                         if let Some(ring) = &mut guard.replay_ring {
                             let _ = ring.actualizar_duracion_secs(base_replay_secs);
+                        }
+                        let mode_now = guard.fsm.mode();
+                        let game_now = guard.active_game.clone();
+                        let launcher = ProcessInstallerLauncher;
+                        if let Ok(true) = guard.updater.notificar_inactivo(
+                            mode_now,
+                            game_now.as_deref(),
+                            &launcher,
+                        ) {
+                            info!("Actualización diferida iniciada tras cerrar el juego");
                         }
                     }
                 }
@@ -997,16 +1018,199 @@ impl DaemonContext {
                 }
                 let hud_cfg = guard.config.hud.clone();
                 guard.enviar_hud(HudCommand::UpdateConfig(hud_cfg));
+                let upd_channel = guard.config.updater.channel;
+                let upd_mode = guard.config.updater.mode;
+                guard.updater.actualizar_preferencias(upd_channel, upd_mode);
                 Ok(json!({ "applied": true, "restart_pipeline": restart_pipeline }))
             }
-            IpcMethod::UpdaterCheck => Ok(json!({
-                "update_available": false,
-                "release": Value::Null
-            })),
-            IpcMethod::UpdaterInstall => {
+            IpcMethod::UpdaterStatus => {
                 let guard = self.bloquear()?;
-                let puede_ahora = guard.fsm.puede_aplicar_actualizacion();
-                Ok(json!({ "scheduled": true, "can_apply_immediately": puede_ahora }))
+                let status = guard.updater.estado_snapshot(
+                    guard.fsm.mode(),
+                    guard.active_game.as_deref(),
+                    guard.config.updater.show_whats_new,
+                    guard.config.updater.last_seen_version.as_deref(),
+                );
+                serializar_valor(status)
+            }
+            IpcMethod::UpdaterCheck => {
+                let params: UpdaterCheckParams = if req.params.is_null() {
+                    UpdaterCheckParams::default()
+                } else {
+                    serde_json::from_value(req.params.clone()).unwrap_or_default()
+                };
+                let mut guard = self.bloquear()?;
+                let channel = params.channel.unwrap_or(guard.config.updater.channel);
+                let mode = guard.fsm.mode();
+                let active_game = guard.active_game.clone();
+                let show_wn = guard.config.updater.show_whats_new;
+                let seen = guard.config.updater.last_seen_version.clone();
+                let res = guard.updater.comprobar_con_http(
+                    channel,
+                    params.force,
+                    mode,
+                    active_game.as_deref(),
+                    show_wn,
+                    seen.as_deref(),
+                )?;
+                if res.update_available
+                    && let Some(rel) = &res.release
+                {
+                    guard.emitir_evento(
+                        IpcEventName::Warning,
+                        &WarningEvent {
+                            code: "UPDATE_AVAILABLE".to_owned(),
+                            message: format!(
+                                "Nueva versión de Mamba disponible: v{} ({})",
+                                rel.version, rel.headline
+                            ),
+                        },
+                    );
+                }
+                serializar_valor(res)
+            }
+            IpcMethod::UpdaterDownload => {
+                let mut guard = self.bloquear()?;
+                let mode = guard.fsm.mode();
+                let active_game = guard.active_game.clone();
+                let show_wn = guard.config.updater.show_whats_new;
+                let seen = guard.config.updater.last_seen_version.clone();
+                let transport = HttpReleaseTransport::nuevo();
+                let res = guard.updater.descargar_y_verificar(
+                    &transport,
+                    mode,
+                    active_game.as_deref(),
+                    show_wn,
+                    seen.as_deref(),
+                );
+                match res {
+                    Ok(ok) => {
+                        guard.emitir_evento(
+                            IpcEventName::Warning,
+                            &WarningEvent {
+                                code: "UPDATE_READY".to_owned(),
+                                message: "Actualización verificada (SHA-256 + Ed25519 ✓) y lista para instalar."
+                                    .to_owned(),
+                            },
+                        );
+                        serializar_valor(ok)
+                    }
+                    Err(err) => {
+                        guard.emitir_evento(
+                            IpcEventName::Warning,
+                            &WarningEvent {
+                                code: "UPDATE_VERIFICATION_FAILED".to_owned(),
+                                message: err.to_string(),
+                            },
+                        );
+                        Err(err)
+                    }
+                }
+            }
+            IpcMethod::UpdaterInstall => {
+                let params: UpdaterInstallParams = if req.params.is_null() {
+                    UpdaterInstallParams::default()
+                } else {
+                    serde_json::from_value(req.params.clone()).unwrap_or_default()
+                };
+                let mut guard = self.bloquear()?;
+                let mode = guard.fsm.mode();
+                let active_game = guard.active_game.clone();
+                let show_wn = guard.config.updater.show_whats_new;
+                let seen = guard.config.updater.last_seen_version.clone();
+                let launcher = ProcessInstallerLauncher;
+                let res = guard.updater.solicitar_instalacion(
+                    mode,
+                    active_game.as_deref(),
+                    params.defer_until_idle,
+                    &launcher,
+                    show_wn,
+                    seen.as_deref(),
+                )?;
+                serializar_valor(res)
+            }
+            IpcMethod::UpdaterDismissWhatsNew => {
+                let params: DismissWhatsNewParams = serde_json::from_value(req.params.clone())
+                    .map_err(|e| MambaError::Validacion {
+                        campo: "params".to_owned(),
+                        detalle: format!(
+                            "parámetros inválidos para updater.dismiss_whats_new: {e}"
+                        ),
+                    })?;
+                let mut guard = self.bloquear()?;
+                guard.config.updater.last_seen_version = Some(params.version.clone());
+                guard.base_config.updater.last_seen_version = Some(params.version.clone());
+                if params.disable_future {
+                    guard.config.updater.show_whats_new = false;
+                    guard.base_config.updater.show_whats_new = false;
+                }
+                guard.config.guardar_atomico(&self.config_path)?;
+                serializar_valor(DismissWhatsNewResult {
+                    ok: true,
+                    last_seen_version: params.version,
+                    show_whats_new: guard.config.updater.show_whats_new,
+                })
+            }
+            IpcMethod::DiagnosticsExportBundle => {
+                let params: ExportDiagnosticsParams = if req.params.is_null() {
+                    ExportDiagnosticsParams::default()
+                } else {
+                    serde_json::from_value(req.params.clone()).unwrap_or_default()
+                };
+                let targets = listar_objetivos_y_encoders().ok();
+                let encoders = targets.map(|t| t.encoders).unwrap_or_default();
+
+                let mut guard = self.bloquear()?;
+                let ram_mb = guard.metrics.ram_mb();
+                let cpu_pct = guard.metrics.cpu_pct();
+                let disk_free_gb = ProcessMetricsSampler::disco_libre_gb(&self.data_dir);
+                let active_game = guard
+                    .recording
+                    .as_ref()
+                    .map(|r| r.info().game_name.clone())
+                    .or_else(|| guard.active_game.clone());
+                let encoder = guard
+                    .recording
+                    .as_ref()
+                    .map(|r| r.info().encoder_name.clone())
+                    .unwrap_or_else(|| guard.detected_encoder.clone());
+                let dropped_frames = guard
+                    .recording
+                    .as_ref()
+                    .map(ActiveRecordingSession::dropped_frames)
+                    .unwrap_or(guard.last_dropped_frames);
+                let replay_fill_sec = guard
+                    .replay_ring
+                    .as_ref()
+                    .map_or(0, |r| r.stats().fill_secs);
+
+                let status = DaemonStatus {
+                    mode: guard.fsm.mode(),
+                    tray_state: guard.fsm.tray_state(),
+                    active_game,
+                    encoder,
+                    ram_mb,
+                    cpu_pct,
+                    gpu_enc_pct: 0.0,
+                    dropped_frames,
+                    replay_fill_sec,
+                    disk_free_gb,
+                    daemon_pid: Pid(std::process::id()),
+                    pipe_name: self.pipe_name.clone(),
+                    vu_shm_name: self.vu_shm_name.clone(),
+                    uptime_ms,
+                };
+                let audio_sessions = guard.audio.listar_sesiones()?;
+                let cfg_snap = guard.config.clone();
+                let res = exportar_paquete_diagnostico(
+                    &self.data_dir,
+                    &cfg_snap,
+                    &status,
+                    &audio_sessions,
+                    &encoders,
+                    params.sanitize_user_paths,
+                )?;
+                serializar_valor(res)
             }
             IpcMethod::StudioExportClip => {
                 let params: ExportClipParams =
@@ -1237,6 +1441,16 @@ impl DaemonContext {
             guard.emitir_evento(IpcEventName::ClipSaved, &ClipSavedEvent { clip_meta: meta });
         }
         let _ = ejecutar_auto_prune(guard.db.conexion(), &guard.config, &self.data_dir, false);
+        let mode_after = guard.fsm.mode();
+        let game_after = guard.active_game.clone();
+        let launcher = ProcessInstallerLauncher;
+        if let Ok(true) =
+            guard
+                .updater
+                .notificar_inactivo(mode_after, game_after.as_deref(), &launcher)
+        {
+            info!("Actualización diferida iniciada automáticamente al finalizar la grabación");
+        }
 
         let dur_secs = u32::try_from(mux_stats.duration_ms.raw() / 1_000).unwrap_or(0);
         let privacy = self.privacy_paused.load(Ordering::Acquire);
@@ -1537,6 +1751,16 @@ impl DaemonContext {
             guard.emitir_evento(IpcEventName::ClipSaved, &ClipSavedEvent { clip_meta: meta });
         }
         let _ = ejecutar_auto_prune(guard.db.conexion(), &guard.config, &self.data_dir, false);
+        let mode_after = guard.fsm.mode();
+        let game_after = guard.active_game.clone();
+        let launcher = ProcessInstallerLauncher;
+        if let Ok(true) =
+            guard
+                .updater
+                .notificar_inactivo(mode_after, game_after.as_deref(), &launcher)
+        {
+            info!("Actualización diferida iniciada automáticamente al finalizar la grabación");
+        }
 
         let privacy = self.privacy_paused.load(Ordering::Acquire);
         guard.sincronizar_hud_estado(privacy);

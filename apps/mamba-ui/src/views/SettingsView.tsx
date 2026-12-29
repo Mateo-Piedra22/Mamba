@@ -4,6 +4,7 @@ import { calcularBitrateDiscord, estimarImpacto } from "../lib/costos";
 import { formatearBytes } from "../lib/format";
 import type {
   DaemonStatus,
+  ExportDiagnosticsResult,
   FivemAudioMode,
   GameProfileItem,
   HudCorner,
@@ -13,6 +14,8 @@ import type {
   ReplayStorageMode,
   SaveProfileParams,
   StorageUsageSummary,
+  UpdateChannel,
+  UpdateMode,
   VideoCodec,
 } from "../lib/ipc";
 import type { PingDiagnostic } from "../store/daemonStore";
@@ -23,7 +26,9 @@ type SettingsTab =
   | "hotkeys"
   | "perfiles"
   | "hud"
-  | "almacenamiento";
+  | "almacenamiento"
+  | "actualizaciones"
+  | "diagnostico";
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "video", label: "Video" },
@@ -32,6 +37,8 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "perfiles", label: "Perfiles por Juego" },
   { id: "hud", label: "HUD & Sonidos" },
   { id: "almacenamiento", label: "Almacenamiento" },
+  { id: "actualizaciones", label: "Actualizaciones" },
+  { id: "diagnostico", label: "Diagnóstico" },
 ];
 
 interface SettingsViewProps {
@@ -40,11 +47,15 @@ interface SettingsViewProps {
   storageUsage: StorageUsageSummary | null;
   status: DaemonStatus | null;
   lastPing: PingDiagnostic | null;
+  lastDiagnostics: ExportDiagnosticsResult | null;
   isBusy: boolean;
+  isExportingDiag: boolean;
   onUpdateConfig: (patch: Record<string, unknown>, msg?: string) => Promise<boolean>;
   onSaveProfile: (params: SaveProfileParams) => Promise<boolean>;
   onRunAutoPrune: () => Promise<void>;
   onTestPing: () => Promise<void>;
+  onExportDiagnostics: (sanitizeUserPaths: boolean) => Promise<ExportDiagnosticsResult | null>;
+  onOpenChangelogs: () => void;
   onOpenOnboarding: () => void;
 }
 
@@ -57,14 +68,19 @@ export function SettingsView({
   storageUsage,
   status,
   lastPing,
+  lastDiagnostics,
   isBusy,
+  isExportingDiag,
   onUpdateConfig,
   onSaveProfile,
   onRunAutoPrune,
   onTestPing,
+  onExportDiagnostics,
+  onOpenChangelogs,
   onOpenOnboarding,
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>("video");
+  const [sanitizePaths, setSanitizePaths] = useState(true);
   const [profileName, setProfileName] = useState("");
   const [profileExe, setProfileExe] = useState("");
   const [profileCodec, setProfileCodec] = useState<VideoCodec>("h264");
@@ -750,6 +766,147 @@ export function SettingsView({
                   </ActionButton>
                 </div>
               </div>
+            </div>
+          </Panel>
+        ) : null}
+
+        {activeTab === "actualizaciones" ? (
+          <Panel
+            title="Auto-Updater Verificado (Ed25519 + SHA-256)"
+            subtitle="Consultas opcionales a GitHub Releases; jamás reinicia durante una grabación"
+            badge={<Badge tone="venom">Zero Trust ✓</Badge>}
+          >
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="set-upd-channel" className="mb-1 block text-xs font-medium text-text-secondary">
+                    Canal de actualizaciones
+                  </label>
+                  <select
+                    id="set-upd-channel"
+                    value={config.updater.channel}
+                    onChange={(e) => {
+                      void onUpdateConfig(
+                        { updater: { channel: e.target.value as UpdateChannel } },
+                        "Canal de actualizaciones actualizado",
+                      );
+                    }}
+                    className="mamba-border-strong w-full rounded-lg border bg-interactive px-3 py-2 text-xs text-text-primary"
+                  >
+                    <option value="stable">Estable (recomendado)</option>
+                    <option value="beta">Beta / Pre-release (opt-in)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="set-upd-mode" className="mb-1 block text-xs font-medium text-text-secondary">
+                    Comportamiento de actualizaciones
+                  </label>
+                  <select
+                    id="set-upd-mode"
+                    value={config.updater.mode ?? "notify"}
+                    onChange={(e) => {
+                      const mode = e.target.value as UpdateMode;
+                      void onUpdateConfig(
+                        { updater: { mode, auto_check: mode !== "manual" } },
+                        "Preferencia de actualizaciones guardada",
+                      );
+                    }}
+                    className="mamba-border-strong w-full rounded-lg border bg-interactive px-3 py-2 text-xs text-text-primary"
+                  >
+                    <option value="auto">Automático (descargar e instalar al cerrar)</option>
+                    <option value="notify">Solo notificar (yo elijo cuándo bajar)</option>
+                    <option value="manual">Manual (cero peticiones de red en segundo plano)</option>
+                  </select>
+                </div>
+              </div>
+
+              <ToggleSwitch
+                label='Mostrar modal "Qué hay de nuevo" al abrir tras actualizar'
+                description="Resume mejoras y métricas de rendimiento de la versión recién instalada"
+                checked={config.updater.show_whats_new ?? true}
+                onChange={(val) => {
+                  void onUpdateConfig({ updater: { show_whats_new: val } });
+                }}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <p className="text-xs text-text-muted">
+                  Antes de instalar, Mamba respalda <code>config.toml</code> y <code>mamba.db</code> en{" "}
+                  <code>backups/backup-vX.Y.Z/</code>.
+                </p>
+                <ActionButton size="sm" variant="primary" onClick={onOpenChangelogs}>
+                  Abrir Novedades y Actualizador
+                </ActionButton>
+              </div>
+            </div>
+          </Panel>
+        ) : null}
+
+        {activeTab === "diagnostico" ? (
+          <Panel
+            title="Diagnóstico Local y Soporte"
+            subtitle="100 % local — genera un paquete .zip sanitizado listo para adjuntar en GitHub Issues"
+          >
+            <div className="space-y-4">
+              <ToggleSwitch
+                label="Sanitizar rutas personales de usuario"
+                description="Reemplaza C:\Users\<tu_usuario> por C:\Users\<USUARIO> y redacta cualquier secreto preventivo"
+                checked={sanitizePaths}
+                onChange={setSanitizePaths}
+              />
+
+              <div className="mamba-border-subtle flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-elevated p-3.5 text-xs">
+                <div>
+                  <p className="font-semibold text-text-primary">
+                    Paquete de Diagnóstico (.zip)
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-text-muted">
+                    Incluye logs recientes, encoders GPU, estado del daemon, sesiones WASAPI y{" "}
+                    <code>config.toml</code> sanitizado.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={isBusy}
+                    onClick={() => {
+                      void onTestPing();
+                    }}
+                  >
+                    {lastPing ? `Ping IPC (${lastPing.rttMs.toFixed(1)} ms)` : "Probar Ping IPC"}
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    variant="primary"
+                    disabled={isExportingDiag}
+                    onClick={() => {
+                      void onExportDiagnostics(sanitizePaths);
+                    }}
+                  >
+                    {isExportingDiag
+                      ? "Generando paquete..."
+                      : "Exportar Paquete de Diagnóstico (.zip)"}
+                  </ActionButton>
+                </div>
+              </div>
+
+              {lastDiagnostics ? (
+                <div className="mamba-border-venom rounded-xl border bg-venom-soft p-3.5 text-xs">
+                  <p className="font-semibold text-venom">
+                    Paquete generado correctamente ({formatearBytes(lastDiagnostics.size_bytes)})
+                  </p>
+                  <p className="mamba-tabular mt-1 break-all text-text-primary">
+                    {lastDiagnostics.zip_path}
+                  </p>
+                  <p className="mt-1 text-[11px] text-text-secondary">
+                    Archivos incluidos ({lastDiagnostics.files_included.length}):{" "}
+                    {lastDiagnostics.files_included.join(", ")}
+                  </p>
+                </div>
+              ) : null}
             </div>
           </Panel>
         ) : null}

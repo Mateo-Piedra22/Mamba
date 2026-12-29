@@ -15,6 +15,7 @@ const repoRoot = path.resolve(__dirname, "..");
 
 const RUST_IPC_PATH = path.join(repoRoot, "crates", "mamba-common", "src", "ipc.rs");
 const RUST_STUDIO_IPC_PATH = path.join(repoRoot, "crates", "mamba-common", "src", "studio_ipc.rs");
+const RUST_UPDATER_IPC_PATH = path.join(repoRoot, "crates", "mamba-common", "src", "updater_ipc.rs");
 const TS_IPC_PATH = path.join(repoRoot, "apps", "mamba-ui", "src", "lib", "ipc.ts");
 const FIXTURE_PATH = path.join(repoRoot, "fixtures", "vectores_paridad.json");
 
@@ -79,7 +80,13 @@ function compararConjuntos(etiqueta, origenA, listaA, origenB, listaB, errores) 
 }
 
 function main() {
-  for (const archivo of [RUST_IPC_PATH, RUST_STUDIO_IPC_PATH, TS_IPC_PATH, FIXTURE_PATH]) {
+  for (const archivo of [
+    RUST_IPC_PATH,
+    RUST_STUDIO_IPC_PATH,
+    RUST_UPDATER_IPC_PATH,
+    TS_IPC_PATH,
+    FIXTURE_PATH,
+  ]) {
     if (!fs.existsSync(archivo)) {
       console.error(`Error: archivo requerido inexistente: ${archivo}`);
       process.exit(1);
@@ -87,7 +94,7 @@ function main() {
   }
 
   const rustSource = fs.readFileSync(RUST_IPC_PATH, "utf8");
-  const rustCombinedSource = `${rustSource}\n${fs.readFileSync(RUST_STUDIO_IPC_PATH, "utf8")}`;
+  const rustCombinedSource = `${rustSource}\n${fs.readFileSync(RUST_STUDIO_IPC_PATH, "utf8")}\n${fs.readFileSync(RUST_UPDATER_IPC_PATH, "utf8")}`;
   const tsSource = fs.readFileSync(TS_IPC_PATH, "utf8");
   const fixture = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8"));
 
@@ -164,6 +171,21 @@ function main() {
     "StitchClipsResult",
     "CopyClipboardParams",
     "CopyClipboardResult",
+    "ChangelogItem",
+    "ChangelogSection",
+    "PlatformArtifact",
+    "ReleaseManifest",
+    "UpdaterStatusResult",
+    "UpdaterCheckParams",
+    "UpdaterCheckResult",
+    "UpdaterDownloadParams",
+    "UpdaterDownloadResult",
+    "UpdaterInstallParams",
+    "UpdaterInstallResult",
+    "DismissWhatsNewParams",
+    "DismissWhatsNewResult",
+    "ExportDiagnosticsParams",
+    "ExportDiagnosticsResult",
   ];
   for (const tipo of tiposRequeridos) {
     if (!rustCombinedSource.includes(`pub struct ${tipo}`)) {

@@ -112,7 +112,9 @@ impl MambaPaths {
             self.data_dir(),
             &self.logs_dir(),
             &self.replay_cache_dir(),
+            &self.updates_cache_dir(),
             &self.backups_dir(),
+            &self.diagnostics_dir(),
             &self.addons_dir(),
         ];
         for dir in dirs {
@@ -176,6 +178,24 @@ impl MambaPaths {
     #[must_use]
     pub fn addons_dir(&self) -> PathBuf {
         self.data_dir.join("addons")
+    }
+
+    /// Carpeta de descarga temporal de instaladores verificados (`cache/updates/`).
+    #[must_use]
+    pub fn updates_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("cache").join("updates")
+    }
+
+    /// Ruta del archivo de historial offline de changelogs (`changelog-history.json`).
+    #[must_use]
+    pub fn changelog_history_path(&self) -> PathBuf {
+        self.data_dir.join("changelog-history.json")
+    }
+
+    /// Carpeta de paquetes de diagnóstico exportados (`diagnostics/`).
+    #[must_use]
+    pub fn diagnostics_dir(&self) -> PathBuf {
+        self.data_dir.join("diagnostics")
     }
 }
 

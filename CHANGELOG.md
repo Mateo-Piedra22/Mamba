@@ -6,7 +6,50 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 
 ---
 
-## [Unreleased] — Fase M4 Completada (Studio UI "Obsidian & Venom", Biblioteca Virtualizada, Trimmer Multi-Pista y Compresor 1-Click Discord)
+## [Unreleased]
+
+- Preparación para Fase M6 (ecosistema modular de Add-ons opt-in).
+
+---
+
+## [1.0.0] - 2026-12-29 — Lanzamiento Oficial de Mamba v1.0.0 (Empaquetado NSIS, Auto-Updater Ed25519 y Changelogs In-App)
+
+### FiveM
+- **Espera inteligente sin interrupciones con FiveM activo**: El actualizador automático detecta grabación activa o sesiones de FiveM (`GTAProcess` + `ChromeBrowser`) y difiere automáticamente la actualización a `DeferredWait` ("Instalar al terminar grabación / al cerrar").
+- **FiveM Smart Group completo en `v1.0.0`**: Captura dual-proceso WASAPI (`GTAProcess` + `ChromeBrowser`/CEF deduplicado), switch 1-click Unificado / Pro-Split con re-enganche `< 150 ms`, Fix `4:3 Stretched → 16:9` en GPU y perfiles automáticos por juego.
+
+### Nuevo
+- **Crate `crates/mamba-updater` (`#![forbid(unsafe_code)]`)**:
+  - Cliente HTTPS liviano (`ureq`) para `latest.json` en GitHub Releases con soporte para canales `Estable` / `Beta` y modos `Automático` / `Solo notificar` / `Manual`.
+  - **Verificación criptográfica doble obligatoria (`SHA-256` + `Ed25519`)**: valida el mensaje canónico `mamba-release-v1:{version}:{channel}:{sha256}:{size_bytes}` con clave pública embebida (inyectable vía `MAMBA_SIGNING_PUBLIC_KEY_B64` en Release CI), abortando y eliminando temporales `.part` ante cualquier alteración.
+  - **Respaldo automático pre-actualización y rollback atómico**: crea `backups/backup-vX.Y.Z/` con copias verificadas por SHA-256 de `config.toml` y `mamba.db` antes de lanzar el instalador silencioso `/S`.
+  - **Parser estructurado de `CHANGELOG.md` + caché offline (`changelog-history.json`)** y escritor ZIP Deflate puro (`ZipArchiveWriter`, cero dependencias pesadas).
+- **Vista 6 — Novedades y Actualizador (`ChangelogsView`) + Modal `"Qué hay de nuevo"` (`WhatsNewModal`)**:
+  - Diseño editorial "Obsidian & Venom" con banner de versión, tarjetas de highlights, pills de categoría (`FiveM`, `Nuevo`, `Rendimiento` con `metric_badge`, `Correcciones`), acordeón técnico con SHA-256 y firma Ed25519, historial offline completo y barra de descarga con velocidad `MB/s` y badge `Firma Ed25519 verificada ✓`.
+  - Modal automático `"Qué hay de nuevo"` al abrir tras actualizar con opción `"No mostrar automáticamente al actualizar"`.
+- **Exportador de Paquete de Diagnóstico Sanitizado (`.zip`) en `Ajustes → Diagnóstico`**:
+  - Genera un `.zip` local con logs recientes, estado del daemon, encoders GPU, sesiones WASAPI y `config_sanitizado.toml` reemplazando `C:\Users\<usuario>` por `C:\Users\<USUARIO>` y redactando posibles secretos.
+- **Empaquetado Windows Oficial y Release CI/CD**:
+  - Generador multi-resolución `.ico` (`scripts/generar-iconos.mjs`, 7 tamaños `16..256 px` desde SVG oficiales).
+  - Instalador NSIS sin privilegios de administrador (`installer/mamba.nsi`, compresión `/SOLID lzma`, `%LOCALAPPDATA%\Programs\Mamba`, chequeo de WebView2 Evergreen, inicio con Windows opcional, desinstalador limpio y modo silencioso `/S`).
+  - Empaquetado Portable (`Mamba-Portable-1.0.0-x64.zip` con `mamba.portable` y `./portable_data/`), generador firmado `latest.json` (`scripts/generar-latest-json.mjs`) y workflow `.github/workflows/release.yml` en español (`es-AR`).
+- **Contratos IPC SSOT ampliados (30 métodos + 6 eventos)**: agregados `updater.status`, `updater.download`, `updater.dismiss_whats_new` y `diagnostics.export_bundle` sincronizados entre Rust, TypeScript, `fixtures/vectores_paridad.json` y `scripts/verificar-ipc.mjs`.
+
+### Rendimiento
+- **Instalador NSIS ultra-compacto**: `Mamba-Setup-1.0.0-x64.exe` compilado con LTO fat + `/SOLID lzma` casi 4x por debajo del límite de 15 MB [3.96 MiB]
+- **Paquete Portable ligero**: `Mamba-Portable-1.0.0-x64.zip` listo para pendrive sin instalación [5.37 MiB]
+- **Consumo en reposo en System Tray (Test 1)**: `mamba-daemon.exe` verificado en Windows 11 x64 con `0.069 %` CPU y cero fugas de handles [1.19 MB RAM]
+- **Cero crecimiento de memoria tras 20 ciclos UI (Test 5)**: abrir y cerrar `mamba-ui.exe` 20 veces deja `0` procesos WebView2 residuales y `0.00 MB` de crecimiento en el daemon [0.00 MB RAM]
+- **Sincronización de audio 60 min (Test 3)**: resampler Hermite+PI con RNNoise y 5 pistas `fMP4` mantiene deriva mínima con 0 underruns [0.07 ms drift]
+- **Compresor 1-Click Discord 10 MB (Test 6)**: recorte y remix multipista de clip de 90 s listo con `CF_HDROP` en milisegundos [8 ms]
+
+### Correcciones
+- **Higiene de procesos y rollback ante fallo de actualización**: el instalador NSIS cierra instancias previas limpiamente antes de reemplazar binarios y `mamba-updater` verifica SHA-256 de respaldos antes de ejecutar rollback sin tocar archivos vivos si el backup está dañado.
+- **Compilación de íconos multi-resolución en Tauri**: actualizado `apps/mamba-ui/src-tauri/build.rs` para incrustar los 7 tamaños estándar (`16..256 px`) en `icon.ico`.
+
+---
+
+## [0.4.0] - 2026-12-29 — Fase M4 Completada (Studio UI "Obsidian & Venom", Biblioteca Virtualizada, Trimmer Multi-Pista y Compresor 1-Click Discord)
 
 ### Nuevo (Fase M4)
 - **Motor de Estudio ISO-BMFF en `mamba-mux` (`studio.rs`, `#![forbid(unsafe_code)]`)**:

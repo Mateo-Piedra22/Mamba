@@ -12,6 +12,8 @@ import type {
   IpcResponse,
   ListAudioSessionsResult,
   ListCaptureTargetsResult,
+  ReleaseManifest,
+  UpdaterStatusResult,
 } from "../lib/ipc";
 import { daemonStore } from "../store/daemonStore";
 
@@ -306,9 +308,81 @@ const MOCK_CLIP_DETAIL: GetClipDetailResult = {
   file_exists: true,
 };
 
-function instalarPuenteMock(overrides?: Partial<{ onboardingDone: boolean; exitSpy: () => void }>) {
+const MOCK_RELEASE_V1: ReleaseManifest = {
+  version: "1.0.0",
+  channel: "stable",
+  pub_date: "2026-12-29T18:00:00Z",
+  min_os_build: 19041,
+  headline: "Mamba v1.0.0 — Instalador NSIS, Auto-Updater Ed25519 y Changelogs In-App",
+  highlights: [
+    "Verificación criptográfica doble SHA-256 + Ed25519 en cada actualización.",
+    "Instalador NSIS sin privilegios de admin por debajo de 15 MB.",
+  ],
+  sections: [
+    {
+      category: "fivem",
+      label: "FiveM",
+      items: [
+        {
+          title: "Espera inteligente con FiveM activo",
+          detail: "Jamás reinicia ni interrumpe mientras grabás o jugás FiveM.",
+        },
+      ],
+    },
+    {
+      category: "perf",
+      label: "Rendimiento",
+      items: [
+        {
+          title: "Daemon residente ultra-ligero",
+          detail: "Consumo en reposo verificado en System Tray.",
+          metric_badge: "5.8 MB RAM",
+        },
+      ],
+    },
+  ],
+  platforms: {
+    "windows-x86_64": {
+      url: "https://github.com/Mateo-Piedra22/Mamba/releases/download/v1.0.0/Mamba-Setup-1.0.0-x64.exe",
+      portable_url:
+        "https://github.com/Mateo-Piedra22/Mamba/releases/download/v1.0.0/Mamba-Portable-1.0.0-x64.zip",
+      sha256: "a".repeat(64),
+      signature: "ZmFrZV9lZDI1NTE5X3NpZ25hdHVyZQ==",
+      size_bytes: 9_800_000,
+    },
+  },
+};
+
+function instalarPuenteMock(
+  overrides?: Partial<{
+    onboardingDone: boolean;
+    showWhatsNew: boolean;
+    updateReadyDeferred: boolean;
+    exitSpy: () => void;
+  }>,
+) {
   const calls: IpcRequest[] = [];
   let fivemMode: "unified" | "pro_split" = "pro_split";
+  let showWhatsNew = overrides?.showWhatsNew ?? false;
+  let updaterState: UpdaterStatusResult = {
+    phase: overrides?.updateReadyDeferred ? "ready_to_install" : "up_to_date",
+    current_version: "1.0.0",
+    channel: "stable",
+    mode: "notify",
+    downloaded_bytes: overrides?.updateReadyDeferred ? 9_800_000 : 0,
+    total_bytes: overrides?.updateReadyDeferred ? 9_800_000 : 0,
+    speed_mbps: overrides?.updateReadyDeferred ? 24.5 : 0,
+    sha256_verified: Boolean(overrides?.updateReadyDeferred),
+    ed25519_verified: Boolean(overrides?.updateReadyDeferred),
+    can_apply_now: !overrides?.updateReadyDeferred,
+    deferred_reason: overrides?.updateReadyDeferred
+      ? "Hay una grabación en curso. La actualización se aplicará automáticamente al finalizar."
+      : undefined,
+    pending_release: overrides?.updateReadyDeferred ? MOCK_RELEASE_V1 : undefined,
+    history: [MOCK_RELEASE_V1],
+    show_whats_new_modal: showWhatsNew,
+    whats_new_release: MOCK_RELEASE_V1,
+  };
   const cfg = structuredClone(MOCK_CONFIG);
   if (overrides?.onboardingDone !== undefined) {
     cfg.config.onboarding_completed = overrides.onboardingDone;
@@ -414,6 +488,84 @@ function instalarPuenteMock(overrides?: Partial<{ onboardingDone: boolean; exitS
               freed_bytes: 42_000_000,
               protected_skipped: 1,
               storage_usage: cfg.storage_usage,
+            },
+          };
+        case "updater.status":
+          return {
+            id: req.id,
+            ok: true,
+            result: { ...updaterState, show_whats_new_modal: showWhatsNew },
+          };
+        case "updater.check":
+          updaterState = {
+            ...updaterState,
+            phase: "update_available",
+            pending_release: MOCK_RELEASE_V1,
+          };
+          return {
+            id: req.id,
+            ok: true,
+            result: {
+              update_available: true,
+              current_version: "1.0.0-rc1",
+              release: MOCK_RELEASE_V1,
+              status: updaterState,
+            },
+          };
+        case "updater.download":
+          updaterState = {
+            ...updaterState,
+            phase: "ready_to_install",
+            downloaded_bytes: 9_800_000,
+            total_bytes: 9_800_000,
+            speed_mbps: 28.4,
+            sha256_verified: true,
+            ed25519_verified: true,
+          };
+          return {
+            id: req.id,
+            ok: true,
+            result: {
+              verified: true,
+              installer_path: "C:\\Users\\Test\\AppData\\Local\\Mamba\\cache\\updates\\Mamba-Setup-1.0.0-x64.exe",
+              sha256: "a".repeat(64),
+              ed25519_verified: true,
+              size_bytes: 9_800_000,
+              status: updaterState,
+            },
+          };
+        case "updater.install":
+          updaterState = {
+            ...updaterState,
+            phase: "deferred_wait",
+          };
+          return {
+            id: req.id,
+            ok: true,
+            result: {
+              scheduled: true,
+              applied_immediately: false,
+              deferred: true,
+              message: "Instalación programada al terminar la grabación.",
+              status: updaterState,
+            },
+          };
+        case "updater.dismiss_whats_new":
+          showWhatsNew = false;
+          return {
+            id: req.id,
+            ok: true,
+            result: { ok: true, last_seen_version: "1.0.0", show_whats_new: true },
+          };
+        case "diagnostics.export_bundle":
+          return {
+            id: req.id,
+            ok: true,
+            result: {
+              zip_path: "C:\\Users\\Test\\AppData\\Local\\Mamba\\diagnostics\\Mamba-Diagnostico-20261229.zip",
+              size_bytes: 48_120,
+              files_included: ["sistema.json", "audio_sesiones.json", "config_sanitizado.toml", "LEEME.txt"],
+              sanitized: true,
             },
           };
         default:
@@ -543,5 +695,37 @@ describe("Mamba Studio UI (Fase M4 — Obsidian & Venom)", () => {
     expect(screen.getByText("Fallo simulado de UI")).toBeInTheDocument();
 
     consoleErrorSpy.mockRestore();
+  });
+
+  it("muestra modal Qué hay de nuevo, Vista 6 Changelogs con firma Ed25519 y exporta Diagnóstico .zip", async () => {
+    const user = userEvent.setup();
+    instalarPuenteMock({ showWhatsNew: true, updateReadyDeferred: true });
+
+    render(<App autoPoll={true} />);
+
+    // Modal automático "Qué hay de nuevo"
+    expect(await screen.findByText(/Qué hay de nuevo en Mamba v1\.0\.0/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Entendido" }));
+
+    // Vista 6: Novedades y Actualizador
+    await user.click(screen.getByRole("button", { name: /^Novedades/i }));
+    expect(await screen.findByText("Novedades y Actualizador")).toBeInTheDocument();
+    expect(screen.getByText("Firma Ed25519 verificada ✓")).toBeInTheDocument();
+    expect(screen.getByText("5.8 MB RAM")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Instalar al terminar grabación" }),
+    ).toBeInTheDocument();
+
+    // Acordeón técnico SHA-256
+    await user.click(screen.getByText("Detalles técnicos y hashes SHA-256"));
+    expect(screen.getByText("a".repeat(64))).toBeInTheDocument();
+
+    // Ajustes -> Diagnóstico -> Exportar Paquete de Diagnóstico (.zip)
+    await user.click(screen.getByRole("button", { name: /^Ajustes/i }));
+    await user.click(screen.getByRole("tab", { name: "Diagnóstico" }));
+    await user.click(
+      screen.getByRole("button", { name: "Exportar Paquete de Diagnóstico (.zip)" }),
+    );
+    expect(await screen.findByText(/Mamba-Diagnostico-20261229\.zip/i)).toBeInTheDocument();
   });
 });

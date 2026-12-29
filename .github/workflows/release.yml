@@ -1,0 +1,139 @@
+name: Publicación Oficial de Mamba (Windows x64)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versión semántica a empaquetar sin prefijo v (ej. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compilar-empaquetar-publicar:
+    name: Compilar, Empaquetar NSIS/Portable, Firmar Ed25519 y Publicar Release
+    runs-on: windows-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Determinar versión y canal de publicación
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}".TrimStart('v')
+          } else {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          }
+          $isPre = $ver.Contains('-')
+          $channel = if ($isPre) { "beta" } else { "stable" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$($isPre.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Configurar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Configurar Node.js desde .node-version
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "apps/mamba-ui/pnpm-lock.yaml"
+
+      - name: Configurar toolchain Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cachear artefactos de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Derivar clave pública Ed25519 desde GitHub Secret para embeber en binario
+        shell: pwsh
+        env:
+          MAMBA_SIGNING_PRIVATE_KEY: ${{ secrets.MAMBA_SIGNING_PRIVATE_KEY }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:MAMBA_SIGNING_PRIVATE_KEY)) {
+            $pub = node scripts/generar-latest-json.mjs --derivar-publica
+            "MAMBA_SIGNING_PUBLIC_KEY_B64=$pub" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Host "Clave pública Ed25519 derivada e inyectada para compilación."
+          } else {
+            Write-Error "Falta el secreto MAMBA_SIGNING_PRIVATE_KEY en GitHub Actions Secrets."
+            exit 1
+          }
+
+      - name: Ejecutar auditorías SSOT previas al release
+        run: |
+          node scripts/verificar-ui.mjs
+          node scripts/verificar-ipc.mjs
+          node scripts/verificar-docs.mjs
+
+      - name: Compilar Studio UI (producción)
+        run: |
+          pnpm --dir apps/mamba-ui install --frozen-lockfile
+          pnpm --dir apps/mamba-ui typecheck
+          pnpm --dir apps/mamba-ui lint
+          pnpm --dir apps/mamba-ui test
+          pnpm --dir apps/mamba-ui build
+
+      - name: Generar íconos multi-resolución (.ico) desde SVG oficiales
+        run: node scripts/generar-iconos.mjs
+
+      - name: Compilar binarios release (mamba-daemon y mamba-ui con LTO)
+        run: cargo build --release --locked -p mamba-daemon -p mamba-ui
+
+      - name: Verificar pruebas del workspace antes de empaquetar
+        run: cargo test --workspace --locked
+
+      - name: Empaquetar instalador NSIS (<= 15 MB), Portable ZIP y SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          node scripts/empaquetar-release.mjs --version "${{ steps.meta.outputs.version }}"
+
+      - name: Generar y firmar latest.json con Ed25519
+        shell: pwsh
+        env:
+          MAMBA_SIGNING_PRIVATE_KEY: ${{ secrets.MAMBA_SIGNING_PRIVATE_KEY }}
+        run: |
+          node scripts/generar-latest-json.mjs `
+            --version "${{ steps.meta.outputs.version }}" `
+            --channel "${{ steps.meta.outputs.channel }}" `
+            --installer "dist-release/Mamba-Setup-${{ steps.meta.outputs.version }}-x64.exe" `
+            --portable "dist-release/Mamba-Portable-${{ steps.meta.outputs.version }}-x64.zip" `
+            --out "dist-release/latest.json"
+
+      - name: Publicar GitHub Release con artefactos firmados
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: Mamba v${{ steps.meta.outputs.version }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: false
+          body: |
+            ## Mamba v${{ steps.meta.outputs.version }}
+
+            Grabador de juegos/pantalla e Instant Replay **100 % local, ultra-ligero y diseñado para FiveM** (Windows 10/11 x64).
+
+            ### Descargas
+            - **Instalador Windows (`.exe`, sin privilegios de admin, <= 15 MB)**: `Mamba-Setup-${{ steps.meta.outputs.version }}-x64.exe`
+            - **Versión Portable (`.zip`, datos en `./portable_data/`)**: `Mamba-Portable-${{ steps.meta.outputs.version }}-x64.zip`
+            - **Verificación criptográfica**: `SHA256SUMS.txt` y manifiesto firmado con Ed25519 `latest.json`.
+
+            Consultá el detalle completo en [CHANGELOG.md](https://github.com/Mateo-Piedra22/Mamba/blob/main/CHANGELOG.md).
+          files: |
+            dist-release/Mamba-Setup-${{ steps.meta.outputs.version }}-x64.exe
+            dist-release/Mamba-Portable-${{ steps.meta.outputs.version }}-x64.zip
+            dist-release/latest.json
+            dist-release/SHA256SUMS.txt

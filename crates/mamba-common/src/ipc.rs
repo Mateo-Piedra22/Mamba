@@ -22,6 +22,13 @@ pub use crate::studio_ipc::{
     TrackWaveform, UpdateClipParams, UpdateClipResult, VuMeterSample, VuSnapshotResult,
 };
 use crate::types::{Decibels, Milliseconds, Pid};
+pub use crate::updater_ipc::{
+    ChangelogCategory, ChangelogItem, ChangelogSection, DismissWhatsNewParams,
+    DismissWhatsNewResult, ExportDiagnosticsParams, ExportDiagnosticsResult, PlatformArtifact,
+    ReleaseManifest, UpdaterCheckParams, UpdaterCheckResult, UpdaterDownloadParams,
+    UpdaterDownloadResult, UpdaterInstallParams, UpdaterInstallResult, UpdaterPhase,
+    UpdaterStatusResult,
+};
 
 /// Todos los comandos IPC soportados desde `mamba-ui` hacia `mamba-daemon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,12 +105,24 @@ pub enum IpcMethod {
     /// Copia un archivo de clip al portapapeles de Windows (`CF_HDROP`).
     #[serde(rename = "studio.copy_to_clipboard")]
     StudioCopyToClipboard,
+    /// Consulta el estado actual del actualizador, progreso de descarga e historial offline.
+    #[serde(rename = "updater.status")]
+    UpdaterStatus,
     /// Consulta GitHub Releases para verificar si existe una actualización.
     #[serde(rename = "updater.check")]
     UpdaterCheck,
+    /// Descarga el instalador de la nueva versión y verifica SHA-256 + firma Ed25519.
+    #[serde(rename = "updater.download")]
+    UpdaterDownload,
     /// Programa la instalación de una actualización verificada con Ed25519.
     #[serde(rename = "updater.install")]
     UpdaterInstall,
+    /// Marca el modal "Qué hay de nuevo" como visto para la versión indicada.
+    #[serde(rename = "updater.dismiss_whats_new")]
+    UpdaterDismissWhatsNew,
+    /// Exporta un paquete de diagnóstico local `.zip` sanitizado listo para soporte.
+    #[serde(rename = "diagnostics.export_bundle")]
+    DiagnosticsExportBundle,
 }
 
 impl IpcMethod {
@@ -133,8 +152,12 @@ impl IpcMethod {
         "studio.export_clip",
         "studio.stitch_clips",
         "studio.copy_to_clipboard",
+        "updater.status",
         "updater.check",
+        "updater.download",
         "updater.install",
+        "updater.dismiss_whats_new",
+        "diagnostics.export_bundle",
     ];
 
     /// Devuelve el nombre canónico en cable del método IPC.
@@ -165,8 +188,12 @@ impl IpcMethod {
             Self::StudioExportClip => "studio.export_clip",
             Self::StudioStitchClips => "studio.stitch_clips",
             Self::StudioCopyToClipboard => "studio.copy_to_clipboard",
+            Self::UpdaterStatus => "updater.status",
             Self::UpdaterCheck => "updater.check",
+            Self::UpdaterDownload => "updater.download",
             Self::UpdaterInstall => "updater.install",
+            Self::UpdaterDismissWhatsNew => "updater.dismiss_whats_new",
+            Self::DiagnosticsExportBundle => "diagnostics.export_bundle",
         }
     }
 }

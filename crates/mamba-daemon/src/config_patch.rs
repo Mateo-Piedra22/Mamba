@@ -6,7 +6,8 @@
 
 use mamba_common::audio::AudioCodec;
 use mamba_common::config::{
-    HudCorner, HudScale, MambaConfig, RateControlMode, ReplayStorageMode, UpdateChannel, VideoCodec,
+    HudCorner, HudScale, MambaConfig, RateControlMode, ReplayStorageMode, UpdateChannel,
+    UpdateMode, VideoCodec,
 };
 use mamba_common::error::MambaError;
 use mamba_common::ipc::FivemAudioMode;
@@ -216,6 +217,23 @@ pub fn aplicar_parche_config(cfg: &mut MambaConfig, patch: &Value) -> Result<boo
         }
         if let Some(auto) = updater.get("auto_check").and_then(Value::as_bool) {
             cfg.updater.auto_check = auto;
+        }
+        if let Some(mode) = updater.get("mode").and_then(Value::as_str) {
+            cfg.updater.mode = match mode {
+                "auto" => UpdateMode::Auto,
+                "manual" => UpdateMode::Manual,
+                _ => UpdateMode::Notify,
+            };
+        }
+        if let Some(show) = updater.get("show_whats_new").and_then(Value::as_bool) {
+            cfg.updater.show_whats_new = show;
+        }
+        if let Some(seen) = updater.get("last_seen_version") {
+            cfg.updater.last_seen_version = seen
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
         }
     }
 

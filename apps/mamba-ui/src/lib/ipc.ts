@@ -45,8 +45,12 @@ export const IPC_METHODS = [
   "studio.export_clip",
   "studio.stitch_clips",
   "studio.copy_to_clipboard",
+  "updater.status",
   "updater.check",
+  "updater.download",
   "updater.install",
+  "updater.dismiss_whats_new",
+  "diagnostics.export_bundle",
 ] as const;
 
 /** Unión literal de métodos IPC válidos. */
@@ -439,6 +443,9 @@ export type HudScale = "small" | "medium" | "large";
 /** Canal de actualizaciones de Mamba. */
 export type UpdateChannel = "stable" | "beta";
 
+/** Preferencia de comportamiento del actualizador automático. */
+export type UpdateMode = "auto" | "notify" | "manual";
+
 /** Configuración de video persistida en `config.toml`. */
 export interface VideoConfig {
   width: number;
@@ -512,6 +519,151 @@ export interface WatcherConfig {
 export interface UpdaterConfig {
   channel: UpdateChannel;
   auto_check: boolean;
+  mode?: UpdateMode;
+  show_whats_new?: boolean;
+  last_seen_version?: string | null;
+}
+
+/** Categoría visual de una sección en Changelogs in-app. */
+export type ChangelogCategory = "fivem" | "feature" | "perf" | "fix";
+
+/** Ítem individual de un changelog estructurado. */
+export interface ChangelogItem {
+  title: string;
+  detail: string;
+  metric_badge?: string;
+}
+
+/** Sección categorizada dentro de una versión. */
+export interface ChangelogSection {
+  category: ChangelogCategory;
+  label: string;
+  items: ChangelogItem[];
+}
+
+/** Artefacto distribuible por plataforma en `latest.json`. */
+export interface PlatformArtifact {
+  url: string;
+  portable_url?: string;
+  sha256: string;
+  signature: string;
+  size_bytes: number;
+}
+
+/** Manifiesto estructurado de versión (`latest.json` e historial offline). */
+export interface ReleaseManifest {
+  version: string;
+  channel: UpdateChannel;
+  pub_date: string;
+  min_os_build: number;
+  headline: string;
+  highlights: string[];
+  sections: ChangelogSection[];
+  platforms: Record<string, PlatformArtifact>;
+}
+
+/** Fase actual de la máquina de estados del actualizador Ed25519. */
+export type UpdaterPhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "update_available"
+  | "downloading"
+  | "verifying"
+  | "verification_failed"
+  | "ready_to_install"
+  | "deferred_wait"
+  | "applying";
+
+/** Estado consolidado del actualizador y del historial offline (`updater.status`). */
+export interface UpdaterStatusResult {
+  phase: UpdaterPhase;
+  current_version: string;
+  channel: UpdateChannel;
+  mode: UpdateMode;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_mbps: number;
+  sha256_verified: boolean;
+  ed25519_verified: boolean;
+  can_apply_now: boolean;
+  deferred_reason?: string;
+  last_error?: string;
+  backup_path?: string;
+  pending_release?: ReleaseManifest;
+  history: ReleaseManifest[];
+  show_whats_new_modal: boolean;
+  whats_new_release?: ReleaseManifest;
+}
+
+/** Parámetros de `updater.check`. */
+export interface UpdaterCheckParams {
+  channel?: UpdateChannel;
+  force?: boolean;
+}
+
+/** Respuesta de `updater.check`. */
+export interface UpdaterCheckResult {
+  update_available: boolean;
+  current_version: string;
+  release?: ReleaseManifest;
+  status: UpdaterStatusResult;
+}
+
+/** Parámetros de `updater.download`. */
+export interface UpdaterDownloadParams {
+  version?: string;
+}
+
+/** Respuesta de `updater.download`. */
+export interface UpdaterDownloadResult {
+  verified: boolean;
+  installer_path: string;
+  sha256: string;
+  ed25519_verified: boolean;
+  size_bytes: number;
+  status: UpdaterStatusResult;
+}
+
+/** Parámetros de `updater.install`. */
+export interface UpdaterInstallParams {
+  defer_until_idle?: boolean;
+}
+
+/** Respuesta de `updater.install`. */
+export interface UpdaterInstallResult {
+  scheduled: boolean;
+  applied_immediately: boolean;
+  deferred: boolean;
+  backup_path?: string;
+  message: string;
+  status: UpdaterStatusResult;
+}
+
+/** Parámetros de `updater.dismiss_whats_new`. */
+export interface DismissWhatsNewParams {
+  version: string;
+  disable_future?: boolean;
+}
+
+/** Respuesta de `updater.dismiss_whats_new`. */
+export interface DismissWhatsNewResult {
+  ok: boolean;
+  last_seen_version: string;
+  show_whats_new: boolean;
+}
+
+/** Parámetros de `diagnostics.export_bundle`. */
+export interface ExportDiagnosticsParams {
+  sanitize_user_paths?: boolean;
+}
+
+/** Respuesta de `diagnostics.export_bundle`. */
+export interface ExportDiagnosticsResult {
+  zip_path: string;
+  size_bytes: number;
+  files_included: string[];
+  sanitized: boolean;
 }
 
 /** Configuración raíz completa de `config.toml`. */

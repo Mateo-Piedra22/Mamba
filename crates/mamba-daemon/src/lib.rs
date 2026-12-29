@@ -8,6 +8,7 @@
 
 pub mod config_patch;
 pub mod db;
+pub mod diagnostics;
 pub mod ipc_server;
 pub mod logging;
 pub mod pipeline;

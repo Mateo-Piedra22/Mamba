@@ -1,6 +1,6 @@
 {
   "name": "mamba-ui",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Interfaz de estudio bajo demanda de Mamba (Tauri v2 + React 19 + Tailwind CSS v4)",

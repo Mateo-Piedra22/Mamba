@@ -5,14 +5,17 @@ import { ActionButton, Badge, ModalDialog } from "./components/Primitives";
 import { Sidebar } from "./components/Sidebar";
 import { StatusFooter } from "./components/StatusFooter";
 import { Titlebar } from "./components/Titlebar";
+import { WhatsNewModal } from "./components/WhatsNewModal";
 import { useAudioMixer } from "./hooks/useAudioMixer";
 import { useClipLibrary } from "./hooks/useClipLibrary";
 import { useDaemonState } from "./hooks/useDaemonState";
 import { useTrimmerStudio } from "./hooks/useTrimmerStudio";
+import { useUpdater } from "./hooks/useUpdater";
 import { cerrarProcesoUi, type FivemAudioMode } from "./lib/ipc";
 import type { StudioSection } from "./store/daemonStore";
 import { AudioView } from "./views/AudioView";
 import { CaptureView } from "./views/CaptureView";
+import { ChangelogsView } from "./views/ChangelogsView";
 import { ClipsView } from "./views/ClipsView";
 import { SettingsView } from "./views/SettingsView";
 import { TrimmerView } from "./views/TrimmerView";
@@ -23,6 +26,7 @@ const SECTION_TITLES: Record<StudioSection, string> = {
   clips: "Biblioteca de Clips | Mamba Studio",
   trimmer: "Estudio Trimmer | Mamba Studio",
   ajustes: "Ajustes | Mamba Studio",
+  novedades: "Novedades y Actualizador | Mamba Studio",
 };
 
 /**
@@ -51,10 +55,21 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
 
   const library = useClipLibrary(autoPoll && seccionActiva === "clips");
   const trimmer = useTrimmerStudio(activeClipId);
+  const updater = useUpdater(autoPoll);
 
   const showOnboarding =
     onboardingManualOpen ||
     (Boolean(daemon.config) && !daemon.config?.onboarding_completed && !onboardingDismissed);
+
+  const showWhatsNew =
+    !showOnboarding &&
+    Boolean(updater.updaterStatus?.show_whats_new_modal) &&
+    Boolean(updater.updaterStatus?.whats_new_release);
+
+  const hasUpdateAvailable =
+    updater.updaterStatus?.phase === "update_available" ||
+    updater.updaterStatus?.phase === "ready_to_install" ||
+    updater.updaterStatus?.phase === "deferred_wait";
 
   useEffect(() => {
     document.title = SECTION_TITLES[seccionActiva];
@@ -130,6 +145,8 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
           collapsed={sidebarCollapsed}
           clipsCount={library.total}
           hasOpenClip={activeClipId !== null}
+          currentVersion={updater.updaterStatus?.current_version ?? "1.0.0"}
+          hasUpdateAvailable={hasUpdateAvailable}
           onSelect={setSeccionActiva}
           onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
           onOpenOnboarding={() => setOnboardingManualOpen(true)}
@@ -279,7 +296,9 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
                 storageUsage={daemon.storageUsage}
                 status={daemon.status}
                 lastPing={daemon.lastPing}
+                lastDiagnostics={updater.lastDiagnostics}
                 isBusy={daemon.isBusy}
+                isExportingDiag={updater.isExportingDiag}
                 onUpdateConfig={daemon.actualizarConfig}
                 onSaveProfile={daemon.guardarPerfil}
                 onRunAutoPrune={async () => {
@@ -287,7 +306,26 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
                   await daemon.cargarConfiguracion();
                 }}
                 onTestPing={daemon.probarPing}
+                onExportDiagnostics={updater.exportarDiagnostico}
+                onOpenChangelogs={() => setSeccionActiva("novedades")}
                 onOpenOnboarding={() => setOnboardingManualOpen(true)}
+              />
+            ) : null}
+
+            {seccionActiva === "novedades" ? (
+              <ChangelogsView
+                updaterStatus={updater.updaterStatus}
+                isUpdating={updater.isUpdating}
+                onCheckUpdates={updater.buscarActualizaciones}
+                onDownloadUpdate={updater.descargarActualizacion}
+                onInstallUpdate={updater.instalarActualizacion}
+                onChangeChannel={async (channel) => {
+                  await daemon.actualizarConfig(
+                    { updater: { channel } },
+                    `Canal cambiado a ${channel === "beta" ? "Beta" : "Estable"}`,
+                  );
+                  await updater.refrescarUpdater();
+                }}
               />
             ) : null}
           </ErrorBoundary>
@@ -321,6 +359,14 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
           setOnboardingManualOpen(false);
           setOnboardingDismissed(true);
         }}
+      />
+
+      {/* Modal automático "Qué hay de nuevo" tras actualizar */}
+      <WhatsNewModal
+        open={showWhatsNew}
+        release={updater.updaterStatus?.whats_new_release ?? null}
+        onDismiss={updater.descartarWhatsNew}
+        onOpenFullChangelogs={() => setSeccionActiva("novedades")}
       />
 
       {/* Confirmación de cierre SOLO cuando hay una exportación activa */}

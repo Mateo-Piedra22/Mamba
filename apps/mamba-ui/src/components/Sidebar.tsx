@@ -6,6 +6,7 @@ import {
   IconClips,
   IconScissors,
   IconSettings,
+  IconSparkles,
 } from "./Icons";
 import type { StudioSection } from "../store/daemonStore";
 
@@ -14,6 +15,8 @@ interface SidebarProps {
   collapsed: boolean;
   clipsCount: number;
   hasOpenClip: boolean;
+  currentVersion: string;
+  hasUpdateAvailable: boolean;
   onSelect: (section: StudioSection) => void;
   onToggleCollapse: () => void;
   onOpenOnboarding: () => void;
@@ -34,6 +37,8 @@ export function Sidebar({
   collapsed,
   clipsCount,
   hasOpenClip,
+  currentVersion,
+  hasUpdateAvailable,
   onSelect,
   onToggleCollapse,
   onOpenOnboarding,
@@ -54,6 +59,12 @@ export function Sidebar({
       badge: hasOpenClip ? "Activo" : undefined,
     },
     { id: "ajustes", label: "Ajustes", icon: <IconSettings /> },
+    {
+      id: "novedades",
+      label: "Novedades",
+      icon: <IconSparkles />,
+      badge: hasUpdateAvailable ? "Nueva" : undefined,
+    },
   ];
 
   return (
@@ -124,15 +135,33 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={onOpenOnboarding}
-          aria-label="Asistente rápido de configuración"
+          onClick={() => onSelect("novedades")}
+          aria-label={
+            hasUpdateAvailable
+              ? `Versión v${currentVersion} — Nueva versión disponible`
+              : `Versión v${currentVersion} — Ver novedades`
+          }
           className={`mamba-transition mamba-border-subtle flex min-h-9 w-full cursor-pointer items-center rounded-lg border bg-elevated px-2.5 text-xs text-text-secondary hover:border-venom hover:text-text-primary ${
             collapsed ? "justify-center" : "justify-between"
           }`}
         >
-          <span className="mamba-tabular font-semibold text-venom">v0.1.0</span>
-          {collapsed ? null : <span className="text-[11px] text-text-muted">Asistente 30s</span>}
+          <span className="mamba-tabular font-semibold text-venom">v{currentVersion}</span>
+          {collapsed ? null : (
+            <span className={`text-[11px] ${hasUpdateAvailable ? "font-semibold text-warn" : "text-text-muted"}`}>
+              {hasUpdateAvailable ? "Actualización ●" : "Novedades"}
+            </span>
+          )}
         </button>
+
+        {!collapsed ? (
+          <button
+            type="button"
+            onClick={onOpenOnboarding}
+            className="mamba-transition w-full cursor-pointer rounded-lg px-2 py-1 text-left text-[11px] text-text-muted hover:bg-elevated hover:text-text-primary"
+          >
+            Asistente inicial (30s)
+          </button>
+        ) : null}
       </div>
     </aside>
   );
