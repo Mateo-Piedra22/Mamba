@@ -6,7 +6,33 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 
 ---
 
-## [Unreleased] — Fase M3 Completada (Instant Replay, Prepend Buffer, Game Watcher y HUD DirectComposition)
+## [Unreleased] — Fase M4 Completada (Studio UI "Obsidian & Venom", Biblioteca Virtualizada, Trimmer Multi-Pista y Compresor 1-Click Discord)
+
+### Nuevo (Fase M4)
+- **Motor de Estudio ISO-BMFF en `mamba-mux` (`studio.rs`, `#![forbid(unsafe_code)]`)**:
+  - **Trimmer Lossless (`recortar_fmp4_lossless`)**: stream-copy alineado a keyframes IDR en `< 0.5 s` con re-base temporal entero exacto (`90_000 Hz` / `48_000 Hz`, cero drift).
+  - **Exportación Frame-Exact + Remix de Audio Post-Grabación (`exportar_fmp4_frame_exact_y_remix`)**: permite silenciar o ajustar ganancia por pista (`T2..T6`) generando un nuevo `Track 1 Master Mix` limpio y actualizando banderas `tkhd`, más control estricto de tamaño objetivo para Discord.
+  - **Stitcher Rápido (`unir_clips_fmp4`)**: une 2 o más clips `fMP4` en un solo archivo continuo sin recodificar con timestamps monotónicos validados por `inspeccionar_fmp4`.
+  - **Extractor de Pistas y Waveforms (`extraer_waveforms_y_pistas`)**: calcula envolventes normalizadas por pista directamente desde `mdat` para el timeline multi-pista.
+- **Backend de Estudio, SQLite Migración 002 y Portapapeles Win32 en `mamba-daemon`**:
+  - Migración SQLite `002_studio_library.sql` agregando `width`, `height`, `fps`, `codec`, `thumbnail_path`, `audio_tracks_count` e índices rápidos para filtros y **Auto-Prune** (cuota en GB y retención en días, protegiendo siempre `is_favorite = 1`).
+  - Caché de thumbnails de clips en `%LOCALAPPDATA%\Mamba\cache\thumbnails\` + Data URL instantánea.
+  - Adaptador Win32 RAII `sys/clipboard.rs` (`CF_HDROP` con `DROPFILES` UTF-16 doblemente terminado en nulo) listo para pegar directamente con `Ctrl+V` en Discord + apertura en Explorador de Windows (`/select`).
+  - Nuevos contratos IPC SSOT sincronizados en Rust (`mamba-common/src/studio_ipc.rs`), TypeScript (`apps/mamba-ui/src/lib/ipc.ts`) y `fixtures/vectores_paridad.json`: `audio.vu_snapshot`, `audio.test_monitor`, `config.get`, `profiles.save`, `library.get_clip_detail`, `library.update_clip`, `library.run_prune`, `studio.export_clip`, `studio.stitch_clips` y `studio.copy_to_clipboard`.
+  - Actualización de dependencias de seguridad (`rusqlite 0.44.0` / `libsqlite3-sys 0.41.0`, `time 0.3.55`, `plist 1.11.1` / `quick-xml 0.43.0`) dejando `cargo audit --file Cargo.lock` en **0 vulnerabilidades**.
+- **Studio UI Completa "Obsidian & Venom" (`apps/mamba-ui`, 100 % `es-AR`, WCAG 2.2 AA+)**:
+  - **Shell Industrial**: Titlebar custom sin bordes (`decorations: false`, cierre limpio `exit_app` destruyendo `mamba-ui.exe` a `0 MB` WebView2, interceptado con `<dialog>` nativo solo si hay una exportación activa), Sidebar colapsable (`64 px` ↔ `220 px`), enlace de salto por teclado y Footer de telemetría real (RAM/CPU/Encoder/Drops/Disco).
+  - **Onboarding de 30 segundos (3 pasos)**: Detección GPU/Monitor → Micrófono con VU en vivo + RNNoise + FiveM/Discord → Carpeta, Cuota Auto-Prune y Hotkeys.
+  - **Vista 1 (Captura)**: selector de fuente con auto-detección FiveM, toggles `Stretched 4:3 → 16:9` / `HDR → SDR` / `Cursor` / `Prepend`, acciones rápidas con anillo circular del Replay Buffer y mini-mixer en vivo.
+  - **Vista 2 (Audio)**: medidores VU estéreo a 60 FPS en `<canvas>` (`VuMeterCanvas`, 0 `useState` a 60 Hz), tarjeta FiveM Smart Group con PIDs en vivo + switch Unificado/Pro-Split, selector de apps con íconos reales + punto verde de actividad, modo Exclusión, panel DSP Micrófono con prueba **Monitor 5 s** y matriz visual `T1–T6`.
+  - **Vista 3 (Clips)**: grilla virtualizada (`useVirtualGrid`, probada con 120+ clips), hover-scrubbing, filtros rápidos, búsqueda, favoritos protegidos, barra de cuota + Auto-Prune y selección múltiple para Stitcher.
+  - **Vista 4 (Trimmer)**: vista previa acelerada con playhead 60 Hz por DOM ref, atajos `Espacio`/`J`/`K`/`L`/`I`/`O`/`←`/`→`/`B`, waveforms multi-pista en `<canvas>`, agujas de Bookmarks clicables, Remix de Audio Post-Grabación (`T2..T6`) y botón 1-Click **"Para Discord (8/10/25/50/100 MB) + Copiar"**.
+  - **Vista 5 (Ajustes)**: pestañas ARIA (`Video`, `Replay & Grabación`, `Atajos`, `Perfiles por Juego`, `HUD & Sonidos`, `Almacenamiento`) y panel fijo **"Impacto Estimado en tu PC"** conectado a `lib/costos.ts` (paridad SSOT).
+- **Suite E2E Playwright (`apps/mamba-ui/e2e/studio.spec.ts`)**: valida Onboarding 3 pasos, navegación completa de las 5 vistas, grilla virtualizada, atajos de Trimmer, Remix + Compresor Discord 10 MB `CF_HDROP`, accesibilidad/teclado y destrucción limpia de `mamba-ui.exe`.
+
+### Verificación (Fase M4)
+- Rust: `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --workspace --locked` (**85 tests en 23 suites**, 0 fallos) y `cargo audit --file Cargo.lock` (**0 vulnerabilidades**).
+- Frontend & SSOT: `typecheck` (0 errores), `eslint` (0 warnings), `vitest` (**10 tests**, paridad `vectores_paridad.json`), `vite build` (`31.45 kB` JS gzip), `pnpm audit --audit-level=high` (0 vulnerabilidades), `verificar-ui.mjs` (0 violaciones), `verificar-ipc.mjs` (26 métodos + 6 eventos al 100 %), `verificar-docs.mjs` y Playwright E2E (**2/2 suites en Chromium**).
 
 ### Nuevo (Fase M3)
 - **Crate `mamba-replay` (`#![forbid(unsafe_code)]`, Strategy Pattern + aritmética exacta `Hns(i64)`)**:

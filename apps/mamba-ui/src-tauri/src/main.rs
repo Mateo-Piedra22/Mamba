@@ -26,9 +26,15 @@ fn ipc_call(request: IpcRequest) -> IpcResponse {
     }
 }
 
+/// Finaliza explícitamente el proceso `mamba-ui.exe` desde la Titlebar custom (0 MB WebView2).
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 fn main() {
     let builder = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![ipc_call])
+        .invoke_handler(tauri::generate_handler![ipc_call, exit_app])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { .. } = event {
                 // Garantía Dual-Process: destruir completamente mamba-ui.exe al cerrar

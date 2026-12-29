@@ -6,10 +6,12 @@
 
 #![warn(missing_docs)]
 
+pub mod config_patch;
 pub mod db;
 pub mod ipc_server;
 pub mod logging;
 pub mod pipeline;
 pub mod state;
+pub mod studio;
 pub mod sys;
 pub mod ui_launcher;

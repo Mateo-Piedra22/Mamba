@@ -4,6 +4,10 @@
   "description": "Permisos mínimos de ventana para Mamba Studio (principio de menor privilegio)",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
   ]
 }

@@ -4,6 +4,7 @@
 //! sub-módulo `sys/` con justificaciones `// SAFETY:` explícitas y liberación determinista
 //! mediante `Drop`.
 
+pub mod clipboard;
 pub mod hotkeys;
 pub mod metrics;
 pub mod named_pipe;

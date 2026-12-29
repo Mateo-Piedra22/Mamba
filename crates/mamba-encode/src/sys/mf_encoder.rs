@@ -179,10 +179,10 @@ impl MfHardwareEncoder {
     ) -> Result<(), MambaError> {
         if ev_type == METransformNeedInput.0 as u32 {
             self.pending_need_input = self.pending_need_input.saturating_add(1);
-        } else if ev_type == METransformHaveOutput.0 as u32 {
-            if let Some(pkt) = self.recolectar_salida()? {
-                out_packets.push(pkt);
-            }
+        } else if ev_type == METransformHaveOutput.0 as u32
+            && let Some(pkt) = self.recolectar_salida()?
+        {
+            out_packets.push(pkt);
         }
         Ok(())
     }

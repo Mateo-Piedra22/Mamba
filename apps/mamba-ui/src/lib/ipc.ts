@@ -33,9 +33,18 @@ export const IPC_METHODS = [
   "audio.list_sessions",
   "audio.set_channel",
   "audio.set_fivem_mode",
+  "audio.vu_snapshot",
+  "audio.test_monitor",
+  "config.get",
   "config.update",
+  "profiles.save",
   "library.list_clips",
+  "library.get_clip_detail",
+  "library.update_clip",
+  "library.run_prune",
   "studio.export_clip",
+  "studio.stitch_clips",
+  "studio.copy_to_clipboard",
   "updater.check",
   "updater.install",
 ] as const;
@@ -269,6 +278,23 @@ export interface ClipMeta {
   size_bytes: number;
   is_favorite: boolean;
   created_at: string;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  thumbnail_path: string | null;
+  thumbnail_data_url: string | null;
+  bookmark_count: number;
+  audio_tracks_count: number;
+}
+
+/** Respuesta del comando `library.list_clips`. */
+export interface ListClipsResult {
+  items: ClipMeta[];
+  total: number;
+  quota_used_bytes: number;
+  quota_max_bytes: number;
+  games: string[];
 }
 
 /** Payload del evento push `event.game_detected`. */
@@ -398,6 +424,349 @@ export interface SetFivemModeResult {
   channels: AudioChannelConfig[];
 }
 
+/** Modo de control de tasa del encoder hardware. */
+export type RateControlMode = "cqp" | "vbr" | "cbr";
+
+/** Modo de almacenamiento del buffer circular de Instant Replay. */
+export type ReplayStorageMode = "ram" | "disk";
+
+/** Esquina de pantalla de la cápsula HUD cero-hook. */
+export type HudCorner = "top_left" | "top_right" | "bottom_left" | "bottom_right";
+
+/** Escala visual de la cápsula HUD. */
+export type HudScale = "small" | "medium" | "large";
+
+/** Canal de actualizaciones de Mamba. */
+export type UpdateChannel = "stable" | "beta";
+
+/** Configuración de video persistida en `config.toml`. */
+export interface VideoConfig {
+  width: number;
+  height: number;
+  fps: number;
+  codec: VideoCodec;
+  rate_control: RateControlMode;
+  cqp_level: number;
+  bitrate_kbps: number;
+  gop_secs: number;
+  stretch_4_3_to_16_9: boolean;
+  hdr_to_sdr: boolean;
+  capture_cursor: boolean;
+}
+
+/** Configuración del motor de Instant Replay. */
+export interface ReplayConfig {
+  enabled_on_startup: boolean;
+  duration_secs: number;
+  storage_mode: ReplayStorageMode;
+  prepend_on_record: boolean;
+}
+
+/** Configuración general de audio. */
+export interface AudioConfig {
+  fivem_mode: FivemAudioMode;
+  codec: AudioCodec;
+  track_bitrate_kbps: number;
+  active_tracks: number;
+  mic_rnnoise_enabled: boolean;
+}
+
+/** Configuración de atajos globales. */
+export interface HotkeysConfig {
+  save_replay: string;
+  toggle_recording: string;
+  add_bookmark: string;
+  screenshot: string;
+  open_studio: string;
+  push_to_talk: string | null;
+}
+
+/** Configuración de carpeta y cuotas de almacenamiento. */
+export interface StorageConfig {
+  recordings_dir: string | null;
+  max_quota_gb: number;
+  max_age_days: number;
+}
+
+/** Configuración del HUD cero-hook y feedback sonoro. */
+export interface HudConfig {
+  enabled: boolean;
+  opacity_pct: number;
+  sound_feedback: boolean;
+  sound_volume_pct: number;
+  corner: HudCorner;
+  offset_x: number;
+  offset_y: number;
+  scale: HudScale;
+  auto_hide_when_armed: boolean;
+}
+
+/** Configuración del Game Watcher y privacidad en Alt-Tab. */
+export interface WatcherConfig {
+  auto_switch_profiles: boolean;
+  privacy_pause_on_alt_tab: boolean;
+  poll_interval_ms: number;
+}
+
+/** Configuración del actualizador in-app. */
+export interface UpdaterConfig {
+  channel: UpdateChannel;
+  auto_check: boolean;
+}
+
+/** Configuración raíz completa de `config.toml`. */
+export interface MambaConfig {
+  schema_version: number;
+  video: VideoConfig;
+  replay: ReplayConfig;
+  audio: AudioConfig;
+  hotkeys: HotkeysConfig;
+  storage: StorageConfig;
+  hud: HudConfig;
+  watcher: WatcherConfig;
+  updater: UpdaterConfig;
+  onboarding_completed: boolean;
+}
+
+/** Lectura instantánea de un canal VU desde Shared Memory lock-free. */
+export interface VuMeterSample {
+  channel_id: string;
+  rms_left: number;
+  rms_right: number;
+  peak_left: number;
+  peak_right: number;
+  clipped: boolean;
+  active_pids: number;
+}
+
+/** Respuesta del comando `audio.vu_snapshot`. */
+export interface VuSnapshotResult {
+  sequence: number;
+  shm_name: string;
+  channels: VuMeterSample[];
+}
+
+/** Parámetros del comando `audio.test_monitor`. */
+export interface TestMonitorParams {
+  enabled: boolean;
+  duration_secs?: number;
+}
+
+/** Respuesta del comando `audio.test_monitor`. */
+export interface TestMonitorResult {
+  active: boolean;
+  remaining_secs: number;
+  gain_reduction_db: number;
+}
+
+/** Perfil por juego almacenado en SQLite. */
+export interface GameProfileItem {
+  id: number;
+  name: string;
+  exe_pattern: string;
+  video_codec: string;
+  cqp_level: number;
+  fivem_mode: FivemAudioMode;
+  replay_duration_secs: number;
+}
+
+/** Resumen de uso de almacenamiento y cuota de Auto-Prune. */
+export interface StorageUsageSummary {
+  recordings_dir: string;
+  used_bytes: number;
+  quota_bytes: number;
+  total_clips: number;
+  protected_clips: number;
+}
+
+/** Respuesta del comando `config.get`. */
+export interface GetConfigResult {
+  config: MambaConfig;
+  profiles: GameProfileItem[];
+  storage_usage: StorageUsageSummary;
+  data_dir: string;
+}
+
+/** Acción para gestionar perfiles por juego (`profiles.save`). */
+export type SaveProfileAction = "upsert" | "delete";
+
+/** Parámetros del comando `profiles.save`. */
+export interface SaveProfileParams {
+  action: SaveProfileAction;
+  id?: number | null;
+  name?: string;
+  exe_pattern?: string;
+  video_codec?: string;
+  cqp_level?: number;
+  fivem_mode?: FivemAudioMode;
+  replay_duration_secs?: number;
+}
+
+/** Respuesta del comando `profiles.save`. */
+export interface SaveProfileResult {
+  profiles: GameProfileItem[];
+  saved?: GameProfileItem;
+}
+
+/** Parámetros del comando `library.list_clips`. */
+export interface ListClipsParams {
+  filter?: string;
+  game?: string;
+  search?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** Marcador temporal asociado a un clip. */
+export interface BookmarkItem {
+  id: number;
+  clip_id: number;
+  timestamp_ms: number;
+  label: string;
+}
+
+/** Pista de audio embebida dentro de un archivo `fMP4`. */
+export interface ClipAudioTrackInfo {
+  track_index: number;
+  name: string;
+  codec: string;
+  enabled: boolean;
+  is_master: boolean;
+}
+
+/** Envolvente de forma de onda normalizada (`0.0..=1.0`) por pista. */
+export interface TrackWaveform {
+  track_index: number;
+  label: string;
+  peaks: number[];
+}
+
+/** Parámetros del comando `library.get_clip_detail`. */
+export interface GetClipDetailParams {
+  clip_id: number;
+  waveform_bins?: number;
+}
+
+/** Respuesta del comando `library.get_clip_detail`. */
+export interface GetClipDetailResult {
+  clip: ClipMeta;
+  bookmarks: BookmarkItem[];
+  audio_tracks: ClipAudioTrackInfo[];
+  waveforms: TrackWaveform[];
+  file_exists: boolean;
+}
+
+/** Acciones permitidas en `library.update_clip`. */
+export type ClipAction =
+  | "toggle_favorite"
+  | "delete"
+  | "open_explorer"
+  | "duplicate"
+  | "add_bookmark";
+
+/** Parámetros del comando `library.update_clip`. */
+export interface UpdateClipParams {
+  clip_id: number;
+  action: ClipAction;
+  timestamp_ms?: number;
+  label?: string;
+}
+
+/** Respuesta del comando `library.update_clip`. */
+export interface UpdateClipResult {
+  ok: boolean;
+  clip?: ClipMeta;
+  bookmark?: BookmarkItem;
+  message: string;
+}
+
+/** Parámetros del comando `library.run_prune`. */
+export interface RunPruneParams {
+  dry_run?: boolean;
+}
+
+/** Respuesta del comando `library.run_prune`. */
+export interface RunPruneResult {
+  pruned_count: number;
+  freed_bytes: number;
+  protected_skipped: number;
+  storage_usage: StorageUsageSummary;
+}
+
+/** Modo de exportación en el Trimmer (`studio.export_clip`). */
+export type ExportMode = "lossless" | "reencode" | "discord_target";
+
+/** Ajuste de remix por pista de audio post-grabación. */
+export interface TrackRemixGain {
+  track_index: number;
+  gain_db: number;
+  muted: boolean;
+}
+
+/** Parámetros del comando `studio.export_clip`. */
+export interface ExportClipParams {
+  clip_id: number;
+  in_ms: number;
+  out_ms: number;
+  mode: ExportMode;
+  target_mb?: number;
+  track_gains?: TrackRemixGain[];
+  copy_clipboard: boolean;
+}
+
+/** Respuesta del comando `studio.export_clip`. */
+export interface ExportClipResult {
+  job_id: string;
+  output_clip_id: number;
+  output_path: string;
+  mode: ExportMode;
+  duration_ms: number;
+  size_bytes: number;
+  elapsed_ms: number;
+  target_video_kbps?: number;
+  copied_to_clipboard: boolean;
+  audio_remixed: boolean;
+}
+
+/** Evento push de progreso de exportación (`event.export_progress`). */
+export interface ExportProgressEvent {
+  job_id: string;
+  pct: number;
+  speed_x: number;
+  done: boolean;
+  output_path?: string;
+}
+
+/** Parámetros del comando `studio.stitch_clips`. */
+export interface StitchClipsParams {
+  clip_ids: number[];
+  output_title?: string;
+  copy_clipboard?: boolean;
+}
+
+/** Respuesta del comando `studio.stitch_clips`. */
+export interface StitchClipsResult {
+  output_clip_id: number;
+  output_path: string;
+  clips_merged: number;
+  duration_ms: number;
+  size_bytes: number;
+  elapsed_ms: number;
+  copied_to_clipboard: boolean;
+}
+
+/** Parámetros del comando `studio.copy_to_clipboard`. */
+export interface CopyClipboardParams {
+  file_path: string;
+}
+
+/** Respuesta del comando `studio.copy_to_clipboard`. */
+export interface CopyClipboardResult {
+  copied: boolean;
+  file_path: string;
+}
+
 /** Codifica la cabecera de 4 bytes little-endian del protocolo Named Pipe. */
 export function encodeFrameHeader(payloadLen: number): Uint8Array {
   if (!Number.isInteger(payloadLen) || payloadLen <= 0 || payloadLen > IPC_MAX_FRAME_BYTES) {
@@ -445,9 +814,27 @@ export function fnv1aHex64(entrada: string): string {
   return hash.toString(16).padStart(16, "0");
 }
 
+/** Puente opcional inyectado únicamente en suites E2E (Playwright) o tests automatizados. */
+export interface MambaTestBridge {
+  ipcCall: (request: IpcRequest) => Promise<IpcResponse>;
+  exitApp?: () => Promise<void>;
+  windowAction?: (action: "minimize" | "toggle_maximize" | "close") => Promise<void>;
+}
+
+declare global {
+  interface Window {
+    __MAMBA_TEST_BRIDGE__?: MambaTestBridge;
+  }
+}
+
 /** Detecta si la UI se está ejecutando dentro del runtime nativo Tauri v2. */
 export function esEntornoTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Detecta si hay un puente E2E de prueba inyectado en `window`. */
+export function tienePuentePruebas(): boolean {
+  return typeof window !== "undefined" && window.__MAMBA_TEST_BRIDGE__ !== undefined;
 }
 
 let secuenciaIpc = 1;
@@ -459,19 +846,23 @@ export async function invocarDaemon<TResult>(
   method: IpcMethod,
   params: Record<string, unknown> = {},
 ): Promise<TResult> {
-  if (!esEntornoTauri()) {
-    throw new Error(
-      "Mamba Studio debe ejecutarse dentro de mamba-ui.exe (Tauri) para conectarse por Named Pipe con mamba-daemon.",
-    );
-  }
-
   const request: IpcRequest = {
     id: secuenciaIpc++,
     method,
     params,
   };
 
-  const response = await invoke<IpcResponse<TResult>>("ipc_call", { request });
+  let response: IpcResponse<TResult>;
+  if (typeof window !== "undefined" && window.__MAMBA_TEST_BRIDGE__) {
+    response = (await window.__MAMBA_TEST_BRIDGE__.ipcCall(request)) as IpcResponse<TResult>;
+  } else if (esEntornoTauri()) {
+    response = await invoke<IpcResponse<TResult>>("ipc_call", { request });
+  } else {
+    throw new Error(
+      "Mamba Studio debe ejecutarse dentro de mamba-ui.exe (Tauri) para conectarse por Named Pipe con mamba-daemon.",
+    );
+  }
+
   if (!response.ok) {
     const detalle = response.error?.message ?? "Error desconocido devuelto por mamba-daemon";
     throw new Error(detalle);
@@ -480,4 +871,17 @@ export async function invocarDaemon<TResult>(
     throw new Error(`El daemon respondió sin payload para '${method}'`);
   }
   return response.result;
+}
+
+/**
+ * Cierra completamente el proceso `mamba-ui.exe` devolviendo el 100 % de RAM de WebView2.
+ */
+export async function cerrarProcesoUi(): Promise<void> {
+  if (typeof window !== "undefined" && window.__MAMBA_TEST_BRIDGE__?.exitApp) {
+    await window.__MAMBA_TEST_BRIDGE__.exitApp();
+    return;
+  }
+  if (esEntornoTauri()) {
+    await invoke<void>("exit_app");
+  }
 }

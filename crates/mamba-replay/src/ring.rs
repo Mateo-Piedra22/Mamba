@@ -558,7 +558,7 @@ mod tests {
     ) -> EncodedVideoPacket {
         let dur = Hns(HNS_PER_SECOND / i64::from(fps));
         let pts = Hns(i64::try_from(idx).unwrap_or(0) * dur.raw());
-        let is_keyframe = idx % gop_frames == 0;
+        let is_keyframe = idx.is_multiple_of(gop_frames);
         EncodedVideoPacket {
             pts,
             dts: pts,

@@ -72,6 +72,12 @@ jobs:
       - name: Auditar vulnerabilidades npm (nivel alto)
         run: pnpm --dir apps/mamba-ui audit --audit-level=high
 
+      - name: Instalar navegador Chromium para pruebas E2E
+        run: pnpm --dir apps/mamba-ui exec playwright install chromium
+
+      - name: Ejecutar pruebas E2E con Playwright
+        run: pnpm --dir apps/mamba-ui exec playwright test
+
   rust-workspace:
     name: Workspace Rust (Fmt, Clippy, Tests y Auditoría)
     runs-on: windows-latest

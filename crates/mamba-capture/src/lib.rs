@@ -49,8 +49,8 @@ impl CaptureSessionConfig {
     pub fn validar(&self) -> Result<(), MambaError> {
         if self.output_width < 16
             || self.output_height < 16
-            || self.output_width % 2 != 0
-            || self.output_height % 2 != 0
+            || !self.output_width.is_multiple_of(2)
+            || !self.output_height.is_multiple_of(2)
         {
             return Err(MambaError::Validacion {
                 campo: "capture.output_size".to_owned(),

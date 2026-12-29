@@ -47,7 +47,7 @@ impl VideoEncoder for FakeVideoEncoder {
         duration: Hns,
     ) -> Result<Vec<EncodedVideoPacket>, MambaError> {
         let gop = u64::from(self.cfg.gop_frame_count().max(1));
-        let is_keyframe = self.frame_counter % gop == 0;
+        let is_keyframe = self.frame_counter.is_multiple_of(gop);
         let idx = u32::try_from(self.frame_counter).unwrap_or(u32::MAX);
         let data = generar_paquete_sintetico(self.cfg.codec, is_keyframe, idx);
         self.frame_counter = self.frame_counter.saturating_add(1);

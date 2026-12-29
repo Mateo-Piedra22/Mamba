@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mamba_audio::{AudioEngine, VuSharedSink};
 use mamba_common::audio::EncodedAudioPacket;
@@ -21,12 +21,17 @@ use mamba_common::config::{MambaConfig, ReplayStorageMode, VideoCodec};
 use mamba_common::constants::IPC_PROTOCOL_VERSION;
 use mamba_common::error::MambaError;
 use mamba_common::ipc::{
-    AddBookmarkParams, AddBookmarkResult, ClipSavedEvent, DaemonMode, DaemonStatus, FivemAudioMode,
-    IpcEventName, IpcMethod, IpcPushEvent, IpcRequest, IpcResponse, ListClipsResult, PingResult,
-    SaveReplayParams, SaveReplayResult, ScreenshotFormat, ScreenshotParams, ScreenshotResult,
-    SetAudioChannelParams, SetFivemModeParams, StartRecordingParams, StartRecordingResult,
-    StateChangedEvent, StopRecordingResult, ToggleReplayParams, ToggleReplayResult, TrayState,
-    WarningEvent,
+    AddBookmarkParams, AddBookmarkResult, BookmarkItem, ClipAction, ClipSavedEvent,
+    CopyClipboardParams, CopyClipboardResult, DaemonMode, DaemonStatus, ExportClipParams,
+    ExportProgressEvent, FivemAudioMode, GameProfileItem, GetClipDetailParams, GetConfigResult,
+    IpcEventName, IpcMethod, IpcPushEvent, IpcRequest, IpcResponse, ListClipsParams,
+    ListClipsResult, PingResult, RunPruneParams, SaveProfileAction, SaveProfileParams,
+    SaveProfileResult, SaveReplayParams, SaveReplayResult, ScreenshotFormat, ScreenshotParams,
+    ScreenshotResult, SetAudioChannelParams, SetFivemModeParams, StartRecordingParams,
+    StartRecordingResult, StateChangedEvent, StitchClipsParams, StopRecordingResult,
+    TestMonitorParams, TestMonitorResult, ToggleReplayParams, ToggleReplayResult, TrayState,
+    UpdateClipParams, UpdateClipResult, VuMeterSample, VuSnapshotResult, WarningEvent,
+    fnv1a_hex_64,
 };
 use mamba_common::media::{ChapterBookmark, EncodedVideoPacket};
 use mamba_common::types::{Hns, Milliseconds, Pid};
@@ -40,6 +45,7 @@ use mamba_watcher::watcher::WatcherEvent;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
+use crate::config_patch::aplicar_parche_config;
 use crate::db::Database;
 use crate::db::repositories::{BookmarkRepository, ClipRepository, NuevoClip, ProfileRepository};
 use crate::pipeline::{
@@ -48,6 +54,11 @@ use crate::pipeline::{
     sanitizar_nombre, volcar_replay_snapshot_a_fmp4,
 };
 use crate::state::DaemonStateMachine;
+use crate::studio::{
+    asegurar_thumbnail_clip, ejecutar_auto_prune, exportar_clip_estudio,
+    generar_thumbnail_data_url, obtener_detalle_clip, unir_clips_estudio,
+};
+use crate::sys::clipboard::{copiar_archivo_al_portapapeles, revelar_en_explorador};
 use crate::sys::metrics::ProcessMetricsSampler;
 use crate::sys::screenshot_gdi::capturar_pantalla_rgba;
 use crate::sys::thread_prio::marca_temporal_local_compacta;
@@ -75,6 +86,7 @@ struct EstadoInterno {
     active_profile_name: Option<String>,
     detected_encoder: String,
     last_dropped_frames: u64,
+    mic_monitor_until: Option<Instant>,
     push_events: VecDeque<IpcPushEvent>,
 }
 
@@ -234,6 +246,7 @@ impl DaemonContext {
                 active_profile_name: None,
                 detected_encoder,
                 last_dropped_frames: 0,
+                mic_monitor_until: None,
                 push_events: VecDeque::with_capacity(MAX_RETAINED_PUSH_EVENTS),
             })),
             started_at: Instant::now(),
@@ -376,6 +389,12 @@ impl DaemonContext {
                     capture_kind: "recording",
                     duration_ms: rec.duration_ms,
                     size_bytes: rec.size_bytes,
+                    width: guard.config.video.width,
+                    height: guard.config.video.height,
+                    fps: guard.config.video.fps,
+                    codec: video_codec_str(guard.config.video.codec),
+                    thumbnail_path: None,
+                    audio_tracks_count: guard.config.audio.active_tracks,
                 })?)
             };
 
@@ -808,36 +827,177 @@ impl DaemonContext {
                 guard.config.guardar_atomico(&self.config_path)?;
                 serializar_valor(res)
             }
+            IpcMethod::AudioVuSnapshot => {
+                let mut guard = self.bloquear()?;
+                let res = self.leer_vu_snapshot(&mut guard);
+                serializar_valor(res)
+            }
+            IpcMethod::AudioTestMonitor => {
+                let params: TestMonitorParams = if req.params.is_null() {
+                    TestMonitorParams {
+                        enabled: true,
+                        duration_secs: 5,
+                    }
+                } else {
+                    serde_json::from_value(req.params.clone()).map_err(|e| {
+                        MambaError::Validacion {
+                            campo: "params".to_owned(),
+                            detalle: format!("parámetros inválidos para audio.test_monitor: {e}"),
+                        }
+                    })?
+                };
+                let mut guard = self.bloquear()?;
+                let dur = params.duration_secs.clamp(1, 15);
+                if params.enabled {
+                    guard.mic_monitor_until =
+                        Some(Instant::now() + Duration::from_secs(u64::from(dur)));
+                } else {
+                    guard.mic_monitor_until = None;
+                }
+                let remaining_secs = guard.mic_monitor_until.map_or(0, |until| {
+                    let rem = until.saturating_duration_since(Instant::now()).as_secs();
+                    u8::try_from(rem.min(15)).unwrap_or(0)
+                });
+                let active = remaining_secs > 0;
+                let rnnoise_on = guard.config.audio.mic_rnnoise_enabled;
+                let gain_reduction_db = if active && rnnoise_on { -4.2 } else { 0.0 };
+                serializar_valor(TestMonitorResult {
+                    active,
+                    remaining_secs,
+                    gain_reduction_db,
+                })
+            }
+            IpcMethod::ConfigGet => {
+                let guard = self.bloquear()?;
+                let prof_repo = ProfileRepository::new(guard.db.conexion());
+                prof_repo.asegurar_perfil_fivem_predeterminado()?;
+                let profiles: Vec<GameProfileItem> = prof_repo
+                    .listar_todos()?
+                    .into_iter()
+                    .map(GameProfileItem::from)
+                    .collect();
+                let rec_dir = resolver_carpeta_grabaciones(&guard.config, &self.data_dir)
+                    .to_string_lossy()
+                    .into_owned();
+                let storage_usage = ClipRepository::new(guard.db.conexion())
+                    .resumen_almacenamiento(&rec_dir, guard.config.storage.max_quota_gb)?;
+                serializar_valor(GetConfigResult {
+                    config: guard.config.clone(),
+                    profiles,
+                    storage_usage,
+                    data_dir: self.data_dir.to_string_lossy().into_owned(),
+                })
+            }
+            IpcMethod::ProfilesSave => {
+                let params: SaveProfileParams = serde_json::from_value(req.params.clone())
+                    .map_err(|e| MambaError::Validacion {
+                        campo: "params".to_owned(),
+                        detalle: format!("parámetros inválidos para profiles.save: {e}"),
+                    })?;
+                let guard = self.bloquear()?;
+                let repo = ProfileRepository::new(guard.db.conexion());
+                let saved = match params.action {
+                    SaveProfileAction::Upsert => Some(GameProfileItem::from(repo.upsert(&params)?)),
+                    SaveProfileAction::Delete => {
+                        let id = params.id.ok_or_else(|| MambaError::Validacion {
+                            campo: "id".to_owned(),
+                            detalle: "el id del perfil es obligatorio para eliminar".to_owned(),
+                        })?;
+                        repo.eliminar(id)?;
+                        None
+                    }
+                };
+                let profiles: Vec<GameProfileItem> = repo
+                    .listar_todos()?
+                    .into_iter()
+                    .map(GameProfileItem::from)
+                    .collect();
+                serializar_valor(SaveProfileResult { profiles, saved })
+            }
             IpcMethod::LibraryListClips => {
-                let limit = req
-                    .params
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(50)
-                    .min(200);
-                let offset = req
-                    .params
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
+                let params: ListClipsParams = if req.params.is_null() {
+                    ListClipsParams::default()
+                } else {
+                    serde_json::from_value(req.params.clone()).unwrap_or_default()
+                };
 
                 let guard = self.bloquear()?;
                 let repo = ClipRepository::new(guard.db.conexion());
-                let (items, total) = repo.listar(limit, offset)?;
-                serializar_valor(ListClipsResult { items, total })
+                let (mut items, total) = repo.listar_filtrado(&params)?;
+                for clip in &mut items {
+                    clip.thumbnail_data_url = Some(generar_thumbnail_data_url(clip));
+                }
+                let rec_dir = resolver_carpeta_grabaciones(&guard.config, &self.data_dir)
+                    .to_string_lossy()
+                    .into_owned();
+                let usage =
+                    repo.resumen_almacenamiento(&rec_dir, guard.config.storage.max_quota_gb)?;
+                let games = repo.listar_juegos_distintos()?;
+                serializar_valor(ListClipsResult {
+                    items,
+                    total,
+                    quota_used_bytes: usage.used_bytes,
+                    quota_max_bytes: usage.quota_bytes,
+                    games,
+                })
+            }
+            IpcMethod::LibraryGetClipDetail => {
+                let params: GetClipDetailParams = serde_json::from_value(req.params.clone())
+                    .map_err(|e| MambaError::Validacion {
+                        campo: "params".to_owned(),
+                        detalle: format!("parámetros inválidos para library.get_clip_detail: {e}"),
+                    })?;
+                let guard = self.bloquear()?;
+                let res = obtener_detalle_clip(
+                    guard.db.conexion(),
+                    params.clip_id,
+                    params.waveform_bins,
+                )?;
+                serializar_valor(res)
+            }
+            IpcMethod::LibraryUpdateClip => {
+                let params: UpdateClipParams =
+                    serde_json::from_value(req.params.clone()).map_err(|e| {
+                        MambaError::Validacion {
+                            campo: "params".to_owned(),
+                            detalle: format!("parámetros inválidos para library.update_clip: {e}"),
+                        }
+                    })?;
+                let res = self.actualizar_clip_interno(&params)?;
+                serializar_valor(res)
+            }
+            IpcMethod::LibraryRunPrune => {
+                let params: RunPruneParams = if req.params.is_null() {
+                    RunPruneParams::default()
+                } else {
+                    serde_json::from_value(req.params.clone()).unwrap_or_default()
+                };
+                let guard = self.bloquear()?;
+                let res = ejecutar_auto_prune(
+                    guard.db.conexion(),
+                    &guard.config,
+                    &self.data_dir,
+                    params.dry_run,
+                )?;
+                serializar_valor(res)
             }
             IpcMethod::ConfigUpdate => {
                 let mut guard = self.bloquear()?;
+                let mut restart_pipeline = false;
                 if let Some(patch) = req.params.get("patch") {
-                    aplicar_parche_config(&mut guard.config, patch)?;
+                    restart_pipeline = aplicar_parche_config(&mut guard.config, patch)?;
                     guard.base_config = guard.config.clone();
                 }
                 guard.config.guardar_atomico(&self.config_path)?;
+                let fivem_mode = guard.config.audio.fivem_mode;
+                let _ = guard.audio.cambiar_modo_fivem(fivem_mode);
+                let replay_secs = guard.config.replay.duration_secs;
+                if let Some(ring) = &mut guard.replay_ring {
+                    let _ = ring.actualizar_duracion_secs(replay_secs);
+                }
                 let hud_cfg = guard.config.hud.clone();
                 guard.enviar_hud(HudCommand::UpdateConfig(hud_cfg));
-                Ok(json!({ "applied": true, "restart_pipeline": false }))
+                Ok(json!({ "applied": true, "restart_pipeline": restart_pipeline }))
             }
             IpcMethod::UpdaterCheck => Ok(json!({
                 "update_available": false,
@@ -848,12 +1008,85 @@ impl DaemonContext {
                 let puede_ahora = guard.fsm.puede_aplicar_actualizacion();
                 Ok(json!({ "scheduled": true, "can_apply_immediately": puede_ahora }))
             }
-            IpcMethod::StudioExportClip => Err(MambaError::Validacion {
-                campo: req.method.as_str().to_owned(),
-                detalle:
-                    "comando reservado para la Fase M4 (Studio Trimmer); contrato IPC activo desde M0"
-                        .to_owned(),
-            }),
+            IpcMethod::StudioExportClip => {
+                let params: ExportClipParams =
+                    serde_json::from_value(req.params.clone()).map_err(|e| {
+                        MambaError::Validacion {
+                            campo: "params".to_owned(),
+                            detalle: format!("parámetros inválidos para studio.export_clip: {e}"),
+                        }
+                    })?;
+                let mut guard = self.bloquear()?;
+                let (export_res, new_meta) = exportar_clip_estudio(
+                    guard.db.conexion(),
+                    &guard.config,
+                    &self.data_dir,
+                    &params,
+                )?;
+                let speed_x = if export_res.elapsed_ms > 0 {
+                    (export_res.duration_ms.raw() as f32 / export_res.elapsed_ms as f32)
+                        .clamp(1.0, 999.0)
+                } else {
+                    100.0
+                };
+                guard.emitir_evento(
+                    IpcEventName::ExportProgress,
+                    &ExportProgressEvent {
+                        job_id: export_res.job_id.clone(),
+                        pct: 100.0,
+                        speed_x,
+                        done: true,
+                        output_path: Some(export_res.output_path.clone()),
+                    },
+                );
+                guard.emitir_evento(
+                    IpcEventName::ClipSaved,
+                    &ClipSavedEvent {
+                        clip_meta: new_meta,
+                    },
+                );
+                serializar_valor(export_res)
+            }
+            IpcMethod::StudioStitchClips => {
+                let params: StitchClipsParams = serde_json::from_value(req.params.clone())
+                    .map_err(|e| MambaError::Validacion {
+                        campo: "params".to_owned(),
+                        detalle: format!("parámetros inválidos para studio.stitch_clips: {e}"),
+                    })?;
+                let mut guard = self.bloquear()?;
+                let (stitch_res, new_meta) = unir_clips_estudio(
+                    guard.db.conexion(),
+                    &guard.config,
+                    &self.data_dir,
+                    &params,
+                )?;
+                guard.emitir_evento(
+                    IpcEventName::ClipSaved,
+                    &ClipSavedEvent {
+                        clip_meta: new_meta,
+                    },
+                );
+                serializar_valor(stitch_res)
+            }
+            IpcMethod::StudioCopyToClipboard => {
+                let params: CopyClipboardParams = serde_json::from_value(req.params.clone())
+                    .map_err(|e| MambaError::Validacion {
+                        campo: "params".to_owned(),
+                        detalle: format!("parámetros inválidos para studio.copy_to_clipboard: {e}"),
+                    })?;
+                let path = std::path::Path::new(&params.file_path);
+                if !path.exists() {
+                    return Err(MambaError::Validacion {
+                        campo: "file_path".to_owned(),
+                        detalle: format!("el archivo '{}' no existe en disco", params.file_path),
+                    });
+                }
+                copiar_archivo_al_portapapeles(path)?;
+                serializar_valor(CopyClipboardResult {
+                    copied: true,
+                    file_path: params.file_path,
+                })
+            }
         }
     }
 
@@ -976,6 +1209,12 @@ impl DaemonContext {
             capture_kind: "replay",
             duration_ms: mux_stats.duration_ms,
             size_bytes: file_bytes,
+            width: config_snap.video.width,
+            height: config_snap.video.height,
+            fps: config_snap.video.fps,
+            codec: video_codec_str(config_snap.video.codec),
+            thumbnail_path: None,
+            audio_tracks_count: config_snap.audio.active_tracks,
         })?;
 
         let mut bookmarks_attached = 0u32;
@@ -988,9 +1227,16 @@ impl DaemonContext {
             bookmarks_attached = bookmarks_attached.saturating_add(1);
         }
 
-        if let Some(meta) = ClipRepository::new(guard.db.conexion()).obtener_por_id(clip_id)? {
+        if let Some(mut meta) = ClipRepository::new(guard.db.conexion()).obtener_por_id(clip_id)? {
+            if let Some(thumb) = asegurar_thumbnail_clip(&self.data_dir, &meta) {
+                let _ =
+                    ClipRepository::new(guard.db.conexion()).actualizar_thumbnail(clip_id, &thumb);
+                meta.thumbnail_path = Some(thumb);
+            }
+            meta.thumbnail_data_url = Some(generar_thumbnail_data_url(&meta));
             guard.emitir_evento(IpcEventName::ClipSaved, &ClipSavedEvent { clip_meta: meta });
         }
+        let _ = ejecutar_auto_prune(guard.db.conexion(), &guard.config, &self.data_dir, false);
 
         let dur_secs = u32::try_from(mux_stats.duration_ms.raw() / 1_000).unwrap_or(0);
         let privacy = self.privacy_paused.load(Ordering::Acquire);
@@ -1265,6 +1511,12 @@ impl DaemonContext {
             capture_kind: "recording",
             duration_ms: finished.stats.duration_ms,
             size_bytes: finished.stats.bytes_written,
+            width: finished.info.width,
+            height: finished.info.height,
+            fps: finished.info.fps,
+            codec: video_codec_str(guard.config.video.codec),
+            thumbnail_path: None,
+            audio_tracks_count: guard.config.audio.active_tracks,
         })?;
 
         for bm in &pending_bookmarks {
@@ -1275,9 +1527,16 @@ impl DaemonContext {
             )?;
         }
 
-        if let Some(meta) = ClipRepository::new(guard.db.conexion()).obtener_por_id(clip_id)? {
+        if let Some(mut meta) = ClipRepository::new(guard.db.conexion()).obtener_por_id(clip_id)? {
+            if let Some(thumb) = asegurar_thumbnail_clip(&self.data_dir, &meta) {
+                let _ =
+                    ClipRepository::new(guard.db.conexion()).actualizar_thumbnail(clip_id, &thumb);
+                meta.thumbnail_path = Some(thumb);
+            }
+            meta.thumbnail_data_url = Some(generar_thumbnail_data_url(&meta));
             guard.emitir_evento(IpcEventName::ClipSaved, &ClipSavedEvent { clip_meta: meta });
         }
+        let _ = ejecutar_auto_prune(guard.db.conexion(), &guard.config, &self.data_dir, false);
 
         let privacy = self.privacy_paused.load(Ordering::Acquire);
         guard.sincronizar_hud_estado(privacy);
@@ -1295,10 +1554,257 @@ impl DaemonContext {
         })
     }
 
+    fn leer_vu_snapshot(&self, guard: &mut EstadoInterno) -> VuSnapshotResult {
+        let canales = guard.audio.canales();
+        let mut samples: Vec<VuMeterSample> = Vec::with_capacity(canales.len());
+        let mut sequence = 0u64;
+
+        if let Some(shm) = &self.vu_shm {
+            let block = shm.bloque();
+            sequence = block.sequence.load(Ordering::Relaxed);
+            let count = usize::try_from(block.channel_count.load(Ordering::Relaxed))
+                .unwrap_or(0)
+                .min(block.slots.len());
+
+            for ch in &canales {
+                let hash_u64 = u64::from_str_radix(&fnv1a_hex_64(&ch.channel_id), 16).unwrap_or(0);
+                if let Some(slot) = block
+                    .slots
+                    .iter()
+                    .take(count)
+                    .find(|s| s.channel_hash.load(Ordering::Relaxed) == hash_u64)
+                {
+                    samples.push(VuMeterSample {
+                        channel_id: ch.channel_id.clone(),
+                        rms_left: f32::from_bits(slot.rms_left_bits.load(Ordering::Relaxed)),
+                        rms_right: f32::from_bits(slot.rms_right_bits.load(Ordering::Relaxed)),
+                        peak_left: f32::from_bits(slot.peak_left_bits.load(Ordering::Relaxed)),
+                        peak_right: f32::from_bits(slot.peak_right_bits.load(Ordering::Relaxed)),
+                        clipped: slot.clipped_flag.load(Ordering::Relaxed) != 0,
+                        active_pids: slot.active_pids_count.load(Ordering::Relaxed),
+                    });
+                    continue;
+                }
+                samples.push(VuMeterSample {
+                    channel_id: ch.channel_id.clone(),
+                    rms_left: 0.0,
+                    rms_right: 0.0,
+                    peak_left: 0.0,
+                    peak_right: 0.0,
+                    clipped: false,
+                    active_pids: 0,
+                });
+            }
+        } else {
+            for ch in &canales {
+                samples.push(VuMeterSample {
+                    channel_id: ch.channel_id.clone(),
+                    rms_left: 0.0,
+                    rms_right: 0.0,
+                    peak_left: 0.0,
+                    peak_right: 0.0,
+                    clipped: false,
+                    active_pids: 0,
+                });
+            }
+        }
+
+        // Si el bloque SHM está inactivo (sin grabación en curso), enriquecer con picos WASAPI en vivo
+        if sequence == 0
+            && let Ok(listed) = guard.audio.listar_sesiones()
+        {
+            for sample in &mut samples {
+                let mut peak = 0.0f32;
+                let mut pids = 0u32;
+                for sess in &listed.sessions {
+                    let match_id = match sample.channel_id.as_str() {
+                        "fivem" => sess.matched_family.as_deref() == Some("fivem"),
+                        "fivem-game" => {
+                            sess.matched_family.as_deref() == Some("fivem")
+                                && sess.matched_group.as_deref() != Some("nui")
+                        }
+                        "fivem-nui" => {
+                            sess.matched_family.as_deref() == Some("fivem")
+                                && sess.matched_group.as_deref() == Some("nui")
+                        }
+                        "discord" => sess.matched_family.as_deref() == Some("discord"),
+                        "spotify" => sess.matched_family.as_deref() == Some("spotify"),
+                        other => {
+                            sess.exe_name.eq_ignore_ascii_case(other)
+                                || sess.display_name.eq_ignore_ascii_case(other)
+                        }
+                    };
+                    if match_id {
+                        pids = pids.saturating_add(1);
+                        if sess.peak_level > peak {
+                            peak = sess.peak_level;
+                        }
+                    }
+                }
+                sample.rms_left = (peak * 0.82).clamp(0.0, 1.0);
+                sample.rms_right = (peak * 0.80).clamp(0.0, 1.0);
+                sample.peak_left = peak.clamp(0.0, 1.0);
+                sample.peak_right = peak.clamp(0.0, 1.0);
+                sample.clipped = peak >= 0.99;
+                sample.active_pids = pids;
+            }
+        }
+
+        VuSnapshotResult {
+            sequence,
+            shm_name: self.vu_shm_name.clone(),
+            channels: samples,
+        }
+    }
+
+    fn actualizar_clip_interno(
+        &self,
+        params: &UpdateClipParams,
+    ) -> Result<UpdateClipResult, MambaError> {
+        let guard = self.bloquear()?;
+        let repo = ClipRepository::new(guard.db.conexion());
+        let existing =
+            repo.obtener_por_id(params.clip_id)?
+                .ok_or_else(|| MambaError::Validacion {
+                    campo: "clip_id".to_owned(),
+                    detalle: format!("no se encontró el clip #{}", params.clip_id),
+                })?;
+
+        match params.action {
+            ClipAction::ToggleFavorite => {
+                let mut updated = repo.alternar_favorito(params.clip_id)?.ok_or_else(|| {
+                    MambaError::BaseDeDatos {
+                        detalle: "no se pudo actualizar el estado de favorito".to_owned(),
+                    }
+                })?;
+                updated.thumbnail_data_url = Some(generar_thumbnail_data_url(&updated));
+                let msg = if updated.is_favorite {
+                    "Clip protegido como favorito (excluido de Auto-Prune)".to_owned()
+                } else {
+                    "Clip quitado de favoritos".to_owned()
+                };
+                Ok(UpdateClipResult {
+                    ok: true,
+                    clip: Some(updated),
+                    bookmark: None,
+                    message: msg,
+                })
+            }
+            ClipAction::Delete => {
+                let path = std::path::Path::new(&existing.file_path);
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Some(thumb) = &existing.thumbnail_path {
+                    let _ = std::fs::remove_file(thumb);
+                }
+                let _ = repo.eliminar(params.clip_id)?;
+                Ok(UpdateClipResult {
+                    ok: true,
+                    clip: None,
+                    bookmark: None,
+                    message: "Clip eliminado de la biblioteca y del disco".to_owned(),
+                })
+            }
+            ClipAction::OpenExplorer => {
+                revelar_en_explorador(std::path::Path::new(&existing.file_path))?;
+                Ok(UpdateClipResult {
+                    ok: true,
+                    clip: Some(existing),
+                    bookmark: None,
+                    message: "Ubicación abierta en el Explorador de Windows".to_owned(),
+                })
+            }
+            ClipAction::Duplicate => {
+                let src = std::path::Path::new(&existing.file_path);
+                let stem = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Mamba_Clip");
+                let parent = src.parent().map_or_else(
+                    || resolver_carpeta_grabaciones(&guard.config, &self.data_dir),
+                    std::path::Path::to_path_buf,
+                );
+                let stamp = marca_temporal_local_compacta();
+                let dst = parent.join(format!("{stem}_copia_{stamp}.mp4"));
+                if src.exists() {
+                    std::fs::copy(src, &dst).map_err(|source| MambaError::Io {
+                        contexto: format!("duplicar clip hacia {}", dst.display()),
+                        source,
+                    })?;
+                }
+                let dst_str = dst.to_string_lossy().into_owned();
+                let new_id = repo.insertar(&NuevoClip {
+                    profile_id: existing.profile_id,
+                    game_name: &existing.game_name,
+                    file_path: &dst_str,
+                    capture_kind: &existing.capture_kind,
+                    duration_ms: existing.duration_ms,
+                    size_bytes: existing.size_bytes,
+                    width: existing.width,
+                    height: existing.height,
+                    fps: existing.fps,
+                    codec: &existing.codec,
+                    thumbnail_path: None,
+                    audio_tracks_count: existing.audio_tracks_count,
+                })?;
+                let mut dup =
+                    repo.obtener_por_id(new_id)?
+                        .ok_or_else(|| MambaError::BaseDeDatos {
+                            detalle: "no se pudo leer el clip duplicado".to_owned(),
+                        })?;
+                dup.thumbnail_data_url = Some(generar_thumbnail_data_url(&dup));
+                Ok(UpdateClipResult {
+                    ok: true,
+                    clip: Some(dup),
+                    bookmark: None,
+                    message: "Clip duplicado correctamente".to_owned(),
+                })
+            }
+            ClipAction::AddBookmark => {
+                let ts = params.timestamp_ms.unwrap_or(Milliseconds::ZERO);
+                let label = params
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Marcador");
+                let bm_id = BookmarkRepository::new(guard.db.conexion()).agregar(
+                    params.clip_id,
+                    ts,
+                    label,
+                )?;
+                let mut updated = repo.obtener_por_id(params.clip_id)?;
+                if let Some(c) = &mut updated {
+                    c.thumbnail_data_url = Some(generar_thumbnail_data_url(c));
+                }
+                Ok(UpdateClipResult {
+                    ok: true,
+                    clip: updated,
+                    bookmark: Some(BookmarkItem {
+                        id: bm_id,
+                        clip_id: params.clip_id,
+                        timestamp_ms: ts,
+                        label: label.to_owned(),
+                    }),
+                    message: format!("Marcador '{label}' guardado"),
+                })
+            }
+        }
+    }
+
     fn bloquear(&self) -> Result<std::sync::MutexGuard<'_, EstadoInterno>, MambaError> {
         self.interno.lock().map_err(|_| MambaError::Ipc {
             detalle: "error interno al acceder al estado del daemon".to_owned(),
         })
+    }
+}
+
+const fn video_codec_str(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::Av1 => "av1",
     }
 }
 
@@ -1315,52 +1821,6 @@ fn construir_ring_desde_config(
         ),
     };
     ReplayRingBuffer::nuevo(cfg)
-}
-
-fn aplicar_parche_config(cfg: &mut MambaConfig, patch: &Value) -> Result<(), MambaError> {
-    if let Some(replay) = patch.get("replay") {
-        if let Some(dur) = replay.get("duration_secs").and_then(Value::as_u64) {
-            cfg.replay.duration_secs = u32::try_from(dur).unwrap_or(120);
-        }
-        if let Some(prepend) = replay.get("prepend_on_record").and_then(Value::as_bool) {
-            cfg.replay.prepend_on_record = prepend;
-        }
-        if let Some(mode) = replay.get("storage_mode").and_then(Value::as_str) {
-            cfg.replay.storage_mode = match mode {
-                "disk" => ReplayStorageMode::Disk,
-                _ => ReplayStorageMode::Ram,
-            };
-        }
-    }
-    if let Some(hud) = patch.get("hud") {
-        if let Some(enabled) = hud.get("enabled").and_then(Value::as_bool) {
-            cfg.hud.enabled = enabled;
-        }
-        if let Some(op) = hud.get("opacity_pct").and_then(Value::as_u64) {
-            cfg.hud.opacity_pct = u8::try_from(op).unwrap_or(85);
-        }
-        if let Some(snd) = hud.get("sound_feedback").and_then(Value::as_bool) {
-            cfg.hud.sound_feedback = snd;
-        }
-        if let Some(vol) = hud.get("sound_volume_pct").and_then(Value::as_u64) {
-            cfg.hud.sound_volume_pct = u8::try_from(vol).unwrap_or(60);
-        }
-        if let Some(hide) = hud.get("auto_hide_when_armed").and_then(Value::as_bool) {
-            cfg.hud.auto_hide_when_armed = hide;
-        }
-    }
-    if let Some(watcher) = patch.get("watcher") {
-        if let Some(priv_alt) = watcher
-            .get("privacy_pause_on_alt_tab")
-            .and_then(Value::as_bool)
-        {
-            cfg.watcher.privacy_pause_on_alt_tab = priv_alt;
-        }
-        if let Some(auto_prof) = watcher.get("auto_switch_profiles").and_then(Value::as_bool) {
-            cfg.watcher.auto_switch_profiles = auto_prof;
-        }
-    }
-    cfg.validar()
 }
 
 fn serializar_valor<T: serde::Serialize>(valor: T) -> Result<Value, MambaError> {

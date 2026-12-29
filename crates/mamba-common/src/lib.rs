@@ -21,5 +21,6 @@ pub mod error;
 pub mod ipc;
 pub mod media;
 pub mod paths;
+pub mod studio_ipc;
 pub mod types;
 pub mod vu;

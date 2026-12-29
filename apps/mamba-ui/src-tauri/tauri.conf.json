@@ -14,11 +14,12 @@
       {
         "label": "main",
         "title": "Mamba Studio",
-        "width": 1120,
-        "height": 720,
-        "minWidth": 900,
-        "minHeight": 580,
+        "width": 1240,
+        "height": 780,
+        "minWidth": 960,
+        "minHeight": 620,
         "resizable": true,
+        "decorations": false,
         "center": true,
         "backgroundColor": "#080A0D"
       }

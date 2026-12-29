@@ -51,15 +51,15 @@ Plan de ejecución secuencial y verificable por hitos. Cada hito tiene **criteri
 
 ## Fase M4 — Studio UI "Obsidian & Venom", Biblioteca y Trimmer (Semanas 8–10)
 **Objetivo**: Interfaz ultra-cómoda, rápida y completa para controlar todo y editar/compartir clips en segundos.
-- [ ] Implementar Onboarding de 30 segundos (detección GPU + Mic + FiveM + carpeta).
-- [ ] Implementar **Panel de Control Rápido** + **Mixer Multi-App** con `<canvas>` VU meters a 60 FPS y switch FiveM Unificado / Pro-Split.
-- [ ] Implementar **Biblioteca SQLite Virtualizada** con thumbnails GPU, hover-scrubbing, filtros, favoritos y **Auto-Prune** por cuota de GB/días.
-- [ ] Implementar **Estudio Trimmer**:
-  - Recorte *Lossless* (< 0.5 s) y *Frame-Exact GPU*.
-  - Timeline con waveforms multi-pista, Bookmarks clicables y **Remix de Audio Post-Grabación** (mutear Discord/NUI/Mic antes de exportar).
-  - **Botón "Para Discord (8/10/25/50 MB)"** con compresión GPU + copia automática al portapapeles (`CF_HDROP`).
-- [ ] Implementar **Ajustes + Estimador de Impacto en Vivo** (GB/h, RAM buffer, carga GPU).
-- **Criterio de Salida**: De apretar `F8` en FiveM a pegar un clip recortado sin audio de Discord en un canal de Discord en **< 10 segundos**.
+- [x] Implementar Onboarding de 30 segundos (detección GPU + Mic con prueba VU + FiveM/Discord + carpeta/cuota/hotkeys).
+- [x] Implementar **Panel de Control Rápido** + **Mixer Multi-App** con `<canvas>` VU meters a 60 FPS (Shared Memory lock-free), switch FiveM Unificado / Pro-Split, selector de apps con íconos reales + actividad verde, modo Exclusión, DSP Micrófono + Monitor 5 s y matriz T1–T6.
+- [x] Implementar **Biblioteca SQLite Virtualizada** con thumbnails cacheados, hover-scrubbing, filtros, búsqueda, favoritos protegidos, **Stitcher de 2+ clips** y **Auto-Prune** por cuota de GB/días.
+- [x] Implementar **Estudio Trimmer**:
+  - Recorte *Lossless* (< 0.5 s) y *Frame-Exact* con re-base `tfdt` exacto (`mamba-mux::studio`).
+  - Timeline con waveforms multi-pista en `<canvas>`, Bookmarks clicables, atajos `Espacio`/`J`/`K`/`L`/`I`/`O`/`←`/`→`/`B` y **Remix de Audio Post-Grabación** (mutear Discord/NUI/Mic regenerando Track 1 Master Mix).
+  - **Botón "Para Discord (8/10/25/50/100 MB) + Copiar"** con cálculo SSOT exacto de bitrate + copia automática al portapapeles de Windows (`CF_HDROP`).
+- [x] Implementar **Ajustes + Estimador de Impacto en Vivo** (GB/h, RAM buffer, horas en cuota, carga GPU, paridad con `fixtures/vectores_paridad.json`) + suite E2E Playwright.
+- **Criterio de Salida**: De apretar `F8` en FiveM a pegar un clip recortado sin audio de Discord en un canal de Discord en **< 10 segundos** *(verificado en tests E2E Rust + Playwright: recorte lossless `< 0.5 s`, exportación Discord 10 MB con Remix T2..T6 → T1 y payload Win32 `CF_HDROP`, grilla virtualizada con 120+ clips, 0 re-renders a 60 Hz y cierre limpio con destrucción total de `mamba-ui.exe`)*.
 
 ---
 

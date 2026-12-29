@@ -14,6 +14,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
 const RUST_IPC_PATH = path.join(repoRoot, "crates", "mamba-common", "src", "ipc.rs");
+const RUST_STUDIO_IPC_PATH = path.join(repoRoot, "crates", "mamba-common", "src", "studio_ipc.rs");
 const TS_IPC_PATH = path.join(repoRoot, "apps", "mamba-ui", "src", "lib", "ipc.ts");
 const FIXTURE_PATH = path.join(repoRoot, "fixtures", "vectores_paridad.json");
 
@@ -78,7 +79,7 @@ function compararConjuntos(etiqueta, origenA, listaA, origenB, listaB, errores) 
 }
 
 function main() {
-  for (const archivo of [RUST_IPC_PATH, TS_IPC_PATH, FIXTURE_PATH]) {
+  for (const archivo of [RUST_IPC_PATH, RUST_STUDIO_IPC_PATH, TS_IPC_PATH, FIXTURE_PATH]) {
     if (!fs.existsSync(archivo)) {
       console.error(`Error: archivo requerido inexistente: ${archivo}`);
       process.exit(1);
@@ -86,6 +87,7 @@ function main() {
   }
 
   const rustSource = fs.readFileSync(RUST_IPC_PATH, "utf8");
+  const rustCombinedSource = `${rustSource}\n${fs.readFileSync(RUST_STUDIO_IPC_PATH, "utf8")}`;
   const tsSource = fs.readFileSync(TS_IPC_PATH, "utf8");
   const fixture = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8"));
 
@@ -118,13 +120,22 @@ function main() {
     errores.push("fixtures/vectores_paridad.json no contiene vectores de 'costos.bitrate_discord'.");
   }
 
-  // Verificar presencia de contratos tipados de audio (M2) y replay/watcher/eventos (M3)
+  // Verificar presencia de contratos tipados de audio (M2), replay/watcher (M3) y Studio (M4)
   const tiposRequeridos = [
     "ListAudioSessionsResult",
     "SetAudioChannelParams",
     "SetAudioChannelResult",
     "SetFivemModeParams",
     "SetFivemModeResult",
+    "VuMeterSample",
+    "VuSnapshotResult",
+    "TestMonitorParams",
+    "TestMonitorResult",
+    "GameProfileItem",
+    "StorageUsageSummary",
+    "GetConfigResult",
+    "SaveProfileParams",
+    "SaveProfileResult",
     "SaveReplayParams",
     "SaveReplayResult",
     "AddBookmarkParams",
@@ -135,10 +146,28 @@ function main() {
     "ClipSavedEvent",
     "StateChangedEvent",
     "WarningEvent",
+    "ListClipsParams",
+    "BookmarkItem",
+    "ClipAudioTrackInfo",
+    "TrackWaveform",
+    "GetClipDetailParams",
+    "GetClipDetailResult",
+    "UpdateClipParams",
+    "UpdateClipResult",
+    "RunPruneParams",
+    "RunPruneResult",
+    "TrackRemixGain",
+    "ExportClipParams",
+    "ExportClipResult",
+    "ExportProgressEvent",
+    "StitchClipsParams",
+    "StitchClipsResult",
+    "CopyClipboardParams",
+    "CopyClipboardResult",
   ];
   for (const tipo of tiposRequeridos) {
-    if (!rustSource.includes(`pub struct ${tipo}`)) {
-      errores.push(`[IPC Tipado] Falta 'pub struct ${tipo}' en Rust (crates/mamba-common/src/ipc.rs)`);
+    if (!rustCombinedSource.includes(`pub struct ${tipo}`)) {
+      errores.push(`[IPC Tipado] Falta 'pub struct ${tipo}' en Rust (crates/mamba-common/src/{ipc,studio_ipc}.rs)`);
     }
     if (!tsSource.includes(`export interface ${tipo}`)) {
       errores.push(`[IPC Tipado] Falta 'export interface ${tipo}' en TypeScript (apps/mamba-ui/src/lib/ipc.ts)`);

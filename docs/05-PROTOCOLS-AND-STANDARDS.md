@@ -29,9 +29,18 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 | `audio.list_sessions` | `{}` | `{ sessions: AudioSessionInfo[], fivem_mode, process_loopback_supported, channels: AudioChannelConfig[], warnings }` |
 | `audio.set_channel` | `{ channel_id, display_name?, volume_db, muted, tracks: u8[], mode?, dsp? }` | `{ ok: true, channel: AudioChannelConfig }` |
 | `audio.set_fivem_mode` | `{ mode: "unified" \| "pro_split" }` | `{ ok: true, mode, channels: AudioChannelConfig[] }` |
+| `audio.vu_snapshot` | `{}` | `{ sequence, shm_name, channels: VuMeterSample[] }` (lectura atómica del bloque Shared Memory VU) |
+| `audio.test_monitor` | `{ enabled: bool, duration_secs?: u8 }` | `{ active, remaining_secs, gain_reduction_db }` |
+| `config.get` | `{}` | `{ config: MambaConfig, profiles: GameProfileItem[], storage_usage: StorageUsageSummary, data_dir }` |
 | `config.update` | `{ patch: PartialConfig }` | `{ applied: bool, restart_pipeline: bool }` |
-| `library.list_clips` | `{ filter, game?, sort, limit, offset }` | `{ items: ClipMeta[], total: u32 }` |
-| `studio.export_clip` | `{ clip_id, in_ms, out_ms, mode: "lossless" \| "reencode" \| "discord_target", target_mb?, track_gains?, copy_clipboard: bool }` | `{ job_id }` |
+| `profiles.save` | `{ action: "upsert" \| "delete", id?, name?, exe_pattern?, video_codec?, cqp_level?, fivem_mode?, replay_duration_secs? }` | `{ profiles: GameProfileItem[], saved?: GameProfileItem }` |
+| `library.list_clips` | `{ filter?, game?, search?, sort?, limit?, offset? }` | `{ items: ClipMeta[], total: u32, quota_used_bytes, quota_max_bytes, games }` |
+| `library.get_clip_detail` | `{ clip_id, waveform_bins? }` | `{ clip, bookmarks, audio_tracks, waveforms, file_exists }` |
+| `library.update_clip` | `{ clip_id, action: "toggle_favorite" \| "delete" \| "open_explorer" \| "duplicate" \| "add_bookmark", timestamp_ms?, label? }` | `{ ok, clip?, bookmark?, message }` |
+| `library.run_prune` | `{ dry_run?: bool }` | `{ pruned_count, freed_bytes, protected_skipped, storage_usage }` |
+| `studio.export_clip` | `{ clip_id, in_ms, out_ms, mode: "lossless" \| "reencode" \| "discord_target", target_mb?, track_gains?, copy_clipboard: bool }` | `{ job_id, output_clip_id, output_path, mode, duration_ms, size_bytes, elapsed_ms, target_video_kbps?, copied_to_clipboard, audio_remixed }` |
+| `studio.stitch_clips` | `{ clip_ids: i64[], output_title?, copy_clipboard?: bool }` | `{ output_clip_id, output_path, clips_merged, duration_ms, size_bytes, elapsed_ms, copied_to_clipboard }` |
+| `studio.copy_to_clipboard` | `{ file_path }` | `{ copied: bool, file_path }` |
 | `updater.check` | `{ channel: "stable" \| "beta" }` | `{ update_available: bool, release?: ReleaseManifest }` |
 | `updater.install` | `{ defer_until_idle: bool }` | `{ scheduled: bool }` |
 

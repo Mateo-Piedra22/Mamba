@@ -73,7 +73,7 @@ fn paquete_video_h264(frame_idx: u64, fps: u32, gop_secs: u32) -> EncodedVideoPa
     let dur = Hns(HNS_PER_SECOND / i64::from(fps));
     let pts = Hns(i64::try_from(frame_idx).unwrap_or(0) * dur.raw());
     let gop_frames = u64::from(fps.saturating_mul(gop_secs).max(1));
-    let is_keyframe = frame_idx % gop_frames == 0;
+    let is_keyframe = frame_idx.is_multiple_of(gop_frames);
     let mut data = paquete_sintetico_h264(is_keyframe, u32::try_from(frame_idx).unwrap_or(0));
     // Simulamos un tamaño realista de paquete NAL (~1 KB) para medir rendimiento de volcado
     if data.len() < 1024 {

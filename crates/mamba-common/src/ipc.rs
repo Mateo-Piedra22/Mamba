@@ -13,6 +13,14 @@ use crate::config::VideoCodec;
 use crate::constants::{IPC_MAX_FRAME_BYTES, IPC_PIPE_PREFIX, IPC_PROTOCOL_VERSION, VU_SHM_PREFIX};
 use crate::error::MambaError;
 use crate::media::{CaptureBackendKind, CaptureTarget, EncoderInfo};
+pub use crate::studio_ipc::{
+    BookmarkItem, ClipAction, ClipAudioTrackInfo, CopyClipboardParams, CopyClipboardResult,
+    ExportClipParams, ExportClipResult, ExportMode, ExportProgressEvent, GameProfileItem,
+    GetClipDetailParams, GetClipDetailResult, GetConfigResult, ListClipsParams, RunPruneParams,
+    RunPruneResult, SaveProfileAction, SaveProfileParams, SaveProfileResult, StitchClipsParams,
+    StitchClipsResult, StorageUsageSummary, TestMonitorParams, TestMonitorResult, TrackRemixGain,
+    TrackWaveform, UpdateClipParams, UpdateClipResult, VuMeterSample, VuSnapshotResult,
+};
 use crate::types::{Decibels, Milliseconds, Pid};
 
 /// Todos los comandos IPC soportados desde `mamba-ui` hacia `mamba-daemon`.
@@ -54,15 +62,42 @@ pub enum IpcMethod {
     /// Cambia el grupo inteligente de FiveM entre Unificado y Pro-Split.
     #[serde(rename = "audio.set_fivem_mode")]
     AudioSetFivemMode,
+    /// Lee una fotografía atómica del bloque Shared Memory VU (60 Hz lock-free).
+    #[serde(rename = "audio.vu_snapshot")]
+    AudioVuSnapshot,
+    /// Activa o detiene la prueba de monitoreo de micrófono (5 s) con DSP.
+    #[serde(rename = "audio.test_monitor")]
+    AudioTestMonitor,
+    /// Obtiene la configuración vigente, perfiles de juego y cuota de disco.
+    #[serde(rename = "config.get")]
+    ConfigGet,
     /// Aplica un parche parcial de configuración sobre `config.toml`.
     #[serde(rename = "config.update")]
     ConfigUpdate,
+    /// Crea, actualiza o elimina un perfil de juego en SQLite.
+    #[serde(rename = "profiles.save")]
+    ProfilesSave,
     /// Lista clips indexados en la base de datos SQLite local.
     #[serde(rename = "library.list_clips")]
     LibraryListClips,
+    /// Obtiene detalle completo de un clip (bookmarks, pistas de audio y waveforms).
+    #[serde(rename = "library.get_clip_detail")]
+    LibraryGetClipDetail,
+    /// Actualiza un clip (favorito, borrar, duplicar, bookmark o abrir en Explorador).
+    #[serde(rename = "library.update_clip")]
+    LibraryUpdateClip,
+    /// Ejecuta Auto-Prune por cuota de GB o días respetando siempre los favoritos.
+    #[serde(rename = "library.run_prune")]
+    LibraryRunPrune,
     /// Inicia un trabajo de recorte o exportación (lossless, GPU o Discord target).
     #[serde(rename = "studio.export_clip")]
     StudioExportClip,
+    /// Une 2 o más clips en un único archivo `fMP4` continuo.
+    #[serde(rename = "studio.stitch_clips")]
+    StudioStitchClips,
+    /// Copia un archivo de clip al portapapeles de Windows (`CF_HDROP`).
+    #[serde(rename = "studio.copy_to_clipboard")]
+    StudioCopyToClipboard,
     /// Consulta GitHub Releases para verificar si existe una actualización.
     #[serde(rename = "updater.check")]
     UpdaterCheck,
@@ -86,9 +121,18 @@ impl IpcMethod {
         "audio.list_sessions",
         "audio.set_channel",
         "audio.set_fivem_mode",
+        "audio.vu_snapshot",
+        "audio.test_monitor",
+        "config.get",
         "config.update",
+        "profiles.save",
         "library.list_clips",
+        "library.get_clip_detail",
+        "library.update_clip",
+        "library.run_prune",
         "studio.export_clip",
+        "studio.stitch_clips",
+        "studio.copy_to_clipboard",
         "updater.check",
         "updater.install",
     ];
@@ -109,9 +153,18 @@ impl IpcMethod {
             Self::AudioListSessions => "audio.list_sessions",
             Self::AudioSetChannel => "audio.set_channel",
             Self::AudioSetFivemMode => "audio.set_fivem_mode",
+            Self::AudioVuSnapshot => "audio.vu_snapshot",
+            Self::AudioTestMonitor => "audio.test_monitor",
+            Self::ConfigGet => "config.get",
             Self::ConfigUpdate => "config.update",
+            Self::ProfilesSave => "profiles.save",
             Self::LibraryListClips => "library.list_clips",
+            Self::LibraryGetClipDetail => "library.get_clip_detail",
+            Self::LibraryUpdateClip => "library.update_clip",
+            Self::LibraryRunPrune => "library.run_prune",
             Self::StudioExportClip => "studio.export_clip",
+            Self::StudioStitchClips => "studio.stitch_clips",
+            Self::StudioCopyToClipboard => "studio.copy_to_clipboard",
             Self::UpdaterCheck => "updater.check",
             Self::UpdaterInstall => "updater.install",
         }
@@ -652,6 +705,50 @@ pub struct ClipMeta {
     pub is_favorite: bool,
     /// Marca temporal ISO-8601 UTC de creación.
     pub created_at: String,
+    /// Ancho del clip en píxeles.
+    #[serde(default = "default_clip_width")]
+    pub width: u32,
+    /// Alto del clip en píxeles.
+    #[serde(default = "default_clip_height")]
+    pub height: u32,
+    /// Cuadros por segundo del clip.
+    #[serde(default = "default_clip_fps")]
+    pub fps: u32,
+    /// Codec de video del clip (`"h264"`, `"hevc"`, `"av1"`).
+    #[serde(default = "default_clip_codec")]
+    pub codec: String,
+    /// Ruta local al thumbnail generado en disco (si existe).
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
+    /// Miniatura ligera codificada en Data URL (PNG/SVG) lista para renderizado instantáneo.
+    #[serde(default)]
+    pub thumbnail_data_url: Option<String>,
+    /// Cantidad total de marcadores (Bookmarks) vinculados al clip.
+    #[serde(default)]
+    pub bookmark_count: u32,
+    /// Cantidad de pistas de audio embebidas (`1..=6`).
+    #[serde(default = "default_clip_tracks")]
+    pub audio_tracks_count: u8,
+}
+
+const fn default_clip_width() -> u32 {
+    1920
+}
+
+const fn default_clip_height() -> u32 {
+    1080
+}
+
+const fn default_clip_fps() -> u32 {
+    60
+}
+
+fn default_clip_codec() -> String {
+    "h264".to_owned()
+}
+
+const fn default_clip_tracks() -> u8 {
+    1
 }
 
 /// Respuesta del comando `library.list_clips`.
@@ -661,6 +758,15 @@ pub struct ListClipsResult {
     pub items: Vec<ClipMeta>,
     /// Total de registros coincidentes.
     pub total: u32,
+    /// Total de bytes ocupados por la biblioteca completa.
+    #[serde(default)]
+    pub quota_used_bytes: u64,
+    /// Cuota máxima configurada en bytes (`max_quota_gb * 10^9`).
+    #[serde(default)]
+    pub quota_max_bytes: u64,
+    /// Juegos distintos disponibles para filtros rápidos.
+    #[serde(default)]
+    pub games: Vec<String>,
 }
 
 /// Información de sesión activa escrita por `mamba-daemon` en `mamba.lock`.

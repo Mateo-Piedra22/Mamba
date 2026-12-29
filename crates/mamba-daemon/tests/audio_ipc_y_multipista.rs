@@ -276,7 +276,7 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
             && next_video_idx < 150
         {
             let vpts = Hns(i64::from(next_video_idx) * video_frame_dur.raw());
-            let is_kf = next_video_idx % 120 == 0;
+            let is_kf = next_video_idx.is_multiple_of(120);
             muxer.enviar_bloqueante(EncodedVideoPacket {
                 pts: vpts,
                 dts: vpts,

@@ -1,376 +1,359 @@
-import { useMemo, useState } from "react";
-import { ActionButton, Badge, Kbd, Panel, StatusDot, type SemanticTone } from "./components/Primitives";
-import { RecordingTestPanel } from "./components/RecordingTestPanel";
+import { useEffect, useState } from "react";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { OnboardingWizard } from "./components/OnboardingWizard";
+import { ActionButton, Badge, ModalDialog } from "./components/Primitives";
+import { Sidebar } from "./components/Sidebar";
+import { StatusFooter } from "./components/StatusFooter";
+import { Titlebar } from "./components/Titlebar";
+import { useAudioMixer } from "./hooks/useAudioMixer";
+import { useClipLibrary } from "./hooks/useClipLibrary";
 import { useDaemonState } from "./hooks/useDaemonState";
-import { calcularBitrateDiscord, estimarImpacto } from "./lib/costos";
-import type { DaemonMode, TrayState } from "./lib/ipc";
+import { useTrimmerStudio } from "./hooks/useTrimmerStudio";
+import { cerrarProcesoUi, type FivemAudioMode } from "./lib/ipc";
+import type { StudioSection } from "./store/daemonStore";
+import { AudioView } from "./views/AudioView";
+import { CaptureView } from "./views/CaptureView";
+import { ClipsView } from "./views/ClipsView";
+import { SettingsView } from "./views/SettingsView";
+import { TrimmerView } from "./views/TrimmerView";
 
-type NavSection = "captura" | "audio" | "clips" | "ajustes" | "novedades";
-
-const NAV_ITEMS: ReadonlyArray<{ id: NavSection; label: string; fase: string }> = [
-  { id: "captura", label: "Captura", fase: "M1" },
-  { id: "clips", label: "Clips", fase: "M4" },
-  { id: "audio", label: "Audio", fase: "M2" },
-  { id: "ajustes", label: "Ajustes", fase: "M4" },
-  { id: "novedades", label: "Novedades", fase: "M5" },
-];
-
-function etiquetaModo(mode: DaemonMode | undefined): string {
-  switch (mode) {
-    case "replay_armed":
-      return "Instant Replay armado";
-    case "recording":
-      return "Grabando sesión";
-    case "saving":
-      return "Guardando Replay";
-    case "finalizing":
-      return "Finalizando fMP4";
-    default:
-      return "En espera";
-  }
-}
-
-function descripcionTray(tray: TrayState | undefined): { texto: string; tono: SemanticTone } {
-  switch (tray) {
-    case "replay":
-      return { texto: "Tray: Replay armado", tono: "venom" };
-    case "recording":
-      return { texto: "Tray: Grabando (REC)", tono: "rec" };
-    default:
-      return { texto: "Tray: En espera", tono: "neutral" };
-  }
-}
-
-function formatearUptime(uptimeMs: number): string {
-  const totalSeg = Math.floor(uptimeMs / 1000);
-  const horas = Math.floor(totalSeg / 3600);
-  const minutos = Math.floor((totalSeg % 3600) / 60);
-  const segundos = totalSeg % 60;
-  return `${String(horas).padStart(2, "0")}:${String(minutos).padStart(2, "0")}:${String(segundos).padStart(2, "0")}`;
-}
+const SECTION_TITLES: Record<StudioSection, string> = {
+  captura: "Captura | Mamba Studio",
+  audio: "Audio Mixer | Mamba Studio",
+  clips: "Biblioteca de Clips | Mamba Studio",
+  trimmer: "Estudio Trimmer | Mamba Studio",
+  ajustes: "Ajustes | Mamba Studio",
+};
 
 /**
- * Shell de Mamba Studio (Fase M1 — Estética "Obsidian & Venom").
+ * Raíz de composición de Mamba Studio ("Obsidian & Venom" — Fase M4).
  *
- * Proyecta en tiempo real el estado del proceso nativo `mamba-daemon.exe`
- * vía Named Pipe, controla el pipeline Zero-Copy GPU y finaliza completamente
- * al cerrar la ventana (0 MB WebView2).
+ * - Proyecta exclusivamente el estado recibido por IPC desde `mamba-daemon.exe`.
+ * - Cierra y destruye por completo `mamba-ui.exe` al cerrar la ventana (interceptando solo si
+ *   hay una exportación activa en curso).
+ * - Cero `React.useState` en loops de 60 Hz (VU meters y playhead manejados por `<canvas>` + refs).
  */
 export function App({ autoPoll = true }: { autoPoll?: boolean }) {
-  const [seccionActiva, setSeccionActiva] = useState<NavSection>("captura");
-  const {
-    connection,
-    status,
-    lastPing,
-    targets,
-    activeRecording,
-    lastClip,
-    lastError,
-    isBusy,
-    probarPing,
-    refrescarEstado,
-    alternarReplay,
-    cargarObjetivos,
-    iniciarGrabacion,
-    detenerGrabacion,
-  } = useDaemonState(autoPoll);
+  const [seccionActiva, setSeccionActiva] = useState<StudioSection>("captura");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeClipId, setActiveClipId] = useState<number | null>(null);
+  const [onboardingManualOpen, setOnboardingManualOpen] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [confirmCloseExportOpen, setConfirmCloseExportOpen] = useState(false);
 
-  const impactoBase = useMemo(() => estimarImpacto(20_000, 512, 120, 50), []);
-  const discordPreview = useMemo(() => calcularBitrateDiscord(10, 90, 128), []);
+  const daemon = useDaemonState(autoPoll);
+  const conectado = daemon.connection === "connected";
 
-  const trayInfo = descripcionTray(status?.tray_state);
-  const conectado = connection === "connected";
-  const grabando = status?.mode === "recording";
+  const audio = useAudioMixer(
+    autoPoll && (seccionActiva === "captura" || seccionActiva === "audio" || onboardingManualOpen),
+    autoPoll && (seccionActiva === "captura" || seccionActiva === "audio" || onboardingManualOpen),
+  );
+
+  const library = useClipLibrary(autoPoll && seccionActiva === "clips");
+  const trimmer = useTrimmerStudio(activeClipId);
+
+  const showOnboarding =
+    onboardingManualOpen ||
+    (Boolean(daemon.config) && !daemon.config?.onboarding_completed && !onboardingDismissed);
+
+  useEffect(() => {
+    document.title = SECTION_TITLES[seccionActiva];
+  }, [seccionActiva]);
+
+  const { toast, limpiarToast } = daemon;
+
+  useEffect(() => {
+    if (!toast) {
+      return undefined;
+    }
+    const t = window.setTimeout(() => {
+      limpiarToast();
+    }, 3_500);
+    return () => {
+      window.clearTimeout(t);
+    };
+  }, [toast, limpiarToast]);
+
+  const abrirClipEnTrimmer = (clipId: number) => {
+    setActiveClipId(clipId);
+    setSeccionActiva("trimmer");
+  };
+
+  const manejarSolicitudCierre = () => {
+    if (daemon.isExporting) {
+      setConfirmCloseExportOpen(true);
+      return;
+    }
+    void cerrarProcesoUi();
+  };
+
+  const finalizarOnboarding = async (
+    patch: Record<string, unknown>,
+    fivemMode: FivemAudioMode,
+  ) => {
+    await daemon.actualizarConfig(patch, "Configuración inicial guardada. ¡Listo para jugar!");
+    await audio.cambiarModoFivem(fivemMode);
+    setOnboardingManualOpen(false);
+    setOnboardingDismissed(true);
+  };
+
+  const connectionLabel = conectado
+    ? "Daemon conectado"
+    : daemon.connection === "connecting"
+      ? "Conectando con mamba-daemon..."
+      : "Sin conexión con mamba-daemon";
 
   return (
     <div className="flex h-full min-h-screen flex-col bg-canvas text-text-primary">
-      {/* Barra superior de estado vivo */}
-      <header className="mamba-border-subtle flex h-12 shrink-0 items-center justify-between border-b bg-surface px-4">
-        <div className="flex items-center gap-3">
-          <div className="mamba-border-venom flex h-7 w-7 items-center justify-center rounded-md border bg-venom-soft font-display text-sm font-bold text-venom">
-            M
-          </div>
-          <span className="font-display text-sm font-bold tracking-wider text-text-primary">
-            MAMBA STUDIO
-          </span>
-          <Badge tone={grabando ? "rec" : conectado ? "venom" : "warn"}>
-            <StatusDot
-              tone={grabando ? "rec" : conectado ? "venom" : "warn"}
-              label={conectado ? "Daemon conectado" : "Daemon desconectado"}
-            />
-            {conectado
-              ? `Daemon activo · ${etiquetaModo(status?.mode)}`
-              : connection === "connecting"
-                ? "Conectando con mamba-daemon..."
-                : "Sin conexión con mamba-daemon"}
-          </Badge>
-        </div>
+      {/* Enlace de salto WCAG 2.2 para navegación por teclado */}
+      <a
+        href="#contenido-principal"
+        className="visually-hidden fixed top-2 left-2 z-50 rounded-lg bg-venom px-3 py-1.5 text-xs font-bold text-text-inverse"
+      >
+        Saltar al contenido principal
+      </a>
 
-        <div className="flex items-center gap-2">
-          <Badge tone={trayInfo.tono}>{trayInfo.texto}</Badge>
-          <Badge tone="info">Fase M1</Badge>
-        </div>
-      </header>
+      <Titlebar
+        connected={conectado}
+        connectionLabel={connectionLabel}
+        status={daemon.status}
+        isExporting={daemon.isExporting}
+        onRequestClose={manejarSolicitudCierre}
+        onToggleReplay={() => {
+          void daemon.alternarReplay();
+        }}
+      />
 
-      {/* Cuerpo principal: barra lateral compacta + área de diagnóstico y captura */}
       <div className="flex min-h-0 flex-1">
-        <nav
-          aria-label="Navegación principal de Mamba Studio"
-          className="mamba-border-subtle flex w-44 shrink-0 flex-col justify-between border-r bg-surface p-3"
+        <Sidebar
+          activeSection={seccionActiva}
+          collapsed={sidebarCollapsed}
+          clipsCount={library.total}
+          hasOpenClip={activeClipId !== null}
+          onSelect={setSeccionActiva}
+          onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
+          onOpenOnboarding={() => setOnboardingManualOpen(true)}
+        />
+
+        <main
+          id="contenido-principal"
+          tabIndex={-1}
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto p-5"
         >
-          <ul className="space-y-1">
-            {NAV_ITEMS.map((item) => {
-              const activo = seccionActiva === item.id;
-              return (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    aria-current={activo ? "page" : undefined}
-                    onClick={() => setSeccionActiva(item.id)}
-                    className={`mamba-transition flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-left text-sm ${
-                      activo
-                        ? "mamba-border-venom border bg-venom-soft font-semibold text-venom"
-                        : "border border-transparent text-text-secondary hover:bg-elevated hover:text-text-primary"
-                    }`}
-                  >
-                    <span>{item.label}</span>
-                    <span className="mamba-tabular text-[11px] text-text-muted">{item.fase}</span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-
-          <div className="mamba-border-subtle rounded-lg border bg-elevated p-2.5 text-xs text-text-secondary">
-            <p className="font-medium text-text-primary">Arquitectura Dual-Process</p>
-            <p className="mt-1 leading-relaxed text-text-muted">
-              Al cerrar esta ventana, <code className="text-text-secondary">mamba-ui.exe</code> se
-              finaliza por completo (0 MB de WebView2 en juego).
-            </p>
-          </div>
-        </nav>
-
-        <main className="flex-1 overflow-y-auto p-5">
-          <div className="mx-auto max-w-4xl space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h1 className="font-display text-xl font-bold text-text-primary">
-                  Captura Zero-Copy GPU y Enlace IPC
-                </h1>
-                <p className="text-sm text-text-secondary">
-                  Pipeline nativo D3D11 + Media Foundation Async MFT + fMP4 crash-safe en{" "}
-                  <code className="text-venom">mamba-daemon.exe</code>.
-                </p>
-              </div>
+          {daemon.lastError ? (
+            <div
+              role="alert"
+              className="mamba-border-rec mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-rec-soft px-4 py-2.5 text-xs text-rec"
+            >
+              <span>{daemon.lastError}</span>
               <div className="flex items-center gap-2">
                 <ActionButton
-                  variant="primary"
-                  disabled={isBusy}
-                  onClick={() => {
-                    void probarPing();
-                  }}
-                >
-                  Probar Ping al Daemon
-                </ActionButton>
-                <ActionButton
-                  variant="secondary"
-                  disabled={isBusy || !conectado || grabando}
-                  onClick={() => {
-                    void alternarReplay();
-                  }}
-                >
-                  {status?.tray_state === "replay"
-                    ? "Desarmar Instant Replay"
-                    : "Armar Instant Replay"}
-                </ActionButton>
-              </div>
-            </div>
-
-            {lastError ? (
-              <div
-                role="alert"
-                className="mamba-border-rec flex items-center justify-between gap-3 rounded-xl border bg-rec-soft px-4 py-3 text-sm text-rec"
-              >
-                <span>{lastError}</span>
-                <ActionButton
+                  size="sm"
                   variant="secondary"
                   onClick={() => {
-                    void refrescarEstado();
+                    void daemon.refrescarEstado();
                   }}
                 >
                   Reintentar
                 </ActionButton>
+                <ActionButton size="sm" variant="ghost" onClick={daemon.descartarError}>
+                  Ocultar
+                </ActionButton>
               </div>
+            </div>
+          ) : null}
+
+          <ErrorBoundary>
+            {seccionActiva === "captura" ? (
+              <CaptureView
+                connected={conectado}
+                isBusy={daemon.isBusy}
+                status={daemon.status}
+                config={daemon.config}
+                targets={daemon.targets}
+                activeRecording={daemon.activeRecording}
+                lastClip={daemon.lastClip}
+                channels={audio.audioState?.channels ?? []}
+                vuFramesRef={audio.vuFramesRef}
+                onRefreshTargets={daemon.cargarObjetivos}
+                onStartRecording={daemon.iniciarGrabacion}
+                onStopRecording={daemon.detenerGrabacion}
+                onToggleReplay={daemon.alternarReplay}
+                onSaveReplay={async () => {
+                  const saved = await daemon.guardarReplay();
+                  if (saved) {
+                    await library.recargarClips();
+                  }
+                }}
+                onAddBookmark={async () => {
+                  await daemon.agregarBookmark();
+                }}
+                onTakeScreenshot={async () => {
+                  await daemon.tomarScreenshot("png");
+                }}
+                onUpdateConfig={daemon.actualizarConfig}
+                onUpdateChannel={audio.actualizarCanal}
+                onOpenAudioView={() => setSeccionActiva("audio")}
+                onOpenClipInTrimmer={abrirClipEnTrimmer}
+              />
             ) : null}
 
-            {/* Panel de prueba M1 para grabar video real Zero-Copy GPU */}
-            <RecordingTestPanel
-              connected={conectado}
-              isRecording={grabando}
-              isBusy={isBusy}
-              detectedEncoder={status?.encoder}
-              targets={targets}
-              activeRecording={activeRecording}
-              lastClip={lastClip}
-              onRefreshTargets={cargarObjetivos}
-              onStartRecording={iniciarGrabacion}
-              onStopRecording={detenerGrabacion}
-            />
+            {seccionActiva === "audio" ? (
+              <AudioView
+                audioState={audio.audioState}
+                vuFramesRef={audio.vuFramesRef}
+                monitorStatus={audio.monitorStatus}
+                onRefreshSessions={audio.refrescarSesiones}
+                onUpdateChannel={audio.actualizarCanal}
+                onChangeFivemMode={audio.cambiarModoFivem}
+                onToggleMicMonitor={audio.alternarMonitorMic}
+              />
+            ) : null}
 
-            {/* Métricas en vivo del daemon */}
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <Panel
-                title="Estado Vivo del Daemon"
-                subtitle="Métricas reales medidas por Win32 en mamba-daemon.exe"
-                badge={<Badge tone={trayInfo.tono}>{etiquetaModo(status?.mode)}</Badge>}
-              >
-                <dl className="grid grid-cols-2 gap-3 text-sm">
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-3">
-                    <dt className="text-xs text-text-secondary">RAM Daemon</dt>
-                    <dd className="mamba-tabular mt-1 text-lg font-semibold text-venom">
-                      {status ? `${status.ram_mb.toFixed(2)} MB` : "--"}
-                    </dd>
-                  </div>
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-3">
-                    <dt className="text-xs text-text-secondary">CPU Daemon</dt>
-                    <dd className="mamba-tabular mt-1 text-lg font-semibold text-text-primary">
-                      {status ? `${status.cpu_pct.toFixed(2)} %` : "--"}
-                    </dd>
-                  </div>
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-3">
-                    <dt className="text-xs text-text-secondary">Disco libre</dt>
-                    <dd className="mamba-tabular mt-1 text-lg font-semibold text-text-primary">
-                      {status ? `${status.disk_free_gb.toFixed(1)} GB` : "--"}
-                    </dd>
-                  </div>
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-3">
-                    <dt className="text-xs text-text-secondary">Actividad (Uptime)</dt>
-                    <dd className="mamba-tabular mt-1 text-lg font-semibold text-text-primary">
-                      {status ? formatearUptime(status.uptime_ms) : "--:--:--"}
-                    </dd>
-                  </div>
-                </dl>
-              </Panel>
+            {seccionActiva === "clips" ? (
+              <ClipsView
+                clips={library.clips}
+                total={library.total}
+                quotaUsedBytes={library.quotaUsedBytes}
+                quotaMaxBytes={library.quotaMaxBytes}
+                filter={library.filter}
+                search={library.search}
+                sort={library.sort}
+                isLoading={library.isLoading}
+                isBusy={daemon.isBusy}
+                onChangeFilter={library.setFilter}
+                onChangeSearch={library.setSearch}
+                onChangeSort={library.setSort}
+                onOpenTrimmer={abrirClipEnTrimmer}
+                onClipAction={async (id, action) => {
+                  await library.ejecutarAccionClip(id, action);
+                }}
+                onCopyClip={async (path) => {
+                  await library.copiarClipPortapapeles(path);
+                }}
+                onRunAutoPrune={async () => {
+                  await library.ejecutarAutoPrune(false);
+                }}
+                onStitchClips={async (ids, title) => {
+                  const res = await library.unirClips(ids, title);
+                  if (res) {
+                    abrirClipEnTrimmer(res.output_clip_id);
+                  }
+                }}
+              />
+            ) : null}
 
-              <Panel
-                title="Diagnóstico IPC y Shared Memory"
-                subtitle="Canal de control Named Pipe + bloque lock-free VU 60 Hz"
-                badge={
-                  lastPing ? (
-                    <Badge tone="venom">Ping {lastPing.rttMs.toFixed(2)} ms</Badge>
-                  ) : (
-                    <Badge tone="neutral">Sin prueba aún</Badge>
-                  )
-                }
-              >
-                <div className="space-y-2.5 text-xs">
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-2.5">
-                    <span className="text-text-muted">Named Pipe activo</span>
-                    <p className="mamba-tabular mt-0.5 break-all text-text-primary">
-                      {status?.pipe_name ?? "Esperando conexión con mamba-daemon..."}
-                    </p>
-                  </div>
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-2.5">
-                    <span className="text-text-muted">Bloque Shared Memory VU</span>
-                    <p className="mamba-tabular mt-0.5 break-all text-text-primary">
-                      {status?.vu_shm_name ?? "Local\\MambaVuShmV1-<SID_HASH>"}
-                    </p>
-                  </div>
-                  <div className="flex items-center justify-between pt-1 text-text-secondary">
-                    <span>
-                      PID Daemon:{" "}
-                      <strong className="mamba-tabular text-text-primary">
-                        {status ? status.daemon_pid : "--"}
-                      </strong>
-                    </span>
-                    <span>
-                      Protocolo:{" "}
-                      <strong className="mamba-tabular text-venom">
-                        v{lastPing?.result.protocol_version ?? 1}
-                      </strong>
-                    </span>
-                  </div>
-                </div>
-              </Panel>
-            </div>
+            {seccionActiva === "trimmer" ? (
+              <TrimmerView
+                detail={trimmer.detail}
+                lastExport={trimmer.lastExport}
+                isExporting={trimmer.isExporting}
+                inMs={trimmer.inMs}
+                outMs={trimmer.outMs}
+                isPlaying={trimmer.isPlaying}
+                playbackRate={trimmer.playbackRate}
+                trackGains={trimmer.trackGains}
+                playheadMsRef={trimmer.playheadMsRef}
+                playheadLineRef={trimmer.playheadLineRef}
+                timecodeDisplayRef={trimmer.timecodeDisplayRef}
+                onSeek={trimmer.buscarA}
+                onTogglePlay={trimmer.togglePlay}
+                onSetPlaybackRate={trimmer.ajustarVelocidad}
+                onMarkIn={trimmer.marcarInicio}
+                onMarkOut={trimmer.marcarFin}
+                onJumpBookmark={trimmer.saltarSiguienteBookmark}
+                onAddBookmark={trimmer.agregarBookmarkEnPlayhead}
+                onUpdateTrackRemix={trimmer.actualizarRemixPista}
+                onExport={trimmer.exportarClip}
+                onClipAction={async (id, action) => {
+                  await library.ejecutarAccionClip(id, action);
+                }}
+                onBackToClips={() => setSeccionActiva("clips")}
+              />
+            ) : null}
 
-            {/* Estimador SSOT y atajos base */}
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <Panel
-                title="Impacto Estimado (Perfil FiveM Base)"
-                subtitle="1080p60 · 20 Mbps + 4 pistas audio · Replay 2 min"
-                badge={<Badge tone="fivem">SSOT Paridad</Badge>}
-              >
-                <div className="grid grid-cols-3 gap-2.5 text-center">
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-2.5">
-                    <p className="text-[11px] text-text-muted">Disco / hora</p>
-                    <p className="mamba-tabular mt-1 text-sm font-semibold text-text-primary">
-                      {impactoBase.gbPorHora.toFixed(2)} GB/h
-                    </p>
-                  </div>
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-2.5">
-                    <p className="text-[11px] text-text-muted">Buffer RAM</p>
-                    <p className="mamba-tabular mt-1 text-sm font-semibold text-venom">
-                      {impactoBase.ramBufferMb.toFixed(1)} MB
-                    </p>
-                  </div>
-                  <div className="mamba-border-subtle rounded-lg border bg-elevated p-2.5">
-                    <p className="text-[11px] text-text-muted">Discord 10 MB (90s)</p>
-                    <p className="mamba-tabular mt-1 text-sm font-semibold text-info">
-                      {discordPreview.ok ? `${discordPreview.videoKbps} kbps` : "N/A"}
-                    </p>
-                  </div>
-                </div>
-              </Panel>
-
-              <Panel
-                title="Atajos Globales Base"
-                subtitle="Registrados de forma nativa sin inyección ni hooks"
-                badge={<Badge tone="venom">100 % Anti-Cheat Safe</Badge>}
-              >
-                <ul className="space-y-2 text-xs text-text-secondary">
-                  <li className="flex items-center justify-between">
-                    <span>Guardar Instant Replay</span>
-                    <Kbd>F8</Kbd>
-                  </li>
-                  <li className="flex items-center justify-between">
-                    <span>Iniciar / Detener Grabación</span>
-                    <span className="flex items-center gap-1">
-                      <Kbd>Alt</Kbd>
-                      <span>+</span>
-                      <Kbd>F9</Kbd>
-                    </span>
-                  </li>
-                  <li className="flex items-center justify-between">
-                    <span>Marcar Momento (Bookmark)</span>
-                    <Kbd>F7</Kbd>
-                  </li>
-                  <li className="flex items-center justify-between">
-                    <span>Abrir Mamba Studio</span>
-                    <span className="flex items-center gap-1">
-                      <Kbd>Alt</Kbd>
-                      <span>+</span>
-                      <Kbd>M</Kbd>
-                    </span>
-                  </li>
-                </ul>
-              </Panel>
-            </div>
-          </div>
+            {seccionActiva === "ajustes" ? (
+              <SettingsView
+                config={daemon.config}
+                profiles={daemon.profiles}
+                storageUsage={daemon.storageUsage}
+                status={daemon.status}
+                lastPing={daemon.lastPing}
+                isBusy={daemon.isBusy}
+                onUpdateConfig={daemon.actualizarConfig}
+                onSaveProfile={daemon.guardarPerfil}
+                onRunAutoPrune={async () => {
+                  await library.ejecutarAutoPrune(false);
+                  await daemon.cargarConfiguracion();
+                }}
+                onTestPing={daemon.probarPing}
+                onOpenOnboarding={() => setOnboardingManualOpen(true)}
+              />
+            ) : null}
+          </ErrorBoundary>
         </main>
       </div>
 
-      {/* Footer de telemetría real */}
-      <footer className="mamba-border-subtle mamba-tabular flex h-8 shrink-0 items-center justify-between border-t bg-surface px-4 text-xs text-text-secondary">
-        <span>
-          Daemon:{" "}
-          {status
-            ? `${status.ram_mb.toFixed(2)} MB RAM · CPU ${status.cpu_pct.toFixed(2)} %`
-            : "Desconectado"}{" "}
-          · Frames perdidos: {status ? status.dropped_frames : 0}
-        </span>
-        <span>Mamba v0.1.0 · 100 % Local</span>
-      </footer>
+      <StatusFooter status={daemon.status} connected={conectado} />
+
+      {/* Región viva centralizada para toasts no intrusivos */}
+      <div
+        aria-live="polite"
+        aria-atomic="true"
+        className="pointer-events-none fixed right-5 bottom-12 z-40"
+      >
+        {daemon.toast ? (
+          <div className="mamba-card-shadow pointer-events-auto rounded-xl bg-surface p-1">
+            <Badge tone={daemon.toast.tone}>{daemon.toast.message}</Badge>
+          </div>
+        ) : null}
+      </div>
+
+      {/* Onboarding de 30 segundos en 3 pasos */}
+      <OnboardingWizard
+        open={showOnboarding}
+        config={daemon.config}
+        targets={daemon.targets}
+        detectedEncoder={daemon.status?.encoder}
+        vuFramesRef={audio.vuFramesRef}
+        onFinish={finalizarOnboarding}
+        onDismiss={() => {
+          setOnboardingManualOpen(false);
+          setOnboardingDismissed(true);
+        }}
+      />
+
+      {/* Confirmación de cierre SOLO cuando hay una exportación activa */}
+      <ModalDialog
+        open={confirmCloseExportOpen}
+        title="Hay una exportación en curso"
+        subtitle="Si cerrás Mamba Studio ahora se interrumpirá el progreso visible"
+        onClose={() => setConfirmCloseExportOpen(false)}
+        footer={
+          <>
+            <ActionButton
+              variant="secondary"
+              autoFocus
+              onClick={() => setConfirmCloseExportOpen(false)}
+            >
+              Seguir esperando
+            </ActionButton>
+            <ActionButton
+              variant="danger"
+              onClick={() => {
+                setConfirmCloseExportOpen(false);
+                void cerrarProcesoUi();
+              }}
+            >
+              Cerrar de todos modos
+            </ActionButton>
+          </>
+        }
+      >
+        <p className="text-sm text-text-secondary">
+          Normalmente cerrar la ventana destruye <code className="text-text-primary">mamba-ui.exe</code> al instante para liberar el 100 % de RAM de WebView2. ¿Querés cerrar ahora o esperar a que finalice la exportación?
+        </p>
+      </ModalDialog>
     </div>
   );
 }

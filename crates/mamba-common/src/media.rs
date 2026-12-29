@@ -177,7 +177,11 @@ impl VideoEncodingConfig {
 
     /// Valida invariantes de resolución, FPS soportados, CQP y GOP.
     pub fn validar(&self) -> Result<(), MambaError> {
-        if self.width < 16 || self.height < 16 || self.width % 2 != 0 || self.height % 2 != 0 {
+        if self.width < 16
+            || self.height < 16
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
             return Err(MambaError::Validacion {
                 campo: "video.resolucion".to_owned(),
                 detalle: format!(

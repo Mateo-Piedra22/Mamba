@@ -45,6 +45,38 @@
     outline: 2px solid var(--mamba-venom);
     outline-offset: 2px;
   }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+    background-color: var(--mamba-bg-surface);
+    color: var(--mamba-text-primary);
+    border: 1px solid var(--mamba-border-strong);
+    border-radius: var(--mamba-radius-lg);
+    box-shadow: var(--mamba-shadow-modal);
+    padding: 0;
+    max-width: min(92vw, 720px);
+    width: 100%;
+    margin: auto;
+  }
+
+  dialog::backdrop {
+    background-color: var(--mamba-bg-glass);
+    backdrop-filter: blur(6px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
 }
 
 .mamba-border-subtle {
@@ -71,8 +103,50 @@
   box-shadow: var(--mamba-shadow-card);
 }
 
+.mamba-venom-glow {
+  box-shadow: var(--mamba-venom-glow);
+}
+
+.mamba-rec-glow {
+  box-shadow: var(--mamba-rec-glow);
+}
+
 .mamba-transition {
   transition-property: color, background-color, border-color, opacity, transform;
   transition-duration: var(--mamba-duration-base);
   transition-timing-function: var(--mamba-ease-out);
+}
+
+.mamba-slider {
+  accent-color: var(--mamba-venom);
+}
+
+.mamba-titlebar-drag {
+  -webkit-app-region: drag;
+}
+
+.mamba-titlebar-nodrag {
+  -webkit-app-region: no-drag;
+}
+
+@keyframes mamba-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.mamba-pulse {
+  animation: mamba-pulse-dot 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mamba-pulse {
+    animation: none;
+  }
 }

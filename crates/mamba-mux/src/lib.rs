@@ -16,10 +16,15 @@
 pub mod boxes;
 pub mod inspect;
 pub mod nal;
+pub mod studio;
 pub mod writer;
 
 pub use inspect::{
     Fmp4Inspection, FragmentSummary, TrackSummary, TrafSummary, inspeccionar_fmp4,
     truncar_y_validar_fmp4,
+};
+pub use studio::{
+    StudioEditResult, exportar_fmp4_frame_exact_y_remix, extraer_waveforms_y_pistas,
+    recortar_fmp4_lossless, unir_clips_fmp4,
 };
 pub use writer::{AsyncAudioPacketSender, AsyncFmp4Muxer, Fmp4Muxer, Fmp4MuxerConfig, MuxStats};

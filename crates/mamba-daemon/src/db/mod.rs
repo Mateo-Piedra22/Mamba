@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use tracing::info;
 
 const MIGRACION_001_INICIAL: &str = include_str!("../../migrations/001_inicial.sql");
+const MIGRACION_002_STUDIO: &str = include_str!("../../migrations/002_studio_library.sql");
 
 /// Conexión administrada a `mamba.db` con configuración WAL garantizada.
 pub struct Database {
@@ -126,7 +127,10 @@ impl Database {
                 detalle: format!("no se pudo crear tabla schema_migrations: {e}"),
             })?;
 
-        let migraciones: &[(i64, &str, &str)] = &[(1, "001_inicial", MIGRACION_001_INICIAL)];
+        let migraciones: &[(i64, &str, &str)] = &[
+            (1, "001_inicial", MIGRACION_001_INICIAL),
+            (2, "002_studio_library", MIGRACION_002_STUDIO),
+        ];
 
         for (version, nombre, sql) in migraciones {
             let ya_aplicada: i64 = self

@@ -129,10 +129,11 @@ La ventana principal usa una **barra lateral compacta de 64 px (expandible a 220
   - **Marcadores de Bookmarks (`⚑`)** visibles como agujas esmeralda clicables en la línea de tiempo.
   - **Remix de Audio Post-Grabación**: cada pista tiene su propio botón `Mute` y slider de volumen *antes de exportar* (ej. muteás a un amigo en Discord que habló encima de tu mejor clip de FiveM sin abrir Premiere).
 - **Barra de Exportación de 1 Click**:
-  - `Recorte Instantáneo (Sin pérdida · <0.5s)` — stream copy.
-  - `Exportar con Remix de Audio (GPU)` — frame-exacto.
-  - **`Para Discord (10 MB / 25 MB)`** — comprime en GPU al tamaño exacto y **copia el archivo al portapapeles de Windows** listo para `Ctrl+V`.
-  - `Abrir en Explorador` / `Duplicar como clip nuevo` / `Eliminar`.
+  - `Recorte Instantáneo (Sin pérdida · <0.5s)` — stream copy alineado a keyframes.
+  - `Exportar con Remix de Audio (GPU)` — frame-exacto regenerando Track 1 Master Mix.
+  - **`Para Discord (8 / 10 / 25 / 50 / 100 MB) + Copiar`** — calcula el bitrate exacto (SSOT), comprime al tamaño objetivo y **copia el archivo al portapapeles de Windows (`CF_HDROP`)** listo para `Ctrl+V`.
+  - **Stitcher Rápido**: permite seleccionar 2 o más clips desde la Biblioteca para unirlos en un solo archivo continuo sin pérdida.
+  - `Abrir en Explorador` / `Duplicar` / `Eliminar` (protegido por diálogo nativo `<dialog>`, al igual que el aviso de cierre únicamente cuando hay una exportación en curso).
 
 ### Vista 5: Ajustes + Estimador de Costo en Vivo (`Ajustes`)
 Organizado en pestañas limpias: `Video`, `Replay & Grabación`, `Atajos (Hotkeys)`, `Perfiles por Juego`, `HUD & Sonidos`, `Almacenamiento`, `Actualizaciones`.

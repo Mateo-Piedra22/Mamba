@@ -357,6 +357,9 @@ pub struct MambaConfig {
     pub watcher: WatcherConfig,
     /// Ajustes de actualizaciones in-app.
     pub updater: UpdaterConfig,
+    /// Marca si el usuario completó el asistente inicial de 30 segundos (Onboarding).
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for MambaConfig {
@@ -371,6 +374,7 @@ impl Default for MambaConfig {
             hud: HudConfig::default(),
             watcher: WatcherConfig::default(),
             updater: UpdaterConfig::default(),
+            onboarding_completed: false,
         }
     }
 }
