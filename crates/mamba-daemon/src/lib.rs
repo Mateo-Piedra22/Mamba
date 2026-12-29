@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+pub mod archivos;
 pub mod config_patch;
 pub mod db;
 pub mod diagnostics;
