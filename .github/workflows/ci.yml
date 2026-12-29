@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -119,7 +122,8 @@ jobs:
       - name: Ejecutar suite de pruebas Rust
         run: cargo test --workspace --locked
 
+      - name: Instalar cargo-audit precompilado
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Auditar vulnerabilidades en Cargo.lock
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit --file Cargo.lock
