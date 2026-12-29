@@ -28,17 +28,46 @@ jobs:
       - name: Determinar versión y canal de publicación
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $ver = "${{ inputs.version }}".TrimStart('v')
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $ver = $env:INPUT_VERSION.Trim().TrimStart('v')
           } else {
-            $ver = "${{ github.ref_name }}".TrimStart('v')
+            $ver = $env:REF_NAME.Trim().TrimStart('v')
+          }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Versión semántica inválida: '$ver'"
+            exit 1
           }
           $isPre = $ver.Contains('-')
           $channel = if ($isPre) { "beta" } else { "stable" }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "prerelease=$($isPre.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Validar que la versión coincida con Cargo.toml y tauri.conf.json
+        shell: pwsh
+        env:
+          MAMBA_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?s)\[workspace\.package\].*?version\s*=\s*"([^"]+)"') {
+            Write-Error "No se pudo leer la versión del workspace en Cargo.toml"
+            exit 1
+          }
+          $cargoVer = $Matches[1]
+          $conf = Get-Content -Raw apps/mamba-ui/src-tauri/tauri.conf.json | ConvertFrom-Json
+          if ($env:MAMBA_VERSION -ne $cargoVer) {
+            Write-Error "El tag/input '$($env:MAMBA_VERSION)' no coincide con Cargo.toml ('$cargoVer'). Actualizá la versión antes de publicar."
+            exit 1
+          }
+          if ($env:MAMBA_VERSION -ne $conf.version) {
+            Write-Error "tauri.conf.json ('$($conf.version)') no coincide con la versión a publicar ('$($env:MAMBA_VERSION)')."
+            exit 1
+          }
 
       - name: Configurar pnpm
         uses: pnpm/action-setup@v4
@@ -91,8 +120,8 @@ jobs:
       - name: Generar íconos multi-resolución (.ico) desde SVG oficiales
         run: node scripts/generar-iconos.mjs
 
-      - name: Compilar binarios release (mamba-daemon y mamba-ui con LTO)
-        run: cargo build --release --locked -p mamba-daemon -p mamba-ui
+      - name: Compilar binarios release con frontend embebido (mamba-daemon y mamba-ui con LTO)
+        run: cargo build --release --locked --features mamba-ui/custom-protocol -p mamba-daemon -p mamba-ui
 
       - name: Verificar pruebas del workspace antes de empaquetar
         run: cargo test --workspace --locked
@@ -106,19 +135,30 @@ jobs:
 
       - name: Empaquetar instalador NSIS (<= 15 MB), Portable ZIP y SHA256SUMS.txt
         shell: pwsh
+        env:
+          MAMBA_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          node scripts/empaquetar-release.mjs --version "${{ steps.meta.outputs.version }}"
+          node scripts/empaquetar-release.mjs --version "$env:MAMBA_VERSION"
+
+      - name: Verificar que los artefactos embeban el frontend
+        shell: pwsh
+        env:
+          MAMBA_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node scripts/verificar-release.mjs --version "$env:MAMBA_VERSION"
 
       - name: Generar y firmar latest.json con Ed25519
         shell: pwsh
         env:
           MAMBA_SIGNING_PRIVATE_KEY: ${{ secrets.MAMBA_SIGNING_PRIVATE_KEY }}
+          MAMBA_VERSION: ${{ steps.meta.outputs.version }}
+          MAMBA_CHANNEL: ${{ steps.meta.outputs.channel }}
         run: |
           node scripts/generar-latest-json.mjs `
-            --version "${{ steps.meta.outputs.version }}" `
-            --channel "${{ steps.meta.outputs.channel }}" `
-            --installer "dist-release/Mamba-Setup-${{ steps.meta.outputs.version }}-x64.exe" `
-            --portable "dist-release/Mamba-Portable-${{ steps.meta.outputs.version }}-x64.zip" `
+            --version "$env:MAMBA_VERSION" `
+            --channel "$env:MAMBA_CHANNEL" `
+            --installer "dist-release/Mamba-Setup-$env:MAMBA_VERSION-x64.exe" `
+            --portable "dist-release/Mamba-Portable-$env:MAMBA_VERSION-x64.zip" `
             --out "dist-release/latest.json"
 
       - name: Publicar GitHub Release con artefactos firmados

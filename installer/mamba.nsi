@@ -22,6 +22,10 @@ SetCompressorDictSize 32
 !ifndef MAMBA_VERSION
   !define MAMBA_VERSION "1.0.0"
 !endif
+!ifndef MAMBA_VERSION_NUMERIC
+  ; Cuatro componentes numéricos obligatorios para VIProductVersion (sanitizado de -rc/-beta)
+  !define MAMBA_VERSION_NUMERIC "1.0.0.0"
+!endif
 !ifndef MAMBA_STAGE_DIR
   !define MAMBA_STAGE_DIR "..\dist-release\stage"
 !endif
@@ -47,7 +51,7 @@ InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
 RequestExecutionLevel user
 BrandingText "Mamba v${MAMBA_VERSION} — Grabador Local Zero-Copy"
 
-VIProductVersion "${MAMBA_VERSION}.0"
+VIProductVersion "${MAMBA_VERSION_NUMERIC}"
 VIAddVersionKey /LANG=1034 "ProductName" "Mamba"
 VIAddVersionKey /LANG=1034 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=1034 "FileDescription" "Instalador de Mamba — Grabador e Instant Replay para Windows"
@@ -82,19 +86,25 @@ VIAddVersionKey /LANG=1034 "LegalCopyright" "MIT License — Mamba Contributors"
 ; Funciones auxiliares
 ; -----------------------------------------------------------------------------
 Function DetenerProcesosMamba
+  ; Primero pedimos un cierre ordenado (finaliza grabaciones activas y borra mamba.lock)
+  nsExec::ExecToLog '"$INSTDIR\mamba-daemon.exe" --shutdown'
+  Pop $0
   nsExec::ExecToLog 'taskkill /IM mamba-ui.exe /F /T'
   Pop $0
+  ; Solo forzamos el daemon si el cierre ordenado no terminó a tiempo
   nsExec::ExecToLog 'taskkill /IM mamba-daemon.exe /F /T'
   Pop $0
-  Sleep 450
+  Sleep 300
 FunctionEnd
 
 Function un.DetenerProcesosMamba
+  nsExec::ExecToLog '"$INSTDIR\mamba-daemon.exe" --shutdown'
+  Pop $0
   nsExec::ExecToLog 'taskkill /IM mamba-ui.exe /F /T'
   Pop $0
   nsExec::ExecToLog 'taskkill /IM mamba-daemon.exe /F /T'
   Pop $0
-  Sleep 450
+  Sleep 300
 FunctionEnd
 
 Function VerificarOInstalarWebView2
@@ -132,6 +142,21 @@ Function VerificarOInstalarWebView2
 FunctionEnd
 
 Function LanzarMambaStudio
+  ; Garantiza que el daemon esté corriendo y con el Named Pipe escuchando antes de abrir la UI.
+  IfFileExists "$LOCALAPPDATA\Mamba\mamba.lock" esperar_ui
+  IfFileExists "$INSTDIR\portable_data\mamba.lock" esperar_ui
+    Exec '"$INSTDIR\mamba-daemon.exe"'
+    StrCpy $3 0
+  bucle_espera_lock:
+    IfFileExists "$LOCALAPPDATA\Mamba\mamba.lock" esperar_ui
+    IfFileExists "$INSTDIR\portable_data\mamba.lock" esperar_ui
+    IntOp $3 $3 + 1
+    IntCmp $3 40 esperar_ui
+    Sleep 250
+    Goto bucle_espera_lock
+  esperar_ui:
+  ; Pequeña espera para que el servidor IPC termine de aceptar conexiones
+  Sleep 150
   Exec '"$INSTDIR\mamba-ui.exe"'
 FunctionEnd
 
@@ -155,9 +180,9 @@ Section "Mamba Core (Obligatorio)" SecCore
   SetOutPath "$INSTDIR"
   Call VerificarOInstalarWebView2
 
-  ; Accesos directos en Menú Inicio
+  ; Accesos directos en Menú Inicio: lanzan el daemon con --open-ui para garantizar arranque
   CreateDirectory "$SMPROGRAMS\Mamba"
-  CreateShortcut "$SMPROGRAMS\Mamba\Mamba Studio.lnk" "$INSTDIR\mamba-ui.exe" "" "$INSTDIR\mamba-ui.exe" 0
+  CreateShortcut "$SMPROGRAMS\Mamba\Mamba Studio.lnk" "$INSTDIR\mamba-daemon.exe" "--open-ui" "$INSTDIR\mamba-ui.exe" 0
   CreateShortcut "$SMPROGRAMS\Mamba\Mamba (Segundo Plano).lnk" "$INSTDIR\mamba-daemon.exe" "" "$INSTDIR\mamba-daemon.exe" 0
   CreateShortcut "$SMPROGRAMS\Mamba\Desinstalar Mamba.lnk" "$INSTDIR\Uninstall.exe"
 
@@ -188,7 +213,7 @@ Section "Mamba Core (Obligatorio)" SecCore
 SectionEnd
 
 Section "Acceso directo en el Escritorio" SecDesktop
-  CreateShortcut "$DESKTOP\Mamba Studio.lnk" "$INSTDIR\mamba-ui.exe" "" "$INSTDIR\mamba-ui.exe" 0
+  CreateShortcut "$DESKTOP\Mamba Studio.lnk" "$INSTDIR\mamba-daemon.exe" "--open-ui" "$INSTDIR\mamba-ui.exe" 0
 SectionEnd
 
 Section "Iniciar Mamba automáticamente con Windows" SecAutostart

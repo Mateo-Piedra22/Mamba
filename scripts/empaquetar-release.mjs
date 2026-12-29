@@ -68,6 +68,28 @@ function sha256Archivo(filePath) {
   return hash.digest("hex");
 }
 
+/**
+ * Convierte una versión semántica (estable o prerelease) en los 4 componentes
+ * numéricos que exige `VIProductVersion` de NSIS: `a.b.c.d`.
+ * Para `1.0.0-rc1` se deriva `1.0.0.<número de prerelease>` (o `1` si no hay número).
+ */
+export function versionNumericaCuatroPartes(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(version);
+  if (!m) {
+    throw new Error(`Versión semántica inválida para VIProductVersion: '${version}'`);
+  }
+  const [, major, minor, patch, prerelease] = m;
+  let build = 0;
+  if (prerelease) {
+    const num = /(\d+)/.exec(prerelease);
+    build = num ? Math.min(Number(num[1]), 65535) : 1;
+    // Los prerelease siempre deben ser menores que el estable para Windows.
+    if (build === 0) build = 1;
+  }
+  const partes = [major, minor, patch, String(build)].map((n) => Math.min(Number(n), 65535));
+  return partes.join(".");
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const version = opts.version ?? leerVersionCargo();
@@ -91,7 +113,17 @@ function main() {
     });
     execFileSync(
       "cargo",
-      ["build", "--release", "--locked", "-p", "mamba-daemon", "-p", "mamba-ui"],
+      [
+        "build",
+        "--release",
+        "--locked",
+        "--features",
+        "mamba-ui/custom-protocol",
+        "-p",
+        "mamba-daemon",
+        "-p",
+        "mamba-ui",
+      ],
       { cwd: repoRoot, stdio: "inherit" },
     );
   }
@@ -123,12 +155,14 @@ function main() {
   const setupPath = path.join(outDir, setupName);
   const nsiScript = path.join(repoRoot, "installer", "mamba.nsi");
   const iconPath = path.join(repoRoot, "assets", "icons", "mamba-app.ico");
+  const versionNumerica = versionNumericaCuatroPartes(version);
 
   execFileSync(
     makensis,
     [
       "/V2",
       `/DMAMBA_VERSION=${version}`,
+      `/DMAMBA_VERSION_NUMERIC=${versionNumerica}`,
       `/DMAMBA_STAGE_DIR=${stageDir}`,
       `/DMAMBA_OUT_FILE=${setupPath}`,
       `/DMAMBA_ICON=${iconPath}`,
@@ -201,6 +235,13 @@ function main() {
   ].join("\n") + "\n";
   const sumsPath = path.join(outDir, "SHA256SUMS.txt");
   fs.writeFileSync(sumsPath, sums, "utf8");
+
+  // 7. Verificar que ambos artefactos contengan el frontend embebido en mamba-ui.exe
+  execFileSync(
+    process.execPath,
+    [path.join(repoRoot, "scripts", "verificar-release.mjs"), "--version", version, "--dir", outDir],
+    { cwd: repoRoot, stdio: "inherit" },
+  );
 
   // Limpiar carpetas staging temporales
   fs.rmSync(stageDir, { recursive: true, force: true });

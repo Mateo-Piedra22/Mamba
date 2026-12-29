@@ -149,6 +149,12 @@ Para que Mamba muestre **changelogs hermosos, categorizados y nativos** (no un m
 ### Workflow 2: `release.yml` (al hacer push de tag `v*.*.*` o `workflow_dispatch`)
 1. Deriva `MAMBA_SIGNING_PUBLIC_KEY_B64` desde `secrets.MAMBA_SIGNING_PRIVATE_KEY` (`node scripts/generar-latest-json.mjs --derivar-publica`) para embeber la clave pública oficial en la compilación Rust.
 2. Genera íconos `.ico` multi-resolución (7 tamaños: `16, 24, 32, 48, 64, 128, 256 px`) desde `assets/brand/mamba-app-icon.svg` y `assets/brand/mamba-tray-*.svg` mediante `scripts/generar-iconos.mjs`.
-3. Compila `mamba-ui` (Vite + Tauri v2) y `mamba-daemon.exe` en `windows-latest` (MSVC x86_64, perfil `release` con `lto = "fat"`, `strip = true`, `opt-level = "s"`).
-4. Empaqueta `Mamba-Setup-X.Y.Z-x64.exe` con **NSIS** (`installer/mamba.nsi`, compresión `/SOLID lzma`) y `Mamba-Portable-X.Y.Z-x64.zip` + `SHA256SUMS.txt` con `scripts/empaquetar-release.mjs` (validando `<= 15 MB` y `<= 14 MB`).
-5. Firma el manifiesto canónico con **Ed25519** y construye `latest.json` desde `CHANGELOG.md` con `scripts/generar-latest-json.mjs`, publicando todo automáticamente en **GitHub Releases**.
+3. Valida que la versión del tag/input coincida exactamente con `Cargo.toml` y `apps/mamba-ui/src-tauri/tauri.conf.json`, y que sea semver válido. Todas las variables se pasan por `env:` (sin interpolar `${{ }}` dentro de `run:`).
+4. Compila `mamba-ui` (Vite + Tauri v2) y `mamba-daemon.exe` en `windows-latest` (MSVC x86_64, perfil `release` con `lto = "fat"`, `strip = true`, `opt-level = "s"`). El frontend embebido se activa **explícitamente** con `--features mamba-ui/custom-protocol` (la feature `custom-protocol` ya no es `default`, para no romper `tauri dev`/HMR):
+   ```bash
+   pnpm --dir apps/mamba-ui build
+   cargo build --release --locked --features mamba-ui/custom-protocol -p mamba-daemon -p mamba-ui
+   ```
+5. Empaqueta `Mamba-Setup-X.Y.Z-x64.exe` con **NSIS** (`installer/mamba.nsi`, compresión `/SOLID lzma`, `VIProductVersion` con 4 componentes numéricos sanitizados para prereleases) y `Mamba-Portable-X.Y.Z-x64.zip` + `SHA256SUMS.txt` con `scripts/empaquetar-release.mjs` (validando `<= 15 MB` y `<= 14 MB`).
+6. Verifica los artefactos con `node scripts/verificar-release.mjs --version X.Y.Z`: extrae con `7z` el `mamba-ui.exe` del instalador y del ZIP portable y falla si no contienen los marcadores del bundle Vite (`index-*.js` y `vendor-react-*.js`).
+7. Firma el manifiesto canónico con **Ed25519** y construye `latest.json` desde `CHANGELOG.md` con `scripts/generar-latest-json.mjs`, publicando todo automáticamente en **GitHub Releases**.

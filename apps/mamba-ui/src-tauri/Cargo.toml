@@ -14,6 +14,13 @@ workspace = true
 resvg.workspace = true
 tauri-build.workspace = true
 
+[features]
+# `default = []` mantiene `cargo build` debug y `tauri dev` apuntando a `devUrl` (HMR).
+# El release SIEMPRE debe compilarse con `--features mamba-ui/custom-protocol` para embeber
+# `frontendDist` (Tauri evalúa `cfg!(feature = "custom-protocol")` en este crate).
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 mamba-common.workspace = true
 serde.workspace = true
