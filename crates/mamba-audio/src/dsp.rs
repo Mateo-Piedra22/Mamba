@@ -298,7 +298,7 @@ fn log2_rapido(x: f32) -> f32 {
     let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
     // Polinomio de minimax para log2(m) en m ∈ [1, 2).
     let poly = -1.741_793_9
-        + (2.821_202_6 + (-1.469_956_8 + (0.447_179_55 - 0.056_570_351 * m) * m) * m) * m;
+        + (2.821_202_6 + (-1.469_956_8 + (0.447_179_55 - 0.056_570_35 * m) * m) * m) * m;
     exp as f32 + poly
 }
 
@@ -308,7 +308,8 @@ fn exp2_rapido(x: f32) -> f32 {
     let x = x.clamp(-126.0, 126.0);
     let entero = x.floor();
     let f = x - entero;
-    let poly = 1.0 + f * (0.693_147 + f * (0.240_226 + f * (0.055_504 + f * 0.009_618)));
+    let poly =
+        1.0 + f * (core::f32::consts::LN_2 + f * (0.240_226 + f * (0.055_504 + f * 0.009_618)));
     let exp = (entero as i32 + 127).clamp(1, 254);
     poly * f32::from_bits((exp as u32) << 23)
 }

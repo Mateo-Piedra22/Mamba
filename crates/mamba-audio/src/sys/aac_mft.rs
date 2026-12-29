@@ -202,7 +202,6 @@ impl MfAacEncoder {
                 }
                 Err(e) => {
                     ultimo_error = e.to_string();
-                    break;
                 }
             }
         }
