@@ -1,7 +1,8 @@
-//! Obtención segura del hash de SID del usuario Windows actual para aislar IPC y Shared Memory.
+//! Obtención segura del SID del usuario Windows actual para aislar IPC y Shared Memory.
 
 use core::ffi::c_void;
 
+use mamba_common::error::MambaError;
 use mamba_common::ipc::fnv1a_hex_64;
 use tracing::warn;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
@@ -24,20 +25,27 @@ impl Drop for TokenHandleGuard {
     }
 }
 
-/// Obtiene el hash hexadecimal (16 dígitos) del SID del usuario Windows actual.
+/// Obtiene el SID textual (`S-1-5-21-...`) del usuario Windows actual.
 ///
-/// Si fallara la consulta Win32 por alguna política atípica, deriva el hash de manera
-/// determinista desde `USERDOMAIN` y `USERNAME` para no bloquear el arranque.
-#[must_use]
-pub fn obtener_sid_hash_actual() -> String {
-    match consultar_sid_win32() {
-        Some(sid_str) => fnv1a_hex_64(&sid_str),
-        None => {
-            let dominio = std::env::var("USERDOMAIN").unwrap_or_else(|_| "LOCAL".to_owned());
-            let usuario = std::env::var("USERNAME").unwrap_or_else(|_| "MAMBA".to_owned());
-            fnv1a_hex_64(&format!("{dominio}\\{usuario}"))
-        }
+/// Si falla la consulta Win32, registra un `warn!` explícito y devuelve un fallback
+/// determinista derivado de `USERDOMAIN`/`USERNAME` para no bloquear el arranque.
+pub fn obtener_sid_string_actual() -> Result<String, MambaError> {
+    if let Some(sid) = consultar_sid_win32() {
+        return Ok(sid);
     }
+    let dominio = std::env::var("USERDOMAIN").unwrap_or_else(|_| "LOCAL".to_owned());
+    let usuario = std::env::var("USERNAME").unwrap_or_else(|_| "MAMBA".to_owned());
+    let fallback = format!("{dominio}\\{usuario}");
+    warn!(
+        fallback = %fallback,
+        "No se pudo consultar el SID Win32 del usuario; usando identificador degradado por entorno"
+    );
+    Ok(fallback)
+}
+
+/// Obtiene el hash hexadecimal (16 dígitos) del SID del usuario Windows actual.
+pub fn obtener_sid_hash_actual() -> Result<String, MambaError> {
+    Ok(fnv1a_hex_64(&obtener_sid_string_actual()?))
 }
 
 fn consultar_sid_win32() -> Option<String> {
@@ -99,4 +107,18 @@ fn consultar_sid_win32() -> Option<String> {
     }
 
     resultado
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sid_actual_no_esta_vacio() {
+        let sid = obtener_sid_hash_actual();
+        assert!(sid.is_ok());
+        if let Ok(hash) = sid {
+            assert_eq!(hash.len(), 16);
+        }
+    }
 }

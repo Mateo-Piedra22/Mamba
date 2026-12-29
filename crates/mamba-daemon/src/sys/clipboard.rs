@@ -5,7 +5,6 @@
 //! y comentarios `// SAFETY:` explícitos.
 
 use std::path::Path;
-use std::process::Command;
 
 use mamba_common::error::MambaError;
 use tracing::{info, warn};
@@ -17,7 +16,8 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_HDROP;
-use windows::Win32::UI::Shell::DROPFILES;
+use windows::Win32::UI::Shell::{DROPFILES, ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+use windows::core::PCWSTR;
 
 struct ClipboardGuard;
 
@@ -95,7 +95,16 @@ pub fn construir_payload_hdrop(paths: &[&Path]) -> Vec<u8> {
 /// Copia una o más rutas absolutas de archivos al portapapeles de Windows en formato `CF_HDROP`
 /// (listo para pegar directamente con `Ctrl+V` en Discord, Slack o Explorador).
 pub fn copiar_archivo_al_portapapeles(path: &Path) -> Result<(), MambaError> {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !path.is_file() {
+        return Err(MambaError::Validacion {
+            campo: "file_path".to_owned(),
+            detalle: format!("la ruta '{}' no es un archivo existente", path.display()),
+        });
+    }
+    let abs = std::fs::canonicalize(path).map_err(|source| MambaError::Io {
+        contexto: format!("canonicalizar ruta {} para CF_HDROP", path.display()),
+        source,
+    })?;
     // Quitar prefijo extendido `\\?\` porque Discord/Electron espera rutas Win32 estándar
     let clean_str = abs
         .to_string_lossy()
@@ -106,11 +115,8 @@ pub fn copiar_archivo_al_portapapeles(path: &Path) -> Result<(), MambaError> {
 
     let _clip = ClipboardGuard::abrir()?;
 
-    // SAFETY: El portapapeles está abierto en este hilo gracias a `ClipboardGuard`.
-    unsafe { EmptyClipboard() }.map_err(|e| MambaError::Ipc {
-        detalle: format!("no se pudo limpiar el portapapeles de Windows: {e}"),
-    })?;
-
+    // 1. Reservar y llenar el HGLOBAL ANTES de vaciar el portapapeles: si falla,
+    // el contenido previo del usuario queda intacto.
     // SAFETY: `GlobalAlloc` con `GMEM_MOVEABLE | GMEM_ZEROINIT` es el asignador exigido por `SetClipboardData`.
     let hglobal: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, payload.len()) }
         .map_err(|e| MambaError::Ipc {
@@ -130,8 +136,33 @@ pub fn copiar_archivo_al_portapapeles(path: &Path) -> Result<(), MambaError> {
     // SAFETY: `ptr` apunta a `payload.len()` bytes válidos y no solapados con `payload`.
     unsafe {
         core::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
-        let _ = GlobalUnlock(hglobal);
     }
+    // SAFETY: `hglobal` sigue bloqueado por `GlobalLock`; `GlobalUnlock` devuelve true si
+    // el conteo de locks llega a cero, y false con `GetLastError()==NO_ERROR` si quedan locks.
+    if let Err(err) = unsafe { GlobalUnlock(hglobal) } {
+        // SAFETY: Se consulta GetLastError inmediatamente tras GlobalUnlock.
+        let code = unsafe { windows::Win32::Foundation::GetLastError() };
+        // GlobalUnlock devuelve false con GetLastError()==NO_ERROR cuando el lock count llega a 0.
+        if code.0 != 0 {
+            // SAFETY: Liberamos `hglobal` porque no se transferirá al portapapeles.
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+            return Err(MambaError::Ipc {
+                detalle: format!(
+                    "GlobalUnlock falló al preparar CF_HDROP ({err}; código {})",
+                    code.0
+                ),
+            });
+        }
+    }
+
+    // SAFETY: El portapapeles está abierto en este hilo gracias a `ClipboardGuard`.
+    unsafe { EmptyClipboard() }.map_err(|e| {
+        // SAFETY: Liberamos `hglobal` porque no se transferirá al portapapeles.
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        MambaError::Ipc {
+            detalle: format!("no se pudo limpiar el portapapeles de Windows: {e}"),
+        }
+    })?;
 
     // SAFETY: Transferimos propiedad de `hglobal` a Windows vía `SetClipboardData(CF_HDROP, ...)`.
     // Si falla, liberamos `hglobal` manualmente; si tiene éxito, Windows es dueño de la memoria.
@@ -148,16 +179,36 @@ pub fn copiar_archivo_al_portapapeles(path: &Path) -> Result<(), MambaError> {
     Ok(())
 }
 
-/// Abre el Explorador de Windows resaltando el archivo del clip indicado.
+/// Abre el Explorador de Windows resaltando el archivo del clip indicado mediante
+/// `SHOpenFolderAndSelectItems` (sin parseo de línea de comandos de `explorer.exe`).
 pub fn revelar_en_explorador(path: &Path) -> Result<(), MambaError> {
-    let arg = format!("/select,{}", path.display());
-    Command::new("explorer.exe")
-        .arg(arg)
-        .spawn()
-        .map_err(|source| MambaError::Io {
-            contexto: format!("abrir Explorador de Windows para {}", path.display()),
-            source,
-        })?;
+    if !path.exists() {
+        return Err(MambaError::Validacion {
+            campo: "file_path".to_owned(),
+            detalle: format!("la ruta '{}' no existe en disco", path.display()),
+        });
+    }
+    let wide = crate::sys::to_wide_null(&path.to_string_lossy());
+    // SAFETY: `wide` es UTF-16 terminado en nulo; `ILCreateFromPathW` devuelve un PIDL o nulo.
+    let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
+    if pidl.is_null() {
+        return Err(MambaError::Ipc {
+            detalle: format!(
+                "no se pudo crear el identificador de shell para '{}'",
+                path.display()
+            ),
+        });
+    }
+    // SAFETY: `pidl` es un ITEMIDLIST válido; se pasa un array de un elemento.
+    let res = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
+    // SAFETY: `pidl` fue asignado por `ILCreateFromPathW` y se libera una única vez.
+    unsafe { ILFree(Some(pidl)) };
+    res.map_err(|e| MambaError::Ipc {
+        detalle: format!(
+            "no se pudo abrir el Explorador para '{}': {e}",
+            path.display()
+        ),
+    })?;
     Ok(())
 }
 
@@ -176,5 +227,11 @@ mod tests {
         assert_eq!(p_files, hdr);
         // Termina en doble nulo UTF-16 (4 ceros)
         assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn revelar_ruta_inexistente_devuelve_error() {
+        let res = revelar_en_explorador(Path::new(r"C:\ruta\que\no\existe_12345.mp4"));
+        assert!(res.is_err());
     }
 }

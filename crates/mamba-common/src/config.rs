@@ -506,18 +506,27 @@ impl MambaConfig {
         })?;
 
         let tmp_path = path.with_extension("toml.tmp");
-        std::fs::write(&tmp_path, serializado).map_err(|source| MambaError::Io {
-            contexto: format!("escribir archivo temporal {}", tmp_path.display()),
-            source,
-        })?;
-
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|source| MambaError::Io {
-                contexto: format!("reemplazar configuración previa {}", path.display()),
+        {
+            use std::io::Write;
+            let mut archivo =
+                std::fs::File::create(&tmp_path).map_err(|source| MambaError::Io {
+                    contexto: format!("crear archivo temporal {}", tmp_path.display()),
+                    source,
+                })?;
+            archivo
+                .write_all(serializado.as_bytes())
+                .map_err(|source| MambaError::Io {
+                    contexto: format!("escribir archivo temporal {}", tmp_path.display()),
+                    source,
+                })?;
+            archivo.sync_all().map_err(|source| MambaError::Io {
+                contexto: format!("sincronizar archivo temporal {}", tmp_path.display()),
                 source,
             })?;
         }
 
+        // `std::fs::rename` en Windows usa MOVEFILE_REPLACE_EXISTING: reemplazo atómico sin
+        // ventana en la que `config.toml` no exista.
         std::fs::rename(&tmp_path, path).map_err(|source| MambaError::Io {
             contexto: format!("mover configuración atómica a {}", path.display()),
             source,

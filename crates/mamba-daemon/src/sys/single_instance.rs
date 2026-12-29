@@ -12,15 +12,25 @@ use windows::core::PCWSTR;
 
 use crate::sys::to_wide_null;
 
-/// Guarda RAII para el Win32 Named Mutex (`Local\MambaDaemonSingleInstance`).
+/// Guarda RAII para el Win32 Named Mutex de instancia única.
 pub struct SingleInstanceMutexGuard {
     handle: HANDLE,
 }
 
 impl SingleInstanceMutexGuard {
-    /// Adquiere el mutex global de sesión de usuario; falla si otro daemon ya está corriendo.
+    /// Adquiere el mutex de instancia única con ámbito global y sufijo de SID de usuario,
+    /// de modo que dos sesiones Windows del mismo usuario no ejecuten dos daemons.
     pub fn adquirir() -> Result<Self, MambaError> {
-        Self::adquirir_con_nombre(SINGLE_INSTANCE_MUTEX_NAME)
+        let hash_sid = crate::sys::sid::obtener_sid_hash_actual().unwrap_or_else(|err| {
+            warn!(error = %err, "No se pudo obtener el hash de SID; usando sufijo genérico");
+            "default".to_owned()
+        });
+        let base = SINGLE_INSTANCE_MUTEX_NAME
+            .rsplit('\\')
+            .next()
+            .unwrap_or(SINGLE_INSTANCE_MUTEX_NAME);
+        let nombre = format!("Global\\{base}-{hash_sid}");
+        Self::adquirir_con_nombre(&nombre)
     }
 
     /// Adquiere un mutex Win32 con nombre explícito (útil para tests aislados).
@@ -70,10 +80,12 @@ impl Drop for SingleInstanceMutexGuard {
 /// Guarda RAII para el archivo `mamba.lock` con metadatos de la sesión IPC activa.
 pub struct LockFileGuard {
     path: PathBuf,
+    contenido: String,
 }
 
 impl LockFileGuard {
-    /// Escribe la información de sesión en `mamba.lock` y la elimina al cerrarse el daemon.
+    /// Escribe la información de sesión en `mamba.lock` de forma atómica y la elimina
+    /// al cerrarse el daemon sólo si el archivo sigue siendo el propio.
     pub fn crear(path: &Path, session: &DaemonSessionInfo) -> Result<Self, MambaError> {
         session.validar()?;
         if let Some(parent) = path.parent() {
@@ -88,23 +100,48 @@ impl LockFileGuard {
                 detalle: format!("no se pudo serializar mamba.lock: {e}"),
             })?;
 
-        std::fs::write(path, json).map_err(|source| MambaError::Io {
-            contexto: format!("escribir archivo lock {}", path.display()),
+        let tmp = path.with_extension("lock.tmp");
+        std::fs::write(&tmp, &json).map_err(|source| MambaError::Io {
+            contexto: format!("escribir archivo temporal lock {}", tmp.display()),
             source,
         })?;
+        if let Err(source) = std::fs::rename(&tmp, path) {
+            // Reintento con reemplazo explícito si el destino existía (Windows).
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            std::fs::rename(&tmp, path).map_err(|source2| MambaError::Io {
+                contexto: format!(
+                    "mover mamba.lock atómico a {} (error previo: {source})",
+                    path.display()
+                ),
+                source: source2,
+            })?;
+        }
 
         Ok(Self {
             path: path.to_path_buf(),
+            contenido: json,
         })
     }
 }
 
 impl Drop for LockFileGuard {
     fn drop(&mut self) {
-        if self.path.exists()
-            && let Err(err) = std::fs::remove_file(&self.path)
-        {
-            warn!(ruta = %self.path.display(), error = %err, "No se pudo eliminar mamba.lock al salir");
+        let actual = std::fs::read_to_string(&self.path);
+        match actual {
+            Ok(contenido) if contenido == self.contenido => {
+                if let Err(err) = std::fs::remove_file(&self.path) {
+                    warn!(ruta = %self.path.display(), error = %err, "No se pudo eliminar mamba.lock al salir");
+                }
+            }
+            Ok(_) => {
+                info!(
+                    ruta = %self.path.display(),
+                    "mamba.lock fue reemplazado por otro proceso; no se elimina al salir"
+                );
+            }
+            Err(_) => {}
         }
     }
 }
@@ -112,6 +149,8 @@ impl Drop for LockFileGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mamba_common::constants::IPC_PROTOCOL_VERSION;
+    use mamba_common::types::Pid;
 
     #[test]
     fn segunda_adquisicion_del_mismo_mutex_falla_como_instancia_duplicada() {
@@ -129,5 +168,39 @@ mod tests {
 
         let tercero = SingleInstanceMutexGuard::adquirir_con_nombre(&nombre);
         assert!(tercero.is_ok());
+    }
+
+    #[test]
+    fn lock_huerfano_se_reemplaza_y_no_se_borra_ajeno() {
+        let base = std::env::temp_dir().join(format!("mamba_lock_test_{}", std::process::id()));
+        let path = base.join("mamba.lock");
+        let _ = std::fs::remove_dir_all(&base);
+        let sesion = DaemonSessionInfo {
+            pid: Pid(std::process::id()),
+            protocol_version: IPC_PROTOCOL_VERSION,
+            pipe_name: r"\\.\pipe\mamba-control-v1-test".to_owned(),
+            vu_shm_name: r"Local\MambaVuShmV1-test".to_owned(),
+        };
+        // Lock huérfano de un daemon anterior
+        assert!(std::fs::create_dir_all(&base).is_ok());
+        assert!(std::fs::write(&path, "{\"pid\":999999}").is_ok());
+
+        let guard = LockFileGuard::crear(&path, &sesion);
+        assert!(guard.is_ok());
+        if let Ok(guard) = guard {
+            let actual = std::fs::read_to_string(&path);
+            assert!(actual.is_ok());
+            // Otro proceso reemplaza el lock: al soltar el guard NO debe borrarlo.
+            assert!(std::fs::write(&path, "{\"pid\":123}").is_ok());
+            drop(guard);
+            assert!(path.exists());
+        }
+
+        // Caso normal: se elimina el lock propio
+        if let Ok(guard) = LockFileGuard::crear(&path, &sesion) {
+            drop(guard);
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

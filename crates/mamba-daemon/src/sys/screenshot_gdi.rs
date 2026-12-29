@@ -15,6 +15,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
+/// Límite defensivo de dimensiones para evitar reservas desmedidas ante métricas corruptas.
+const MAX_CAPTURA_DIMENSION: i32 = 16_384;
+const MAX_CAPTURA_BYTES: usize = 256 * 1024 * 1024;
+
 struct ScreenDcGuard(HDC);
 impl Drop for ScreenDcGuard {
     fn drop(&mut self) {
@@ -56,9 +60,24 @@ pub fn capturar_pantalla_rgba() -> Result<(u32, u32, Vec<u8>), MambaError> {
                 .to_owned(),
         });
     }
+    if width_i32 > MAX_CAPTURA_DIMENSION || height_i32 > MAX_CAPTURA_DIMENSION {
+        return Err(MambaError::Replay {
+            detalle: format!(
+                "dimensiones de escritorio inesperadas ({width_i32}x{height_i32}) para la captura"
+            ),
+        });
+    }
 
     let width = u32::try_from(width_i32).unwrap_or(1);
     let height = u32::try_from(height_i32).unwrap_or(1);
+
+    let total_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|n| *n <= MAX_CAPTURA_BYTES)
+        .ok_or_else(|| MambaError::Replay {
+            detalle: "dimensiones de captura de pantalla fuera de rango".to_owned(),
+        })?;
 
     // SAFETY: Adquiere el DC del escritorio principal (liberado por `ScreenDcGuard`).
     let screen_dc_raw = unsafe { GetDC(None) };
@@ -102,9 +121,10 @@ pub fn capturar_pantalla_rgba() -> Result<(u32, u32, Vec<u8>), MambaError> {
             SRCCOPY,
         )
     };
+    // Restauramos SIEMPRE el bitmap antes de cualquier salida (requisito de GetDIBits).
+    // SAFETY: `prev_obj` es el objeto GDI retornado por `SelectObject`.
+    let _ = unsafe { SelectObject(mem_dc.0, prev_obj) };
     if let Err(err) = blit_res {
-        // SAFETY: Restaura el objeto GDI previo antes de devolver error.
-        let _ = unsafe { SelectObject(mem_dc.0, prev_obj) };
         return Err(MambaError::Replay {
             detalle: format!("BitBlt falló al capturar pantalla: {err}"),
         });
@@ -124,15 +144,10 @@ pub fn capturar_pantalla_rgba() -> Result<(u32, u32, Vec<u8>), MambaError> {
         ..BITMAPINFO::default()
     };
 
-    let total_bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| MambaError::Replay {
-            detalle: "dimensiones de captura de pantalla fuera de rango".to_owned(),
-        })?;
     let mut buffer = vec![0u8; total_bytes];
 
-    // SAFETY: `buffer` tiene tamaño exacto `width * height * 4` para DIB top-down de 32 bpp.
+    // SAFETY: El bitmap NO está seleccionado en ningún DC en este punto (restaurado arriba) y
+    // `buffer` tiene tamaño exacto `width * height * 4` para DIB top-down de 32 bpp.
     let lines = unsafe {
         GetDIBits(
             mem_dc.0,
@@ -144,8 +159,6 @@ pub fn capturar_pantalla_rgba() -> Result<(u32, u32, Vec<u8>), MambaError> {
             DIB_RGB_COLORS,
         )
     };
-    // SAFETY: Restaura el objeto GDI anterior antes de liberar `bmp` y `mem_dc`.
-    let _ = unsafe { SelectObject(mem_dc.0, prev_obj) };
 
     if lines == 0 {
         warn!("GetDIBits devolvió 0 líneas en captura de pantalla");

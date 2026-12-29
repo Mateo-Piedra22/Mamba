@@ -346,6 +346,20 @@ pub struct IpcPushEvent {
     pub payload: Value,
 }
 
+/// Marco de servidor transmitido por el Named Pipe: respuesta correlacionada o evento push.
+///
+/// En cable se serializa como JSON plano: una [`IpcResponse`] conserva exactamente su forma
+/// histórica (`id`/`ok`/`result`/`error`) y un evento push viaja como `{"event": ..., "payload": ...}`.
+/// El cliente debe leer marcos hasta recibir la respuesta con su `id`, reenviando los eventos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServerFrame {
+    /// Respuesta a una solicitud previa del cliente.
+    Response(IpcResponse),
+    /// Evento push emitido por el daemon (estado, clip guardado, advertencia, etc.).
+    Event(IpcPushEvent),
+}
+
 /// Respuesta del comando `daemon.ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingResult {
@@ -372,12 +386,16 @@ pub struct DaemonStatus {
     pub active_game: Option<String>,
     /// Encoder hardware seleccionado o detectado.
     pub encoder: String,
-    /// Memoria RAM usada por `mamba-daemon.exe` (MB).
+    /// Memoria RAM residente (Working Set) usada por `mamba-daemon.exe` (MB).
     pub ram_mb: f64,
+    /// Memoria privada asignada (`PrivateUsage`) del proceso en MB.
+    #[serde(default)]
+    pub private_mb: f64,
     /// Uso promedio de CPU del daemon (%).
     pub cpu_pct: f64,
-    /// Uso del bloque de codificación de la GPU (%).
-    pub gpu_enc_pct: f64,
+    /// Uso del bloque de codificación de la GPU (%), o `None` si no hay medición disponible.
+    #[serde(default)]
+    pub gpu_enc_pct: Option<f32>,
     /// Total de cuadros perdidos en la sesión activa.
     pub dropped_frames: u64,
     /// Segundos cargados actualmente en el buffer de Instant Replay.
@@ -392,6 +410,24 @@ pub struct DaemonStatus {
     pub vu_shm_name: String,
     /// Tiempo de actividad del daemon en milisegundos.
     pub uptime_ms: Milliseconds,
+    /// El ícono del System Tray está registrado y visible.
+    #[serde(default)]
+    pub tray_ok: bool,
+    /// El servidor Named Pipe está escuchando y atendiendo clientes.
+    #[serde(default)]
+    pub ipc_ok: bool,
+    /// El Game Watcher está activo y con reglas cargadas.
+    #[serde(default)]
+    pub watcher_ok: bool,
+    /// La cápsula HUD está inicializada.
+    #[serde(default)]
+    pub hud_ok: bool,
+    /// El Replay Ring está disponible cuando el modo lo requiere.
+    #[serde(default)]
+    pub replay_ring_ok: bool,
+    /// Último error operativo relevante (si existe), en español.
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 /// Parámetros del comando `capture.start_recording`.

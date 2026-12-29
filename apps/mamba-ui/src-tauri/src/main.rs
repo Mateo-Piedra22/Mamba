@@ -14,14 +14,25 @@
 mod ipc_client;
 
 use mamba_common::ipc::{IpcRequest, IpcResponse};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
-/// Comando puente Tauri que reenvía una solicitud IPC tipada hacia `mamba-daemon`.
+/// Nombre del evento Tauri donde se reenvían los eventos push del daemon.
+const EVENTO_PUSH: &str = "mamba://event";
+
+/// Comando puente Tauri que reenvía una solicitud IPC tipada hacia `mamba-daemon`
+/// y emite a la UI los eventos push recibidos por el Named Pipe antes de la respuesta.
 #[tauri::command]
-fn ipc_call(request: IpcRequest) -> IpcResponse {
+fn ipc_call(app: tauri::AppHandle, request: IpcRequest) -> IpcResponse {
     let req_id = request.id;
     match ipc_client::ejecutar_comando_daemon(&request) {
-        Ok(respuesta) => respuesta,
+        Ok((respuesta, eventos)) => {
+            for evento in eventos {
+                if let Err(err) = app.emit(EVENTO_PUSH, evento) {
+                    eprintln!("No se pudo emitir evento push a la UI: {err}");
+                }
+            }
+            respuesta
+        }
         Err(err) => IpcResponse::desde_error(req_id, &err),
     }
 }
@@ -33,6 +44,11 @@ fn exit_app(app: tauri::AppHandle) {
 }
 
 fn main() {
+    // Si el daemon no está corriendo, la UI lo inicia y espera a que publique mamba.lock.
+    if let Err(err) = ipc_client::asegurar_daemon_en_ejecucion() {
+        eprintln!("Aviso: no se pudo garantizar mamba-daemon al iniciar: {err}");
+    }
+
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![ipc_call, exit_app])
         .on_window_event(|window, event| {

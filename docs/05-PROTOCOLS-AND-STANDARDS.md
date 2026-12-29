@@ -11,8 +11,9 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 ### Canal A: Control y Eventos (Windows Named Pipe)
 - **Ruta**: `\\.\pipe\mamba-control-v1-<USER_SID_HASH>` (aislado por sesión de usuario, sin puertos TCP abiertos ni alertas de Windows Firewall).
 - **Descubrimiento seguro**: `mamba-daemon` publica la sesión activa (`pid`, `protocol_version`, `pipe_name`, `vu_shm_name`) en `mamba.lock` dentro de la carpeta de datos local (`%LOCALAPPDATA%\Mamba` o modo portable); `mamba-ui` valida los prefijos oficiales antes de conectar (`#![forbid(unsafe_code)]`).
-- **Framing**: `[u32 little-endian payload length][payload JSON-UTF8 o MessagePack]`.
-- **Semántica**: Request/Response correlacionado por `id` + Server-Push Events unidireccionales.
+- **Framing**: `[u32 little-endian payload length][payload JSON-UTF8 o MessagePack]`. Cada marco del servidor es un `ServerFrame` (`untagged`): una `IpcResponse` (`id`/`ok`/`result`/`error`) o un `IpcPushEvent` (`{"event": "event.*", "payload": {...}}`). El servidor escribe los eventos push pendientes **antes** de la respuesta de cada solicitud; el cliente lee marcos hasta recibir su respuesta y reenvía los eventos a la UI (`mamba://event` en Tauri + `suscribirEventosPush()` en `src/lib/ipc.ts`).
+- **Concurrencia y seguridad**: pool de instancias Named Pipe con un hilo por cliente (tope de 8 conexiones simultáneas), timeouts de lectura/escritura de 10 s, `PIPE_REJECT_REMOTE_CLIENTS` y DACL explícita limitada al SID del usuario actual (`D:P(A;;GA;;;<SID>)`). `mamba.lock` se publica recién cuando el Named Pipe ya escucha; el cliente reintenta `ERROR_FILE_NOT_FOUND` (2) y `ERROR_PIPE_BUSY` (231) con backoff 5 × 100 ms.
+- **Semántica**: Request/Response correlacionado por `id` + Server-Push Events con backlog acotado (256 eventos) entregados por el pipe.
 
 #### Comandos Principales (UI → Daemon)
 | Método | Parámetros | Respuesta |
@@ -30,14 +31,14 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 | `audio.set_channel` | `{ channel_id, display_name?, volume_db, muted, tracks: u8[], mode?, dsp? }` | `{ ok: true, channel: AudioChannelConfig }` |
 | `audio.set_fivem_mode` | `{ mode: "unified" \| "pro_split" }` | `{ ok: true, mode, channels: AudioChannelConfig[] }` |
 | `audio.vu_snapshot` | `{}` | `{ sequence, shm_name, channels: VuMeterSample[] }` (lectura atómica del bloque Shared Memory VU) |
-| `audio.test_monitor` | `{ enabled: bool, duration_secs?: u8 }` | `{ active, remaining_secs, gain_reduction_db }` |
+| `audio.test_monitor` | `{ enabled: bool, duration_secs?: u8 }` | Devuelve `MambaError::Validacion` explícito mientras el monitoreo en vivo no esté implementado (no simula éxito) |
 | `config.get` | `{}` | `{ config: MambaConfig, profiles: GameProfileItem[], storage_usage: StorageUsageSummary, data_dir }` |
-| `config.update` | `{ patch: PartialConfig }` | `{ applied: bool, restart_pipeline: bool }` |
+| `config.update` | `{ patch: PartialConfig }` | `{ applied: bool, restart_pipeline: bool, restart_required: bool, warnings: string[] }` (transaccional: valida sobre copia y persiste atómico; si falla, `config.toml` queda intacto) |
 | `profiles.save` | `{ action: "upsert" \| "delete", id?, name?, exe_pattern?, video_codec?, cqp_level?, fivem_mode?, replay_duration_secs? }` | `{ profiles: GameProfileItem[], saved?: GameProfileItem }` |
 | `library.list_clips` | `{ filter?, game?, search?, sort?, limit?, offset? }` | `{ items: ClipMeta[], total: u32, quota_used_bytes, quota_max_bytes, games }` |
 | `library.get_clip_detail` | `{ clip_id, waveform_bins? }` | `{ clip, bookmarks, audio_tracks, waveforms, file_exists }` |
 | `library.update_clip` | `{ clip_id, action: "toggle_favorite" \| "delete" \| "open_explorer" \| "duplicate" \| "add_bookmark", timestamp_ms?, label? }` | `{ ok, clip?, bookmark?, message }` |
-| `library.run_prune` | `{ dry_run?: bool }` | `{ pruned_count, freed_bytes, protected_skipped, storage_usage }` |
+| `library.run_prune` | `{ dry_run: bool }` (obligatorio salvo `params: null`, que simula) | `{ pruned_count, freed_bytes, protected_skipped, storage_usage }` |
 | `studio.export_clip` | `{ clip_id, in_ms, out_ms, mode: "lossless" \| "reencode" \| "discord_target", target_mb?, track_gains?, copy_clipboard: bool }` | `{ job_id, output_clip_id, output_path, mode, duration_ms, size_bytes, elapsed_ms, target_video_kbps?, copied_to_clipboard, audio_remixed }` |
 | `studio.stitch_clips` | `{ clip_ids: i64[], output_title?, copy_clipboard?: bool }` | `{ output_clip_id, output_path, clips_merged, duration_ms, size_bytes, elapsed_ms, copied_to_clipboard }` |
 | `studio.copy_to_clipboard` | `{ file_path }` | `{ copied: bool, file_path }` |

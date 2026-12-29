@@ -6,6 +6,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 /** Versión del protocolo IPC compartida con `mamba-common`. */
 export const IPC_PROTOCOL_VERSION = 1;
@@ -69,6 +70,38 @@ export const IPC_EVENTS = [
 /** Unión literal de eventos push válidos. */
 export type IpcEventName = (typeof IPC_EVENTS)[number];
 
+/** Evento push emitido por el daemon por el Named Pipe. */
+export interface IpcPushEvent<TPayload = unknown> {
+  event: IpcEventName;
+  payload: TPayload;
+}
+
+/**
+ * Marco de servidor recibido por el Named Pipe: respuesta correlacionada o evento push.
+ * Espejo de `mamba_common::ipc::ServerFrame` (variante `untagged`).
+ */
+export type ServerFrame<TResult = unknown> =
+  | IpcResponse<TResult>
+  | IpcPushEvent;
+
+/** Nombre del evento Tauri que el shell nativo emite por cada `IpcPushEvent` recibido. */
+export const TAURI_EVENTO_PUSH = "mamba://event";
+
+/**
+ * Suscribe un callback a los eventos push reenviados por el shell Tauri.
+ * Devuelve la función para cancelar la suscripción.
+ */
+export async function suscribirEventosPush(
+  onEvento: (evento: IpcPushEvent) => void,
+): Promise<UnlistenFn> {
+  if (!esEntornoTauri()) {
+    return () => undefined;
+  }
+  return listen<IpcPushEvent>(TAURI_EVENTO_PUSH, (evt) => {
+    onEvento(evt.payload);
+  });
+}
+
 /** Estado operativo de la máquina de estados del daemon. */
 export type DaemonMode =
   | "idle"
@@ -120,8 +153,9 @@ export interface DaemonStatus {
   active_game: string | null;
   encoder: string;
   ram_mb: number;
+  private_mb?: number;
   cpu_pct: number;
-  gpu_enc_pct: number;
+  gpu_enc_pct: number | null;
   dropped_frames: number;
   replay_fill_sec: number;
   disk_free_gb: number;
@@ -129,6 +163,12 @@ export interface DaemonStatus {
   pipe_name: string;
   vu_shm_name: string;
   uptime_ms: number;
+  tray_ok?: boolean;
+  ipc_ok?: boolean;
+  watcher_ok?: boolean;
+  hud_ok?: boolean;
+  replay_ring_ok?: boolean;
+  last_error?: string | null;
 }
 
 /** Tipo de origen capturable en Windows. */

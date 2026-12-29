@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -67,6 +67,23 @@ pub enum WatcherEvent {
     },
 }
 
+/// Controlador clonable para recargar reglas de perfil en caliente en un watcher activo.
+#[derive(Clone)]
+pub struct WatcherControl {
+    tx_reglas: Sender<Vec<GameProfileRule>>,
+}
+
+impl WatcherControl {
+    /// Envía nuevas reglas al hilo del watcher; devuelve `Err` si el servicio ya se detuvo.
+    pub fn actualizar_reglas(&self, reglas: Vec<GameProfileRule>) -> Result<(), MambaError> {
+        self.tx_reglas
+            .send(reglas)
+            .map_err(|_| MambaError::Watcher {
+                detalle: "el Game Watcher no está activo para recargar perfiles".to_owned(),
+            })
+    }
+}
+
 /// Estado incremental del evaluador del watcher (permite pruebas síncronas y ejecución en hilo).
 pub struct GameWatcherEvaluator {
     matcher: GameProfileMatcher,
@@ -95,6 +112,11 @@ impl GameWatcherEvaluator {
             last_fivem_nui_count: 0,
             last_privacy_paused: false,
         })
+    }
+
+    /// Reemplaza las reglas de perfiles activas sin recrear el evaluador.
+    pub fn actualizar_reglas(&mut self, rules: Vec<GameProfileRule>) -> Result<(), MambaError> {
+        self.matcher.actualizar_perfiles(rules)
     }
 
     /// Ejecuta un ciclo de evaluación y devuelve únicamente los eventos que representan cambios.
@@ -177,6 +199,7 @@ pub struct GameWatcherService {
     stop_flag: Arc<AtomicBool>,
     privacy_paused: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    control: WatcherControl,
 }
 
 impl GameWatcherService {
@@ -193,6 +216,7 @@ impl GameWatcherService {
         )?;
         let (tx, rx): (SyncSender<WatcherEvent>, Receiver<WatcherEvent>) =
             mpsc::sync_channel(WATCHER_EVENT_CHANNEL_CAPACITY);
+        let (tx_reglas, rx_reglas) = mpsc::channel::<Vec<GameProfileRule>>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let privacy_paused = Arc::new(AtomicBool::new(false));
 
@@ -205,6 +229,12 @@ impl GameWatcherService {
             .spawn(move || {
                 info!(poll_ms = poll.as_millis(), "Game Watcher iniciado");
                 while !stop_worker.load(Ordering::Acquire) {
+                    while let Ok(reglas) = rx_reglas.try_recv() {
+                        match evaluator.actualizar_reglas(reglas) {
+                            Ok(()) => info!("Reglas de perfiles del Game Watcher recargadas en caliente"),
+                            Err(err) => warn!(error = %err, "No se pudieron aplicar las nuevas reglas de perfiles"),
+                        }
+                    }
                     match evaluator.evaluar_ciclo(inspector.as_ref()) {
                         Ok((outcome, events)) => {
                             privacy_worker.store(outcome.privacy_paused, Ordering::Release);
@@ -250,9 +280,16 @@ impl GameWatcherService {
                 stop_flag,
                 privacy_paused,
                 worker: Some(worker),
+                control: WatcherControl { tx_reglas },
             },
             rx,
         ))
+    }
+
+    /// Devuelve un controlador clonable para recargar perfiles en caliente.
+    #[must_use]
+    pub fn controlador(&self) -> WatcherControl {
+        self.control.clone()
     }
 
     /// Bandera atómica lock-free consultable por el hilo de captura para congelar en Alt-Tab.
