@@ -1769,6 +1769,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "mamba-capture"
+version = "0.1.0"
+dependencies = [
+ "mamba-common",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "mamba-common"
 version = "0.1.0"
 dependencies = [
@@ -1783,7 +1792,10 @@ name = "mamba-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mamba-capture",
  "mamba-common",
+ "mamba-encode",
+ "mamba-mux",
  "resvg",
  "rusqlite",
  "serde",
@@ -1792,6 +1804,23 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows",
+]
+
+[[package]]
+name = "mamba-encode"
+version = "0.1.0"
+dependencies = [
+ "mamba-common",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "mamba-mux"
+version = "0.1.0"
+dependencies = [
+ "mamba-common",
+ "tracing",
 ]
 
 [[package]]

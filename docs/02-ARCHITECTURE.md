@@ -115,10 +115,10 @@ sequenceDiagram
 
 ### Detalles Críticos de Implementación
 1. **D3D11 Device Dedicado con `D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT`**:
-   - Habilitar protección multihilo (`ID3D10Multithread::SetMultithreadProtected(true)`).
-   - Pool fijo de **4 a 6 texturas NV12 pre-asignadas en VRAM** (cero alocaciones por frame).
+   - Habilitar protección multihilo (`ID3D11Multithread::SetMultithreadProtected(true)`).
+   - Pool fijo de **4 a 6 texturas NV12/P010 pre-asignadas en VRAM** (`CPUAccessFlags = 0`, retorno automático por RAII `PooledGpuTexture`, cero alocaciones por frame).
 2. **Sincronización Temporal Unificada (Zero A/V Drift)**:
-   - Toda muestra de video y todo bloque de audio se marca con el reloj monotónico de Windows **`QueryPerformanceCounter` (QPC)** convertido a unidades de `100 ns` (`HNS`) relativas a `session_start_qpc`.
+   - Toda muestra de video y todo bloque de audio se marca con el reloj monotónico de Windows **`QueryPerformanceCounter` (QPC)** convertido a unidades de `100 ns` (`Hns(i64)`) relativas a `session_start_qpc`, y serializado en `fMP4` con escala `90_000 Hz` (divisor entero exacto de `30/60/90/120/144/240 FPS`).
    - En sesiones de 4+ horas en FiveM, si el juego tiene FPS variables (VFR), el muxer respeta timestamps reales (o aplica CFR opcional mediante duplicación de referencia en GPU, nunca bloqueando al juego).
 3. **Resolución Estirada (Stretched Resolution Fix para FiveM PvP)**:
    - Si el jugador juega FiveM en `1440x1080` (4:3) estirado en monitor 16:9, WGC entrega `1440x1080`.

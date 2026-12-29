@@ -55,6 +55,12 @@ impl DaemonStateMachine {
         matches!(self.mode, DaemonMode::Idle | DaemonMode::ReplayArmed)
     }
 
+    /// Indica si es válido iniciar una nueva sesión de grabación desde el estado actual.
+    #[must_use]
+    pub const fn puede_iniciar_grabacion(&self) -> bool {
+        matches!(self.mode, DaemonMode::Idle | DaemonMode::ReplayArmed)
+    }
+
     /// Activa o desactiva el modo Instant Replay armado.
     pub fn toggle_replay(&mut self, enabled: bool) -> Result<DaemonMode, MambaError> {
         match (self.mode, enabled) {

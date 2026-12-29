@@ -23,6 +23,7 @@ export const IPC_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const IPC_METHODS = [
   "daemon.ping",
   "daemon.status",
+  "capture.list_targets",
   "capture.start_recording",
   "capture.stop_recording",
   "capture.save_replay",
@@ -115,6 +116,87 @@ export interface DaemonStatus {
   pipe_name: string;
   vu_shm_name: string;
   uptime_ms: number;
+}
+
+/** Tipo de origen capturable en Windows. */
+export type CaptureTargetKind = "monitor" | "window";
+
+/** Backend de captura de video utilizado en una sesión. */
+export type CaptureBackendKind = "wgc" | "dxgi_desktop_duplication" | "fake";
+
+/** Codec de video hardware soportado. */
+export type VideoCodec = "h264" | "hevc" | "av1";
+
+/** Fabricante del codificador hardware detectado. */
+export type GpuVendor =
+  | "nvidia_nvenc"
+  | "amd_amf"
+  | "intel_qsv"
+  | "hardware_generico"
+  | "fake";
+
+/** Monitor o ventana disponible para captura. */
+export interface CaptureTarget {
+  id: string;
+  kind: CaptureTargetKind;
+  title: string;
+  exe_name: string | null;
+  width: number;
+  height: number;
+  is_primary: boolean;
+  handle_raw: number;
+}
+
+/** Encoder hardware detectado en el sistema vía Media Foundation. */
+export interface EncoderInfo {
+  vendor: GpuVendor;
+  name: string;
+  codec: VideoCodec;
+  supports_hardware: boolean;
+  adapter_luid: number | null;
+}
+
+/** Respuesta del comando `capture.list_targets`. */
+export interface ListCaptureTargetsResult {
+  monitors: CaptureTarget[];
+  windows: CaptureTarget[];
+  encoders: EncoderInfo[];
+}
+
+/** Parámetros del comando `capture.start_recording`. */
+export interface StartRecordingParams {
+  profile_id?: number;
+  prepend_replay?: boolean;
+  target_id?: string;
+  game_name?: string;
+  backend?: CaptureBackendKind;
+  stretch_4_3_to_16_9?: boolean;
+  hdr_to_sdr?: boolean;
+  capture_cursor?: boolean;
+  codec?: VideoCodec;
+  fps?: number;
+}
+
+/** Respuesta del comando `capture.start_recording`. */
+export interface StartRecordingResult {
+  session_id: string;
+  file_path: string;
+  backend: CaptureBackendKind;
+  encoder: string;
+  width: number;
+  height: number;
+  fps: number;
+}
+
+/** Respuesta del comando `capture.stop_recording`. */
+export interface StopRecordingResult {
+  clip_id: number;
+  file_path: string;
+  duration_ms: number;
+  bytes: number;
+  frames_encoded: number;
+  dropped_frames: number;
+  fragments_written: number;
 }
 
 /** Respuesta del comando `capture.toggle_replay`. */

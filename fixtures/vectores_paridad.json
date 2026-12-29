@@ -8,6 +8,7 @@
     "methods": [
       "daemon.ping",
       "daemon.status",
+      "capture.list_targets",
       "capture.start_recording",
       "capture.stop_recording",
       "capture.save_replay",

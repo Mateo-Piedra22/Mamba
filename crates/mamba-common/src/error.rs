@@ -77,6 +77,27 @@ pub enum MambaError {
         detalle: String,
     },
 
+    /// Error en el subsistema de captura GPU (D3D11, WGC o DXGI Desktop Duplication).
+    #[error("Error de captura de video: {detalle}")]
+    Captura {
+        /// Descripción técnica en español del fallo de captura.
+        detalle: String,
+    },
+
+    /// Error en la detección o codificación por hardware (Media Foundation MFT).
+    #[error("Error de codificador de video: {detalle}")]
+    Encoder {
+        /// Descripción técnica en español del fallo de codificación.
+        detalle: String,
+    },
+
+    /// Error al empaquetar o escribir el contenedor `fMP4` crash-safe.
+    #[error("Error del contenedor fMP4: {detalle}")]
+    Muxer {
+        /// Descripción técnica en español del fallo del muxer.
+        detalle: String,
+    },
+
     /// Error de sistema operativo o entrada/salida.
     #[error("Error de entrada/salida ({contexto}): {source}")]
     Io {
@@ -109,6 +130,9 @@ impl MambaError {
             Self::TransicionEstadoInvalida { .. } => "MAMBA_ESTADO_INVALIDO",
             Self::Ipc { .. } => "MAMBA_IPC_ERROR",
             Self::BaseDeDatos { .. } => "MAMBA_DB_ERROR",
+            Self::Captura { .. } => "MAMBA_CAPTURA_ERROR",
+            Self::Encoder { .. } => "MAMBA_ENCODER_ERROR",
+            Self::Muxer { .. } => "MAMBA_MUXER_ERROR",
             Self::Io { .. } => "MAMBA_IO_ERROR",
             Self::Serializacion { .. } => "MAMBA_SERIALIZACION",
         }

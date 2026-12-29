@@ -9,6 +9,7 @@
 pub mod db;
 pub mod ipc_server;
 pub mod logging;
+pub mod pipeline;
 pub mod state;
 pub mod sys;
 pub mod ui_launcher;

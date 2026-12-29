@@ -6,7 +6,29 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 
 ---
 
-## [Unreleased] — Fase M0 Completada (Fundación y Esqueleto)
+## [Unreleased] — Fase M1 Completada (Pipeline de Video Zero-Copy GPU y fMP4 Crash-Safe)
+
+### Nuevo (Fase M1)
+- **Crate `mamba-capture` (Zero-Copy GPU D3D11 / WGC / DXGI)**:
+  - Dispositivo D3D11 multihilo dedicado (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT`, `ID3D11Multithread`) con pool fijo pre-asignado de 4–6 texturas NV12/P010 en VRAM (`CPUAccessFlags = 0`, retorno RAII `PooledGpuTexture`, cero alocaciones por cuadro y 0 bytes sin comprimir al CPU).
+  - Backend primario **Windows Graphics Capture (WGC)** con `CreateFreeThreaded`, `IsBorderRequired(false)` en Windows 11, toggle de cursor y manejo de redimensionado.
+  - Backend secundario / fallback **DXGI Desktop Duplication** (`IDXGIOutputDuplication`) con recuperación transparente de `DXGI_ERROR_ACCESS_LOST`, lectura de `dirty rects` sobre buffers pre-asignados y crop por ventana.
+  - Procesamiento 100 % GPU mediante `ID3D11VideoProcessor` (escalado, Rec.709, **Stretched Fix 4:3 → 16:9** para FiveM PvP sin barras negras) + compute shader HLSL `cs_5_0` para **tone-mapping ACES Filmic HDR (`RGBA16F`) → SDR** en VRAM.
+  - Reloj monotónico exacto `QpcClock` (`QueryPerformanceCounter` → `Hns(i64)` sin drift) y enumerador nativo Win32 de monitores y ventanas (`WindowsTargetEnumerator`), más puertos hexagonales y adaptadores *Fake* para CI.
+- **Crate `mamba-encode` (Media Foundation Async MFT Hardware)**:
+  - Detección automática de encoders hardware disponibles (NVIDIA NVENC, AMD AMF, Intel QSV) vía `MFTEnumEx`.
+  - Ingesta directa Zero-Copy de `ID3D11Texture2D` vía `IMFDXGIDeviceManager` y `MFCreateDXGISurfaceBuffer`.
+  - Soporte H.264, HEVC (H.265) y AV1; modos CQP, VBR y CBR; tasas `30/60/90/120/144/240 FPS`; GOP/Keyframe interval configurable (default 2 s) y baja latencia sin B-frames.
+- **Crate `mamba-mux` (`#![forbid(unsafe_code)]`, fMP4 Crash-Safe)**:
+  - Escritor ISO-BMFF **Fragmented MP4 (`fMP4`)** en Rust puro (`ftyp` + `moov` + `moof`/`mdat` cada `<= 2 s` alineado a Keyframe IDR, escala `90_000 Hz`, soporte `avcC`/`hvcC`/`av1C` y normalización Annex-B/OBU).
+  - Escritura I/O desacoplada en hilo dedicado (`AsyncFmp4Muxer`) sobre canal acotado (`sync_channel`) con backpressure no bloqueante y `flush()` por fragmento.
+  - Inspector estructural `inspeccionar_fmp4` y verificador de recuperación tras truncado abrupto (`truncar_y_validar_fmp4`).
+- **Orquestación en `mamba-daemon` + Panel de Prueba en `mamba-ui`**:
+  - Nuevo comando IPC SSOT `capture.list_targets` + implementación real de `capture.start_recording` y `capture.stop_recording` (con indexado automático en SQLite WAL y atajo global `Alt+F9`).
+  - Panel de prueba M1 (`RecordingTestPanel`) en `mamba-ui` para listar monitores/ventanas/encoders HW, elegir WGC/DXGI, codec, FPS, Stretched 4:3→16:9, HDR→SDR y validar grabaciones `fMP4` reales.
+
+### Rendimiento (Fase M1)
+- Benchmark GPU real release 1080p60 (entrada 4:3 `1440x1080` → Stretched `1920x1080` @ 60 FPS en AMD Radeon 760M `AMDh264Encoder`): **0.17 % CPU**, **0 frames perdidos** (180/180 cuadros), 3 fragmentos `fMP4` alineados a IDR y recuperación 100 % válida tras corte abrupto.
 
 ### Nuevo (Fase M0)
 - **Cargo Workspace y DAG Acíclico (`Cargo.toml`)**: Configurado workspace Rust (`edition = "2024"`, MSRV `1.85+`) con perfil `release` optimizado (`lto = "fat"`, `codegen-units = 1`, `strip = true`, `opt-level = "s"`) y lints estrictos (`unwrap_used`, `expect_used`, `panic`, `dbg_macro`, `todo`, `unimplemented` en `deny`, `missing_docs` en `warn`).

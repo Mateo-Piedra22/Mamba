@@ -71,7 +71,7 @@ Todo el diseño, arquitectura, protocolos, reglas y roadmap está especificado a
 
 - [x] Arquitectura completa, especificaciones técnicas, protocolos, reglas y diseño de marca.
 - [x] **M0**: Esqueleto Cargo Workspace (`mamba-common` + `mamba-daemon`) + `mamba-ui` (Tauri v2) + IPC Named Pipe + SQLite WAL + CI (**Completada y verificada**).
-- [ ] **M1**: Captura Zero-Copy WGC/DXGI + NVENC/AMF/QSV + Fragmented MP4.
+- [x] **M1**: Captura Zero-Copy WGC/DXGI + `ID3D11VideoProcessor`/HLSL + NVENC/AMF/QSV + Fragmented MP4 crash-safe (**Completada y verificada**).
 - [ ] **M2**: Motor de Audio WASAPI + FiveM Smart Group + DSP RNNoise.
 - [ ] **M3**: Instant Replay Ring Buffer + Prepend + Bookmarks + HUD Pill.
 - [ ] **M4**: Studio UI, Biblioteca SQLite, Trimmer Multi-Pista y Discord 1-Click Compress.

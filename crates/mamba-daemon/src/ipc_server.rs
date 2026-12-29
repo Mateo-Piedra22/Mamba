@@ -1,8 +1,8 @@
 //! Despachador de comandos IPC (`mamba-ui` → `mamba-daemon`).
 //!
 //! Centraliza el estado operativo compartido detrás de un único `DaemonContext`
-//! que administra la FSM, la configuración `config.toml`, la base SQLite WAL
-//! y la telemetría real del proceso.
+//! que administra la FSM, la configuración `config.toml`, la base SQLite WAL,
+//! la sesión de grabación GPU Zero-Copy y la telemetría real del proceso.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -12,15 +12,19 @@ use mamba_common::config::MambaConfig;
 use mamba_common::constants::IPC_PROTOCOL_VERSION;
 use mamba_common::error::MambaError;
 use mamba_common::ipc::{
-    DaemonStatus, IpcMethod, IpcRequest, IpcResponse, ListClipsResult, PingResult,
-    SetFivemModeParams, ToggleReplayParams, ToggleReplayResult, TrayState,
+    DaemonMode, DaemonStatus, IpcMethod, IpcRequest, IpcResponse, ListClipsResult, PingResult,
+    SetFivemModeParams, StartRecordingParams, StartRecordingResult, StopRecordingResult,
+    ToggleReplayParams, ToggleReplayResult, TrayState,
 };
 use mamba_common::types::{Milliseconds, Pid};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::db::Database;
-use crate::db::repositories::ClipRepository;
+use crate::db::repositories::{ClipRepository, NuevoClip};
+use crate::pipeline::{
+    ActiveRecordingSession, detectar_etiqueta_encoder_principal, listar_objetivos_y_encoders,
+};
 use crate::state::DaemonStateMachine;
 use crate::sys::metrics::ProcessMetricsSampler;
 use crate::sys::tray::TrayController;
@@ -32,6 +36,9 @@ struct EstadoInterno {
     db: Database,
     metrics: ProcessMetricsSampler,
     tray: Option<TrayController>,
+    recording: Option<ActiveRecordingSession>,
+    detected_encoder: String,
+    last_dropped_frames: u64,
 }
 
 /// Contexto compartido de control del daemon.
@@ -57,6 +64,7 @@ impl DaemonContext {
         vu_shm_name: String,
     ) -> Self {
         let fsm = DaemonStateMachine::nuevo(config.replay.enabled_on_startup);
+        let detected_encoder = detectar_etiqueta_encoder_principal();
         Self {
             interno: Arc::new(Mutex::new(EstadoInterno {
                 fsm,
@@ -64,6 +72,9 @@ impl DaemonContext {
                 db,
                 metrics: ProcessMetricsSampler::nuevo(),
                 tray: None,
+                recording: None,
+                detected_encoder,
+                last_dropped_frames: 0,
             })),
             started_at: Instant::now(),
             config_path,
@@ -112,6 +123,23 @@ impl DaemonContext {
         }
     }
 
+    /// Inicia o detiene una grabación completa desde el hotkey global `Alt+F9`.
+    pub fn alternar_grabacion_local(&self) {
+        let grabando = self
+            .interno
+            .lock()
+            .map(|g| g.fsm.mode() == DaemonMode::Recording)
+            .unwrap_or(false);
+
+        if grabando {
+            if let Err(err) = self.detener_grabacion_interna() {
+                warn!(error = %err, "Error deteniendo grabación desde hotkey Alt+F9");
+            }
+        } else if let Err(err) = self.iniciar_grabacion_interna(&StartRecordingParams::default()) {
+            warn!(error = %err, "Error iniciando grabación desde hotkey Alt+F9");
+        }
+    }
+
     /// Despacha una solicitud IPC y devuelve una [`IpcResponse`] siempre bien formada.
     #[must_use]
     pub fn manejar_solicitud(&self, req: IpcRequest) -> IpcResponse {
@@ -141,15 +169,27 @@ impl DaemonContext {
                 let ram_mb = guard.metrics.ram_mb();
                 let cpu_pct = guard.metrics.cpu_pct();
                 let disk_free_gb = ProcessMetricsSampler::disco_libre_gb(&self.data_dir);
+                let active_game = guard.recording.as_ref().map(|r| r.info().game_name.clone());
+                let encoder = guard
+                    .recording
+                    .as_ref()
+                    .map(|r| r.info().encoder_name.clone())
+                    .unwrap_or_else(|| guard.detected_encoder.clone());
+                let dropped_frames = guard
+                    .recording
+                    .as_ref()
+                    .map(ActiveRecordingSession::dropped_frames)
+                    .unwrap_or(guard.last_dropped_frames);
+
                 let status = DaemonStatus {
                     mode: guard.fsm.mode(),
                     tray_state: guard.fsm.tray_state(),
-                    active_game: None,
-                    encoder: "Pendiente detección GPU (Fase M1)".to_owned(),
+                    active_game,
+                    encoder,
                     ram_mb,
                     cpu_pct,
                     gpu_enc_pct: 0.0,
-                    dropped_frames: 0,
+                    dropped_frames,
                     replay_fill_sec: 0,
                     disk_free_gb,
                     daemon_pid: Pid(std::process::id()),
@@ -158,6 +198,28 @@ impl DaemonContext {
                     uptime_ms,
                 };
                 serializar_valor(status)
+            }
+            IpcMethod::CaptureListTargets => {
+                let targets = listar_objetivos_y_encoders()?;
+                serializar_valor(targets)
+            }
+            IpcMethod::CaptureStartRecording => {
+                let params: StartRecordingParams = if req.params.is_null() {
+                    StartRecordingParams::default()
+                } else {
+                    serde_json::from_value(req.params.clone()).map_err(|e| {
+                        MambaError::Validacion {
+                            campo: "params".to_owned(),
+                            detalle: format!("parámetros inválidos para start_recording: {e}"),
+                        }
+                    })?
+                };
+                let res = self.iniciar_grabacion_interna(&params)?;
+                serializar_valor(res)
+            }
+            IpcMethod::CaptureStopRecording => {
+                let res = self.detener_grabacion_interna()?;
+                serializar_valor(res)
             }
             IpcMethod::CaptureToggleReplay => {
                 let params: ToggleReplayParams = serde_json::from_value(req.params.clone())
@@ -226,19 +288,104 @@ impl DaemonContext {
                 let puede_ahora = guard.fsm.puede_aplicar_actualizacion();
                 Ok(json!({ "scheduled": true, "can_apply_immediately": puede_ahora }))
             }
-            IpcMethod::CaptureStartRecording
-            | IpcMethod::CaptureStopRecording
-            | IpcMethod::CaptureSaveReplay
+            IpcMethod::CaptureSaveReplay
             | IpcMethod::CaptureAddBookmark
             | IpcMethod::CaptureScreenshot
             | IpcMethod::AudioSetChannel
             | IpcMethod::StudioExportClip => Err(MambaError::Validacion {
                 campo: req.method.as_str().to_owned(),
                 detalle:
-                    "comando reservado para fases posteriores (M1–M4); contrato IPC activo desde M0"
+                    "comando reservado para fases posteriores (M2–M4); contrato IPC activo desde M0"
                         .to_owned(),
             }),
         }
+    }
+
+    fn iniciar_grabacion_interna(
+        &self,
+        params: &StartRecordingParams,
+    ) -> Result<StartRecordingResult, MambaError> {
+        let config_snapshot = {
+            let guard = self.bloquear()?;
+            if !guard.fsm.puede_iniciar_grabacion() || guard.recording.is_some() {
+                return Err(MambaError::TransicionEstadoInvalida {
+                    desde: format!("{:?}", guard.fsm.mode()),
+                    hacia: "Recording".to_owned(),
+                });
+            }
+            guard.config.clone()
+        };
+
+        // Inicializamos GPU/WGC/Encoder fuera del mutex de control para no bloquear pings IPC
+        let session = ActiveRecordingSession::iniciar(&config_snapshot, &self.data_dir, params)?;
+        let info = session.info().clone();
+
+        let mut guard = self.bloquear()?;
+        if let Err(err) = guard.fsm.iniciar_grabacion() {
+            drop(guard);
+            let _ = session.detener();
+            return Err(err);
+        }
+        let tray_state = guard.fsm.tray_state();
+        if let Some(tray) = &guard.tray {
+            tray.actualizar_estado(tray_state);
+        }
+        guard.last_dropped_frames = 0;
+        guard.recording = Some(session);
+
+        Ok(StartRecordingResult {
+            session_id: info.session_id,
+            file_path: info.file_path.to_string_lossy().into_owned(),
+            backend: info.backend,
+            encoder: info.encoder_name,
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+        })
+    }
+
+    fn detener_grabacion_interna(&self) -> Result<StopRecordingResult, MambaError> {
+        let session = {
+            let mut guard = self.bloquear()?;
+            guard.fsm.comenzar_finalizacion()?;
+            guard.recording.take().ok_or_else(|| MambaError::Captura {
+                detalle: "no hay una sesión de grabación activa para detener".to_owned(),
+            })?
+        };
+
+        // Drenado del encoder hardware y cierre del hilo fMP4 fuera del mutex de control
+        let stop_res = session.detener();
+
+        let mut guard = self.bloquear()?;
+        let _ = guard.fsm.completar_finalizacion();
+        let tray_state = guard.fsm.tray_state();
+        if let Some(tray) = &guard.tray {
+            tray.actualizar_estado(tray_state);
+        }
+
+        let finished = stop_res?;
+        guard.last_dropped_frames = finished.stats.dropped_frames;
+
+        let file_path_str = finished.info.file_path.to_string_lossy().into_owned();
+        let repo = ClipRepository::new(guard.db.conexion());
+        let clip_id = repo.insertar(&NuevoClip {
+            profile_id: finished.info.profile_id,
+            game_name: &finished.info.game_name,
+            file_path: &file_path_str,
+            capture_kind: "recording",
+            duration_ms: finished.stats.duration_ms,
+            size_bytes: finished.stats.bytes_written,
+        })?;
+
+        Ok(StopRecordingResult {
+            clip_id,
+            file_path: file_path_str,
+            duration_ms: finished.stats.duration_ms,
+            bytes: finished.stats.bytes_written,
+            frames_encoded: finished.stats.frames_encoded,
+            dropped_frames: finished.stats.dropped_frames,
+            fragments_written: finished.stats.fragments_written,
+        })
     }
 
     fn bloquear(&self) -> Result<std::sync::MutexGuard<'_, EstadoInterno>, MambaError> {

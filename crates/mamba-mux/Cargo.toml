@@ -1,0 +1,15 @@
+[package]
+name = "mamba-mux"
+description = "Escritor nativo Fragmented MP4 (fMP4) crash-safe en Rust puro (#![forbid(unsafe_code)]) con I/O desacoplado y aritmética temporal Hns exacta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mamba-common.workspace = true
+tracing.workspace = true

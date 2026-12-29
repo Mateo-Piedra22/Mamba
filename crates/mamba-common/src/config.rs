@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::constants::CONFIG_SCHEMA_VERSION;
 use crate::error::MambaError;
 use crate::ipc::FivemAudioMode;
+use crate::media::{DEFAULT_GOP_SECS, es_fps_soportado};
 use crate::types::BitrateKbps;
 
 /// Codec de video preferido para la codificación por hardware.
@@ -76,6 +77,9 @@ pub struct VideoConfig {
     pub cqp_level: u8,
     /// Bitrate objetivo en kbps (usado en VBR/CBR y estimaciones).
     pub bitrate_kbps: BitrateKbps,
+    /// Intervalo de Keyframe IDR / GOP en segundos (por defecto 2 s, alineado a fMP4).
+    #[serde(default = "default_gop_secs")]
+    pub gop_secs: u32,
     /// Estira automáticamente resoluciones 4:3 de FiveM PvP a 16:9 en GPU.
     pub stretch_4_3_to_16_9: bool,
     /// Aplica tone-mapping HDR→SDR automático en GPU.
@@ -94,11 +98,16 @@ impl Default for VideoConfig {
             rate_control: RateControlMode::Cqp,
             cqp_level: 20,
             bitrate_kbps: BitrateKbps(20_000),
+            gop_secs: DEFAULT_GOP_SECS,
             stretch_4_3_to_16_9: false,
             hdr_to_sdr: true,
             capture_cursor: true,
         }
     }
+}
+
+const fn default_gop_secs() -> u32 {
+    DEFAULT_GOP_SECS
 }
 
 /// Configuración del motor de Instant Replay.
@@ -285,6 +294,21 @@ impl MambaConfig {
             return Err(MambaError::Validacion {
                 campo: "video".to_owned(),
                 detalle: "resolución y FPS deben ser mayores a 0".to_owned(),
+            });
+        }
+        if !es_fps_soportado(self.video.fps) {
+            return Err(MambaError::Validacion {
+                campo: "video.fps".to_owned(),
+                detalle: format!(
+                    "FPS {} no soportado; usar 30, 60, 90, 120, 144 o 240",
+                    self.video.fps
+                ),
+            });
+        }
+        if !(1..=10).contains(&self.video.gop_secs) {
+            return Err(MambaError::Validacion {
+                campo: "video.gop_secs".to_owned(),
+                detalle: "el intervalo GOP debe estar entre 1 y 10 segundos".to_owned(),
             });
         }
         if !(15..=900).contains(&self.replay.duration_secs) {

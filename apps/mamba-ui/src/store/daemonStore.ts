@@ -5,7 +5,13 @@
  * las respuestas oficiales recibidas por IPC desde `mamba-daemon`.
  */
 
-import type { DaemonStatus, PingResult } from "../lib/ipc";
+import type {
+  DaemonStatus,
+  ListCaptureTargetsResult,
+  PingResult,
+  StartRecordingResult,
+  StopRecordingResult,
+} from "../lib/ipc";
 
 /** Estado de conexión entre `mamba-ui` y `mamba-daemon`. */
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
@@ -22,6 +28,9 @@ export interface DaemonMirrorSnapshot {
   connection: ConnectionStatus;
   status: DaemonStatus | null;
   lastPing: PingDiagnostic | null;
+  targets: ListCaptureTargetsResult | null;
+  activeRecording: StartRecordingResult | null;
+  lastClip: StopRecordingResult | null;
   lastError: string | null;
   isBusy: boolean;
 }
@@ -30,6 +39,9 @@ const INITIAL_SNAPSHOT: DaemonMirrorSnapshot = {
   connection: "connecting",
   status: null,
   lastPing: null,
+  targets: null,
+  activeRecording: null,
+  lastClip: null,
   lastError: null,
   isBusy: false,
 };
@@ -57,6 +69,7 @@ class DaemonMirrorStore {
     this.update({
       connection: "connected",
       status,
+      activeRecording: status.mode === "recording" ? this.snapshot.activeRecording : null,
       lastError: null,
     });
   }
@@ -69,9 +82,37 @@ class DaemonMirrorStore {
     });
   }
 
+  applyTargets(targets: ListCaptureTargetsResult): void {
+    this.update({
+      targets,
+      lastError: null,
+    });
+  }
+
+  applyRecordingStarted(started: StartRecordingResult): void {
+    this.update({
+      activeRecording: started,
+      lastError: null,
+    });
+  }
+
+  applyRecordingStopped(clip: StopRecordingResult): void {
+    this.update({
+      activeRecording: null,
+      lastClip: clip,
+      lastError: null,
+    });
+  }
+
   applyError(mensaje: string): void {
     this.update({
       connection: "disconnected",
+      lastError: mensaje,
+    });
+  }
+
+  applyActionError(mensaje: string): void {
+    this.update({
       lastError: mensaje,
     });
   }

@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod named_pipe;
 pub mod sid;
 pub mod single_instance;
+pub mod thread_prio;
 pub mod tray;
 pub mod vu_shm;
 

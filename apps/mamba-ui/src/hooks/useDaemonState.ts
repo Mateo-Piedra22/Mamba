@@ -6,7 +6,11 @@ import { useCallback, useEffect, useSyncExternalStore } from "react";
 import {
   invocarDaemon,
   type DaemonStatus,
+  type ListCaptureTargetsResult,
   type PingResult,
+  type StartRecordingParams,
+  type StartRecordingResult,
+  type StopRecordingResult,
   type ToggleReplayResult,
 } from "../lib/ipc";
 import { daemonStore, type DaemonMirrorSnapshot } from "../store/daemonStore";
@@ -18,6 +22,9 @@ export interface UseDaemonStateResult extends DaemonMirrorSnapshot {
   refrescarEstado: () => Promise<void>;
   probarPing: () => Promise<void>;
   alternarReplay: () => Promise<void>;
+  cargarObjetivos: () => Promise<void>;
+  iniciarGrabacion: (params: StartRecordingParams) => Promise<void>;
+  detenerGrabacion: () => Promise<void>;
 }
 
 /**
@@ -35,6 +42,20 @@ export function useDaemonState(autoPoll = true): UseDaemonStateResult {
       const mensaje =
         err instanceof Error ? err.message : "No se pudo conectar con mamba-daemon";
       daemonStore.applyError(mensaje);
+    }
+  }, []);
+
+  const cargarObjetivos = useCallback(async () => {
+    daemonStore.setBusy(true);
+    try {
+      const targets = await invocarDaemon<ListCaptureTargetsResult>("capture.list_targets");
+      daemonStore.applyTargets(targets);
+    } catch (err) {
+      const mensaje =
+        err instanceof Error ? err.message : "No se pudieron listar monitores ni ventanas";
+      daemonStore.applyActionError(mensaje);
+    } finally {
+      daemonStore.setBusy(false);
     }
   }, []);
 
@@ -70,7 +91,43 @@ export function useDaemonState(autoPoll = true): UseDaemonStateResult {
     } catch (err) {
       const mensaje =
         err instanceof Error ? err.message : "No se pudo alternar el estado de Instant Replay";
-      daemonStore.applyError(mensaje);
+      daemonStore.applyActionError(mensaje);
+    } finally {
+      daemonStore.setBusy(false);
+    }
+  }, [refrescarEstado]);
+
+  const iniciarGrabacion = useCallback(
+    async (params: StartRecordingParams) => {
+      daemonStore.setBusy(true);
+      try {
+        const started = await invocarDaemon<StartRecordingResult>(
+          "capture.start_recording",
+          params as Record<string, unknown>,
+        );
+        daemonStore.applyRecordingStarted(started);
+        await refrescarEstado();
+      } catch (err) {
+        const mensaje =
+          err instanceof Error ? err.message : "No se pudo iniciar la grabación GPU";
+        daemonStore.applyActionError(mensaje);
+      } finally {
+        daemonStore.setBusy(false);
+      }
+    },
+    [refrescarEstado],
+  );
+
+  const detenerGrabacion = useCallback(async () => {
+    daemonStore.setBusy(true);
+    try {
+      const clip = await invocarDaemon<StopRecordingResult>("capture.stop_recording");
+      daemonStore.applyRecordingStopped(clip);
+      await refrescarEstado();
+    } catch (err) {
+      const mensaje =
+        err instanceof Error ? err.message : "No se pudo detener y finalizar la grabación fMP4";
+      daemonStore.applyActionError(mensaje);
     } finally {
       daemonStore.setBusy(false);
     }
@@ -81,6 +138,7 @@ export function useDaemonState(autoPoll = true): UseDaemonStateResult {
       return undefined;
     }
     void refrescarEstado();
+    void cargarObjetivos();
     const timer = window.setInterval(() => {
       void refrescarEstado();
     }, POLL_INTERVAL_MS);
@@ -88,12 +146,15 @@ export function useDaemonState(autoPoll = true): UseDaemonStateResult {
     return () => {
       window.clearInterval(timer);
     };
-  }, [autoPoll, refrescarEstado]);
+  }, [autoPoll, cargarObjetivos, refrescarEstado]);
 
   return {
     ...snapshot,
     refrescarEstado,
     probarPing,
     alternarReplay,
+    cargarObjetivos,
+    iniciarGrabacion,
+    detenerGrabacion,
   };
 }

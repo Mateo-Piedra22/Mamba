@@ -157,7 +157,7 @@ fn manejar_accion_tray(ctx: &DaemonContext, accion: TrayAction) {
                 info!("Hotkey F8 recibido (Guardar Instant Replay — motor activo en Fase M3)");
             }
             HotkeyId::ToggleRecording => {
-                info!("Hotkey Alt+F9 recibido (Grabación — motor activo en Fase M1)");
+                ctx.alternar_grabacion_local();
             }
             HotkeyId::AddBookmark => {
                 info!("Hotkey F7 recibido (Marcador — motor activo en Fase M3)");

@@ -8,8 +8,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::VideoCodec;
 use crate::constants::{IPC_MAX_FRAME_BYTES, IPC_PIPE_PREFIX, IPC_PROTOCOL_VERSION, VU_SHM_PREFIX};
 use crate::error::MambaError;
+use crate::media::{CaptureBackendKind, CaptureTarget, EncoderInfo};
 use crate::types::{Milliseconds, Pid};
 
 /// Todos los comandos IPC soportados desde `mamba-ui` hacia `mamba-daemon`.
@@ -21,6 +23,9 @@ pub enum IpcMethod {
     /// Consulta completa del estado vivo del daemon y telemetría local.
     #[serde(rename = "daemon.status")]
     DaemonStatus,
+    /// Lista monitores, ventanas capturables y encoders hardware disponibles.
+    #[serde(rename = "capture.list_targets")]
+    CaptureListTargets,
     /// Inicia una sesión de grabación completa.
     #[serde(rename = "capture.start_recording")]
     CaptureStartRecording,
@@ -70,6 +75,7 @@ impl IpcMethod {
     pub const ALL_NAMES: &'static [&'static str] = &[
         "daemon.ping",
         "daemon.status",
+        "capture.list_targets",
         "capture.start_recording",
         "capture.stop_recording",
         "capture.save_replay",
@@ -92,6 +98,7 @@ impl IpcMethod {
         match self {
             Self::DaemonPing => "daemon.ping",
             Self::DaemonStatus => "daemon.status",
+            Self::CaptureListTargets => "capture.list_targets",
             Self::CaptureStartRecording => "capture.start_recording",
             Self::CaptureStopRecording => "capture.stop_recording",
             Self::CaptureSaveReplay => "capture.save_replay",
@@ -304,6 +311,90 @@ pub struct DaemonStatus {
     pub vu_shm_name: String,
     /// Tiempo de actividad del daemon en milisegundos.
     pub uptime_ms: Milliseconds,
+}
+
+/// Parámetros del comando `capture.start_recording`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRecordingParams {
+    /// Perfil de juego opcional asociado en SQLite.
+    #[serde(default)]
+    pub profile_id: Option<i64>,
+    /// Antepone el buffer de Instant Replay al iniciar la grabación (Fase M3).
+    #[serde(default)]
+    pub prepend_replay: bool,
+    /// Identificador del monitor o ventana obtenido con `capture.list_targets`.
+    #[serde(default)]
+    pub target_id: Option<String>,
+    /// Etiqueta descriptiva del juego o ventana capturada.
+    #[serde(default)]
+    pub game_name: Option<String>,
+    /// Override opcional del backend de captura (`wgc` o `dxgi_desktop_duplication`).
+    #[serde(default)]
+    pub backend: Option<CaptureBackendKind>,
+    /// Override opcional del modo Stretched Fix 4:3 → 16:9 (FiveM PvP).
+    #[serde(default)]
+    pub stretch_4_3_to_16_9: Option<bool>,
+    /// Override opcional del tone-mapping automático HDR → SDR.
+    #[serde(default)]
+    pub hdr_to_sdr: Option<bool>,
+    /// Override opcional para incluir o ocultar el cursor.
+    #[serde(default)]
+    pub capture_cursor: Option<bool>,
+    /// Override opcional del codec hardware (`h264`, `hevc`, `av1`).
+    #[serde(default)]
+    pub codec: Option<VideoCodec>,
+    /// Override opcional de cuadros por segundo (`30..=240`).
+    #[serde(default)]
+    pub fps: Option<u32>,
+}
+
+/// Respuesta del comando `capture.start_recording`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRecordingResult {
+    /// Identificador único de la sesión de grabación activa.
+    pub session_id: String,
+    /// Ruta absoluta en disco del archivo `.mp4` (fMP4 crash-safe).
+    pub file_path: String,
+    /// Backend de captura seleccionado para la sesión.
+    pub backend: CaptureBackendKind,
+    /// Nombre del encoder hardware activo.
+    pub encoder: String,
+    /// Ancho de salida codificado en píxeles.
+    pub width: u32,
+    /// Alto de salida codificado en píxeles.
+    pub height: u32,
+    /// Cuadros por segundo objetivo.
+    pub fps: u32,
+}
+
+/// Respuesta del comando `capture.stop_recording`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRecordingResult {
+    /// Identificador del clip indexado en SQLite.
+    pub clip_id: i64,
+    /// Ruta absoluta del archivo `.mp4` finalizado.
+    pub file_path: String,
+    /// Duración total exacta en milisegundos.
+    pub duration_ms: Milliseconds,
+    /// Tamaño final en bytes del archivo `fMP4`.
+    pub bytes: u64,
+    /// Total de cuadros codificados y escritos.
+    pub frames_encoded: u64,
+    /// Total de cuadros perdidos durante la sesión.
+    pub dropped_frames: u64,
+    /// Cantidad de fragmentos `moof`+`mdat` volcados de forma crash-safe.
+    pub fragments_written: u64,
+}
+
+/// Respuesta del comando `capture.list_targets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListCaptureTargetsResult {
+    /// Monitores físicos disponibles para captura.
+    pub monitors: Vec<CaptureTarget>,
+    /// Ventanas visibles disponibles para captura (incluyendo FiveM/juegos).
+    pub windows: Vec<CaptureTarget>,
+    /// Encoders hardware detectados en el sistema (NVENC / AMF / QSV).
+    pub encoders: Vec<EncoderInfo>,
 }
 
 /// Parámetros del comando `capture.toggle_replay`.

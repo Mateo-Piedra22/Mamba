@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { ActionButton, Badge, Kbd, Panel, StatusDot, type SemanticTone } from "./components/Primitives";
+import { RecordingTestPanel } from "./components/RecordingTestPanel";
 import { useDaemonState } from "./hooks/useDaemonState";
 import { calcularBitrateDiscord, estimarImpacto } from "./lib/costos";
 import type { DaemonMode, TrayState } from "./lib/ipc";
@@ -7,7 +8,7 @@ import type { DaemonMode, TrayState } from "./lib/ipc";
 type NavSection = "captura" | "audio" | "clips" | "ajustes" | "novedades";
 
 const NAV_ITEMS: ReadonlyArray<{ id: NavSection; label: string; fase: string }> = [
-  { id: "captura", label: "Captura", fase: "M0" },
+  { id: "captura", label: "Captura", fase: "M1" },
   { id: "clips", label: "Clips", fase: "M4" },
   { id: "audio", label: "Audio", fase: "M2" },
   { id: "ajustes", label: "Ajustes", fase: "M4" },
@@ -49,10 +50,11 @@ function formatearUptime(uptimeMs: number): string {
 }
 
 /**
- * Shell inicial de Mamba Studio (Fase M0 — Estética "Obsidian & Venom").
+ * Shell de Mamba Studio (Fase M1 — Estética "Obsidian & Venom").
  *
  * Proyecta en tiempo real el estado del proceso nativo `mamba-daemon.exe`
- * vía Named Pipe y finaliza completamente al cerrar la ventana (0 MB WebView2).
+ * vía Named Pipe, controla el pipeline Zero-Copy GPU y finaliza completamente
+ * al cerrar la ventana (0 MB WebView2).
  */
 export function App({ autoPoll = true }: { autoPoll?: boolean }) {
   const [seccionActiva, setSeccionActiva] = useState<NavSection>("captura");
@@ -60,11 +62,17 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
     connection,
     status,
     lastPing,
+    targets,
+    activeRecording,
+    lastClip,
     lastError,
     isBusy,
     probarPing,
     refrescarEstado,
     alternarReplay,
+    cargarObjetivos,
+    iniciarGrabacion,
+    detenerGrabacion,
   } = useDaemonState(autoPoll);
 
   const impactoBase = useMemo(() => estimarImpacto(20_000, 512, 120, 50), []);
@@ -72,6 +80,7 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
 
   const trayInfo = descripcionTray(status?.tray_state);
   const conectado = connection === "connected";
+  const grabando = status?.mode === "recording";
 
   return (
     <div className="flex h-full min-h-screen flex-col bg-canvas text-text-primary">
@@ -84,9 +93,9 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
           <span className="font-display text-sm font-bold tracking-wider text-text-primary">
             MAMBA STUDIO
           </span>
-          <Badge tone={conectado ? "venom" : "warn"}>
+          <Badge tone={grabando ? "rec" : conectado ? "venom" : "warn"}>
             <StatusDot
-              tone={conectado ? "venom" : "warn"}
+              tone={grabando ? "rec" : conectado ? "venom" : "warn"}
               label={conectado ? "Daemon conectado" : "Daemon desconectado"}
             />
             {conectado
@@ -99,11 +108,11 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
 
         <div className="flex items-center gap-2">
           <Badge tone={trayInfo.tono}>{trayInfo.texto}</Badge>
-          <Badge tone="info">Fase M0</Badge>
+          <Badge tone="info">Fase M1</Badge>
         </div>
       </header>
 
-      {/* Cuerpo principal: barra lateral compacta + área de diagnóstico y control */}
+      {/* Cuerpo principal: barra lateral compacta + área de diagnóstico y captura */}
       <div className="flex min-h-0 flex-1">
         <nav
           aria-label="Navegación principal de Mamba Studio"
@@ -146,11 +155,11 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="font-display text-xl font-bold text-text-primary">
-                  Panel de Fundación y Enlace IPC
+                  Captura Zero-Copy GPU y Enlace IPC
                 </h1>
                 <p className="text-sm text-text-secondary">
-                  Comunicación directa por Named Pipe con <code className="text-venom">mamba-daemon.exe</code>{" "}
-                  y proyección en tiempo real de telemetría local.
+                  Pipeline nativo D3D11 + Media Foundation Async MFT + fMP4 crash-safe en{" "}
+                  <code className="text-venom">mamba-daemon.exe</code>.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -165,7 +174,7 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
                 </ActionButton>
                 <ActionButton
                   variant="secondary"
-                  disabled={isBusy || !conectado}
+                  disabled={isBusy || !conectado || grabando}
                   onClick={() => {
                     void alternarReplay();
                   }}
@@ -193,6 +202,20 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
                 </ActionButton>
               </div>
             ) : null}
+
+            {/* Panel de prueba M1 para grabar video real Zero-Copy GPU */}
+            <RecordingTestPanel
+              connected={conectado}
+              isRecording={grabando}
+              isBusy={isBusy}
+              detectedEncoder={status?.encoder}
+              targets={targets}
+              activeRecording={activeRecording}
+              lastClip={lastClip}
+              onRefreshTargets={cargarObjetivos}
+              onStartRecording={iniciarGrabacion}
+              onStopRecording={detenerGrabacion}
+            />
 
             {/* Métricas en vivo del daemon */}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -340,8 +363,11 @@ export function App({ autoPoll = true }: { autoPoll?: boolean }) {
       {/* Footer de telemetría real */}
       <footer className="mamba-border-subtle mamba-tabular flex h-8 shrink-0 items-center justify-between border-t bg-surface px-4 text-xs text-text-secondary">
         <span>
-          Daemon: {status ? `${status.ram_mb.toFixed(2)} MB RAM · CPU ${status.cpu_pct.toFixed(2)} %` : "Desconectado"} ·
-          Frames perdidos: {status ? status.dropped_frames : 0}
+          Daemon:{" "}
+          {status
+            ? `${status.ram_mb.toFixed(2)} MB RAM · CPU ${status.cpu_pct.toFixed(2)} %`
+            : "Desconectado"}{" "}
+          · Frames perdidos: {status ? status.dropped_frames : 0}
         </span>
         <span>Mamba v0.1.0 · 100 % Local</span>
       </footer>
