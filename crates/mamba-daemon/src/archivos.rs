@@ -40,10 +40,7 @@ pub fn nombre_unico(
     extension: &str,
 ) -> Result<PathBuf, MambaError> {
     for _ in 0..64 {
-        let candidato = dir.join(format!(
-            "{prefijo}_{juego}_{}.{extension}",
-            sufijo_unico()
-        ));
+        let candidato = dir.join(format!("{prefijo}_{juego}_{}.{extension}", sufijo_unico()));
         if !candidato.exists() {
             return Ok(candidato);
         }
@@ -294,10 +291,13 @@ mod tests {
         assert!(escribir_atomico(&a, b"contenido-a")?.exists());
         // Escritura atómica al mismo destino falla sin tocar el archivo previo
         assert!(escribir_atomico(&a, b"otro").is_err());
-        assert_eq!(std::fs::read(&a).map_err(|source| MambaError::Io {
-            contexto: "leer a".to_owned(),
-            source,
-        })?, b"contenido-a");
+        assert_eq!(
+            std::fs::read(&a).map_err(|source| MambaError::Io {
+                contexto: "leer a".to_owned(),
+                source,
+            })?,
+            b"contenido-a"
+        );
         let part = dir.join("origen.mamba.part");
         std::fs::write(&part, b"clip").map_err(|source| MambaError::Io {
             contexto: "crear part".to_owned(),
@@ -305,10 +305,13 @@ mod tests {
         })?;
         let publicado = publicar_sin_sobrescribir(&part, &a)?;
         assert_ne!(publicado, a);
-        assert_eq!(std::fs::read(&publicado).map_err(|source| MambaError::Io {
-            contexto: "leer publicado".to_owned(),
-            source,
-        })?, b"clip");
+        assert_eq!(
+            std::fs::read(&publicado).map_err(|source| MambaError::Io {
+                contexto: "leer publicado".to_owned(),
+                source,
+            })?,
+            b"clip"
+        );
         assert!(!part.exists());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -328,7 +331,10 @@ mod tests {
         })?;
         assert!(leer_clip_acotado(&path, 64).is_err());
         assert_eq!(leer_clip_acotado(&path, 128)?.len(), 128);
-        assert_eq!(escapar_xml("a<b>&\"'\x00\n"), "a&lt;b&gt;&amp;&quot;&apos;\n");
+        assert_eq!(
+            escapar_xml("a<b>&\"'\x00\n"),
+            "a&lt;b&gt;&amp;&quot;&apos;\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

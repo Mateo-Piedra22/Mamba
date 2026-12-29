@@ -711,7 +711,9 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(err) => {
-                    return Err(format!("cliente #{id} no pudo conectar al Named Pipe: {err}"));
+                    return Err(format!(
+                        "cliente #{id} no pudo conectar al Named Pipe: {err}"
+                    ));
                 }
             }
         }

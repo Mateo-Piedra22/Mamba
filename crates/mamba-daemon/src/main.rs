@@ -386,6 +386,7 @@ fn run() -> Result<()> {
     }
     pipe_server.detener();
     ctx.marcar_ipc_ok(false);
+    ctx.cerrar_base_de_datos();
     info!("mamba-daemon finalizado limpiamente");
 
     if let Some(temp) = temp_headless {

@@ -577,6 +577,7 @@ impl DaemonContext {
                     codec: video_codec_str(codec),
                     thumbnail_path: None,
                     audio_tracks_count: active_tracks,
+                    parent_clip_id: None,
                 })?)
             };
 
@@ -1877,6 +1878,7 @@ impl DaemonContext {
                 codec: video_codec_str(config_snap.video.codec),
                 thumbnail_path: None,
                 audio_tracks_count: config_snap.audio.active_tracks,
+                parent_clip_id: None,
             })?;
 
             let mut bookmarks_attached = 0u32;
@@ -2233,6 +2235,7 @@ impl DaemonContext {
                 codec: video_codec_str(guard.config.video.codec),
                 thumbnail_path: None,
                 audio_tracks_count: guard.config.audio.active_tracks,
+                parent_clip_id: None,
             })?;
             for bm in &pending_bookmarks {
                 BookmarkRepository::new(db.conexion()).agregar(
@@ -2559,6 +2562,7 @@ impl DaemonContext {
                     codec: &existing.codec,
                     thumbnail_path: thumb_dst.as_deref(),
                     audio_tracks_count: existing.audio_tracks_count,
+                    parent_clip_id: Some(existing.id),
                 })?;
                 let mut dup =
                     repo.obtener_por_id(new_id)?
@@ -2608,6 +2612,20 @@ impl DaemonContext {
         match self.interno.lock() {
             Ok(guard) => Ok(guard),
             Err(poison) => Ok(poison.into_inner()),
+        }
+    }
+
+    /// Ejecuta checkpoint `TRUNCATE` del WAL antes del apagado ordenado del daemon.
+    pub fn cerrar_base_de_datos(&self) {
+        match self.bloquear_db() {
+            Ok(db) => {
+                if let Err(err) = db.checkpoint_wal() {
+                    warn!(error = %err, "No se pudo hacer checkpoint final del WAL SQLite");
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "No se pudo acceder a SQLite para el checkpoint final");
+            }
         }
     }
 
