@@ -946,7 +946,8 @@ fn construir_svg_thumbnail(clip: &ClipMeta) -> String {
     let texto_secundario = token_color("--mamba-text-secondary");
 
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180" width="320" height="180">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180" width="320" height="180" data-placeholder="true" role="img" aria-label="Miniatura placeholder sin fotograma real">
+  <title>Miniatura placeholder · metadatos del clip (sin fotograma decodificado)</title>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="{bg_inicio}"/>
