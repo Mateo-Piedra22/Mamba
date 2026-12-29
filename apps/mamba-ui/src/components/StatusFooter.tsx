@@ -34,7 +34,9 @@ export function StatusFooter({ status, connected }: StatusFooterProps) {
           Encoder:{" "}
           <strong className="text-text-primary">
             {connected && status
-              ? `${status.encoder} (${status.gpu_enc_pct.toFixed(1)} %)`
+              ? status.gpu_enc_pct === null || status.gpu_enc_pct === undefined
+                ? status.encoder
+                : `${status.encoder} (${status.gpu_enc_pct.toFixed(1)} %)`
               : "Desconectado"}
           </strong>
         </span>
