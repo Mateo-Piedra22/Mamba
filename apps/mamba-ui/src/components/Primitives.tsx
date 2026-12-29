@@ -175,7 +175,7 @@ export function ToggleSwitch({
           disabled={disabled}
           aria-describedby={description ? descId : undefined}
           onChange={(e) => onChange(e.target.checked)}
-          className="visually-hidden"
+          className="sr-only"
         />
         <span
           aria-hidden="true"

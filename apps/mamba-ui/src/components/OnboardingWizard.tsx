@@ -1,13 +1,20 @@
-import { useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { ActionButton, Badge, Kbd, ModalDialog, ToggleSwitch } from "./Primitives";
 import { VuMeterCanvas } from "./VuMeterCanvas";
 import { estimarImpacto } from "../lib/costos";
-import type {
-  FivemAudioMode,
-  ListCaptureTargetsResult,
-  MambaConfig,
-  VideoCodec,
-  VuMeterSample,
+import {
+  invocarDaemon,
+  type AudioChannelConfig,
+  type AudioSessionInfo,
+  type FivemAudioMode,
+  type ListAudioSessionsResult,
+  type ListCaptureTargetsResult,
+  type MambaConfig,
+  type SetAudioChannelParams,
+  type SetAudioChannelResult,
+  type TestMonitorResult,
+  type VideoCodec,
+  type VuMeterSample,
 } from "../lib/ipc";
 
 interface OnboardingWizardProps {
@@ -50,6 +57,151 @@ export function OnboardingWizard({
   const [replayKey, setReplayKey] = useState<string>(config?.hotkeys.save_replay ?? "F8");
   const [recKey, setRecKey] = useState<string>(config?.hotkeys.toggle_recording ?? "Alt+F9");
   const [guardando, setGuardando] = useState<boolean>(false);
+  const [audioCanales, setAudioCanales] = useState<AudioChannelConfig[]>([]);
+  const [audioSesiones, setAudioSesiones] = useState<AudioSessionInfo[]>([]);
+  const [audioAvisos, setAudioAvisos] = useState<string[]>([]);
+  const [audioMsg, setAudioMsg] = useState<string | null>(null);
+  const [monitor, setMonitor] = useState<TestMonitorResult | null>(null);
+  const [monitorRestante, setMonitorRestante] = useState<number>(0);
+  const monitorTimer = useRef<number | null>(null);
+
+  const cargarAudio = useCallback(async () => {
+    try {
+      const res = await invocarDaemon<ListAudioSessionsResult>("audio.list_sessions");
+      setAudioCanales(res.channels);
+      setAudioSesiones(res.sessions);
+      setAudioAvisos(res.warnings);
+    } catch (err) {
+      setAudioMsg(err instanceof Error ? err.message : "No se pudo consultar el audio del sistema");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open && paso === 2) {
+      void cargarAudio();
+    }
+  }, [open, paso, cargarAudio]);
+
+  useEffect(() => {
+    return () => {
+      if (monitorTimer.current !== null) {
+        window.clearInterval(monitorTimer.current);
+      }
+    };
+  }, []);
+
+  const canalMic = audioCanales.find((c) => c.channel_id === "mic");
+
+  const actualizarCanal = useCallback(
+    async (canal: AudioChannelConfig, patch: Partial<SetAudioChannelParams>) => {
+      setAudioMsg(null);
+      try {
+        const params: SetAudioChannelParams = {
+          channel_id: canal.channel_id,
+          display_name: canal.display_name,
+          volume_db: canal.volume_db,
+          muted: canal.muted,
+          tracks: canal.tracks,
+          mode: canal.mode,
+          ...(canal.dsp ? { dsp: canal.dsp } : {}),
+          ...patch,
+        };
+        const res = await invocarDaemon<SetAudioChannelResult>(
+          "audio.set_channel",
+          params as unknown as Record<string, unknown>,
+        );
+        setAudioCanales((prev) =>
+          prev.map((c) => (c.channel_id === res.channel.channel_id ? res.channel : c)),
+        );
+      } catch (err) {
+        setAudioMsg(err instanceof Error ? err.message : "No se pudo aplicar el cambio de audio");
+      }
+    },
+    [],
+  );
+
+  const alternarTrack = (canal: AudioChannelConfig, track: number) => {
+    const actuales = new Set(canal.tracks);
+    if (actuales.has(track)) {
+      actuales.delete(track);
+    } else {
+      actuales.add(track);
+    }
+    if (actuales.size === 0) {
+      actuales.add(1);
+    }
+    const tracks = [...actuales].sort((a, b) => a - b);
+    void actualizarCanal(canal, { tracks });
+  };
+
+  const probarMicrofono = async () => {
+    setAudioMsg(null);
+    try {
+      if (monitor?.active) {
+        const res = await invocarDaemon<TestMonitorResult>("audio.test_monitor", {
+          enabled: false,
+        });
+        setMonitor(res);
+        setMonitorRestante(0);
+        if (monitorTimer.current !== null) {
+          window.clearInterval(monitorTimer.current);
+          monitorTimer.current = null;
+        }
+        setAudioMsg("Prueba de micrófono detenida.");
+        return;
+      }
+      const res = await invocarDaemon<TestMonitorResult>("audio.test_monitor", {
+        enabled: true,
+        duration_secs: 5,
+      });
+      setMonitor(res);
+      setMonitorRestante(res.remaining_secs);
+      if (res.active) {
+        setAudioMsg("Prueba activa: hablá y mirá cómo se mueve la barra VU del micrófono.");
+        if (monitorTimer.current !== null) {
+          window.clearInterval(monitorTimer.current);
+        }
+        monitorTimer.current = window.setInterval(() => {
+          setMonitorRestante((prev) => {
+            if (prev <= 1) {
+              if (monitorTimer.current !== null) {
+                window.clearInterval(monitorTimer.current);
+                monitorTimer.current = null;
+              }
+              setMonitor({ active: false, remaining_secs: 0, gain_reduction_db: 0 });
+              return 0;
+            }
+            return prev - 1;
+          });
+        }, 1000);
+      } else {
+        setAudioMsg("La prueba finalizó.");
+      }
+    } catch (err) {
+      setMonitor(null);
+      setMonitorRestante(0);
+      setAudioMsg(
+        err instanceof Error
+          ? err.message
+          : "No se pudo iniciar la prueba del micrófono (verificá que haya un micrófono conectado)",
+      );
+    }
+  };
+
+  const agregarCanalDesdeSesion = (sesion: AudioSessionInfo) => {
+    const base = sesion.exe_name.toLowerCase().replace(/\.exe$/i, "");
+    const id = base.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || `app-${sesion.pid}`;
+    const existente = audioCanales.find((c) => c.channel_id === id);
+    const nuevo: AudioChannelConfig = existente ?? {
+      channel_id: id,
+      display_name: sesion.display_name || sesion.exe_name,
+      volume_db: 0,
+      muted: false,
+      tracks: [1],
+      mode: "include_tree",
+    };
+    void actualizarCanal(nuevo, { mode: "include_tree" }).then(() => cargarAudio());
+  };
 
   const primaryMonitor = targets?.monitors.find((m) => m.is_primary) ?? targets?.monitors[0];
   const primaryEncoder = targets?.encoders[0];
@@ -209,22 +361,259 @@ export function OnboardingWizard({
       {paso === 2 ? (
         <div className="space-y-4">
           <div className="mamba-border-default rounded-xl border bg-elevated p-4">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-text-primary">
-                Prueba de Micrófono en Vivo (VU)
+                Micrófono y Prueba en Vivo (VU)
               </span>
-              <Badge tone={rnnoise ? "venom" : "neutral"}>
-                {rnnoise ? "RNNoise Activo" : "RNNoise Desactivado"}
+              <Badge tone={canalMic?.dsp?.rnnoise_enabled ?? rnnoise ? "venom" : "neutral"}>
+                {(canalMic?.dsp?.rnnoise_enabled ?? rnnoise) ? "RNNoise Activo" : "RNNoise Desactivado"}
               </Badge>
             </div>
+            <div className="mb-3">
+              <label
+                htmlFor="onb-mic-dispositivo"
+                className="mb-1 block text-[11px] font-medium text-text-secondary"
+              >
+                Micrófono de entrada
+              </label>
+              <select
+                id="onb-mic-dispositivo"
+                value="default"
+                onChange={() => undefined}
+                className="mamba-border-strong w-full rounded-lg border bg-interactive px-3 py-2 text-xs text-text-primary"
+              >
+                <option value="default">
+                  Micrófono predeterminado de Windows (comunicaciones)
+                </option>
+              </select>
+              <p className="mt-1 text-[11px] text-text-muted">
+                Mamba captura el micrófono predeterminado del sistema. Para cambiar de equipo,
+                elegilo en Configuración → Sistema → Sonido de Windows.
+              </p>
+            </div>
             <VuMeterCanvas channelId="mic" vuFramesRef={vuFramesRef} height={20} label="Micrófono" />
-            <div className="mt-3">
-              <ToggleSwitch
-                label="Supresión de ruido con IA (RNNoise)"
-                description="Elimina teclado mecánico, ventiladores y ruido ambiente en tiempo real"
-                checked={rnnoise}
-                onChange={setRnnoise}
-              />
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <ActionButton variant={monitor?.active ? "danger" : "primary"} onClick={() => void probarMicrofono()}>
+                {monitor?.active
+                  ? `Detener prueba (${monitorRestante} s)`
+                  : "Probar micrófono (5 s)"}
+              </ActionButton>
+              {audioMsg ? (
+                <span className="text-[11px] text-text-secondary" role="status">
+                  {audioMsg}
+                </span>
+              ) : null}
+            </div>
+
+            {canalMic ? (
+              <div className="mt-4 space-y-3 border-t border-[var(--mamba-border-subtle)] pt-3">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium text-text-primary">Silenciar micrófono</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={canalMic.muted}
+                    onClick={() => void actualizarCanal(canalMic, { muted: !canalMic.muted })}
+                    className={`mamba-transition cursor-pointer rounded-lg border px-3 py-1 text-[11px] font-semibold ${
+                      canalMic.muted
+                        ? "border-warn bg-warn-soft text-warn"
+                        : "mamba-border-default bg-surface text-text-secondary"
+                    }`}
+                  >
+                    {canalMic.muted ? "Silenciado" : "Activo"}
+                  </button>
+                </div>
+                <div>
+                  <label htmlFor="onb-mic-vol" className="mb-1 flex justify-between text-[11px] text-text-secondary">
+                    <span>Volumen del micrófono</span>
+                    <span className="mamba-tabular text-text-primary">
+                      {canalMic.volume_db >= 0 ? "+" : ""}
+                      {canalMic.volume_db.toFixed(1)} dB
+                    </span>
+                  </label>
+                  <input
+                    id="onb-mic-vol"
+                    type="range"
+                    min={-24}
+                    max={12}
+                    step={0.5}
+                    value={canalMic.volume_db}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setAudioCanales((prev) =>
+                        prev.map((c) => (c.channel_id === "mic" ? { ...c, volume_db: v } : c)),
+                      );
+                    }}
+                    onPointerUp={(e) => {
+                      const v = Number((e.target as HTMLInputElement).value);
+                      void actualizarCanal(canalMic, { volume_db: v });
+                    }}
+                    onKeyUp={(e) => {
+                      const v = Number((e.target as HTMLInputElement).value);
+                      void actualizarCanal(canalMic, { volume_db: v });
+                    }}
+                    className="mamba-slider w-full"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-secondary">
+                  <span>Pistas:</span>
+                  {[1, 2, 3, 4, 5, 6].map((track) => (
+                    <button
+                      key={track}
+                      type="button"
+                      aria-pressed={canalMic.tracks.includes(track)}
+                      onClick={() => alternarTrack(canalMic, track)}
+                      className={`mamba-tabular cursor-pointer rounded-md border px-2 py-0.5 font-semibold ${
+                        canalMic.tracks.includes(track)
+                          ? "mamba-border-venom bg-venom-soft text-venom"
+                          : "mamba-border-default bg-surface text-text-muted"
+                      }`}
+                    >
+                      T{track}
+                    </button>
+                  ))}
+                </div>
+                <ToggleSwitch
+                  label="Supresión de ruido con IA (RNNoise)"
+                  description="Elimina teclado mecánico, ventiladores y ruido ambiente en tiempo real"
+                  checked={canalMic.dsp?.rnnoise_enabled ?? rnnoise}
+                  onChange={(checked) => {
+                    setRnnoise(checked);
+                    const dsp = canalMic.dsp;
+                    if (dsp) {
+                      void actualizarCanal(canalMic, { dsp: { ...dsp, rnnoise_enabled: checked } });
+                    }
+                  }}
+                />
+              </div>
+            ) : null}
+          </div>
+
+          <div className="mamba-border-default space-y-3 rounded-xl border bg-elevated p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-fivem">
+                Canales del mezclador (volumen, mute y pistas)
+              </span>
+              <Badge tone="fivem">Multi-Proceso</Badge>
+            </div>
+            {audioAvisos.length > 0 ? (
+              <p className="text-[11px] text-text-muted">{audioAvisos[0]}</p>
+            ) : null}
+            {audioCanales.filter((c) => c.channel_id !== "mic").length === 0 ? (
+              <p className="text-[11px] text-text-muted">
+                No se detectaron canales adicionales todavía. Reproducí audio en una app y volvé a
+                abrir este paso.
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {audioCanales
+                  .filter((c) => c.channel_id !== "mic")
+                  .map((canal) => (
+                    <li
+                      key={canal.channel_id}
+                      className="mamba-border-subtle rounded-lg border bg-surface p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-text-primary">
+                          {canal.display_name}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            aria-pressed={canal.muted}
+                            onClick={() => void actualizarCanal(canal, { muted: !canal.muted })}
+                            className={`mamba-transition cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                              canal.muted
+                                ? "border-warn bg-warn-soft text-warn"
+                                : "mamba-border-default bg-elevated text-text-secondary"
+                            }`}
+                          >
+                            {canal.muted ? "Muteado" : "Mute"}
+                          </button>
+                          <div className="flex items-center gap-1">
+                            {[1, 2, 3, 4, 5, 6].map((track) => (
+                              <button
+                                key={track}
+                                type="button"
+                                aria-pressed={canal.tracks.includes(track)}
+                                onClick={() => alternarTrack(canal, track)}
+                                className={`mamba-tabular cursor-pointer rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  canal.tracks.includes(track)
+                                    ? "mamba-border-venom bg-venom-soft text-venom"
+                                    : "mamba-border-default bg-elevated text-text-muted"
+                                }`}
+                              >
+                                T{track}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="mt-2 flex items-center gap-2">
+                        <span className="mamba-tabular w-14 text-[11px] text-text-secondary">
+                          {canal.volume_db >= 0 ? "+" : ""}
+                          {canal.volume_db.toFixed(1)} dB
+                        </span>
+                        <input
+                          type="range"
+                          min={-24}
+                          max={12}
+                          step={0.5}
+                          aria-label={`Volumen de ${canal.display_name}`}
+                          value={canal.volume_db}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            setAudioCanales((prev) =>
+                              prev.map((c) =>
+                                c.channel_id === canal.channel_id ? { ...c, volume_db: v } : c,
+                              ),
+                            );
+                          }}
+                          onPointerUp={(e) => {
+                            const v = Number((e.target as HTMLInputElement).value);
+                            void actualizarCanal(canal, { volume_db: v });
+                          }}
+                          onKeyUp={(e) => {
+                            const v = Number((e.target as HTMLInputElement).value);
+                            void actualizarCanal(canal, { volume_db: v });
+                          }}
+                          className="mamba-slider flex-1"
+                        />
+                      </div>
+                    </li>
+                  ))}
+              </ul>
+            )}
+            <div className="border-t border-[var(--mamba-border-subtle)] pt-3">
+              <p className="mb-2 text-[11px] font-medium text-text-secondary">
+                Aplicaciones con audio detectadas
+              </p>
+              {audioSesiones.length === 0 ? (
+                <p className="text-[11px] text-text-muted">
+                  Sin sesiones de audio activas en este momento.
+                </p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {audioSesiones.slice(0, 8).map((sesion) => (
+                    <li
+                      key={`${sesion.pid}-${sesion.exe_name}`}
+                      className="flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="truncate text-text-secondary">
+                        {sesion.display_name || sesion.exe_name}
+                        {sesion.is_emitting_audio ? " · emitiendo" : ""}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => agregarCanalDesdeSesion(sesion)}
+                        className="mamba-border-venom mamba-transition shrink-0 cursor-pointer rounded-md border bg-venom-soft px-2 py-0.5 font-semibold text-venom"
+                      >
+                        Incluir en mezclador
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </div>
 

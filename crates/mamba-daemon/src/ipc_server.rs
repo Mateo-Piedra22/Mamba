@@ -10,10 +10,12 @@
 //! - El recuperador de grabaciones interrumpidas (`*.mamba.part`).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use mamba_audio::sys::loopback::{WasapiCaptureHandle, WasapiCaptureTarget};
+use mamba_audio::sys::sessions::AudioTopologySignals;
 use mamba_audio::{AudioEngine, VuSharedSink};
 use mamba_common::audio::EncodedAudioPacket;
 use mamba_common::config::{MambaConfig, ReplayStorageMode, VideoCodec};
@@ -28,9 +30,10 @@ use mamba_common::ipc::{
     RunPruneParams, SaveProfileAction, SaveProfileParams, SaveProfileResult, SaveReplayParams,
     SaveReplayResult, ScreenshotFormat, ScreenshotParams, ScreenshotResult, SetAudioChannelParams,
     SetFivemModeParams, StartRecordingParams, StartRecordingResult, StateChangedEvent,
-    StitchClipsParams, StopRecordingResult, TestMonitorParams, ToggleReplayParams,
-    ToggleReplayResult, TrayState, UpdateClipParams, UpdateClipResult, UpdaterCheckParams,
-    UpdaterInstallParams, VuMeterSample, VuSnapshotResult, WarningEvent, fnv1a_hex_64,
+    StitchClipsParams, StopRecordingResult, TestMonitorParams, TestMonitorResult,
+    ToggleReplayParams, ToggleReplayResult, TrayState, UpdateClipParams, UpdateClipResult,
+    UpdaterCheckParams, UpdaterInstallParams, VuMeterSample, VuSnapshotResult, WarningEvent,
+    fnv1a_hex_64,
 };
 use mamba_common::media::{ChapterBookmark, EncodedVideoPacket};
 use mamba_common::types::{Hns, Milliseconds, Pid};
@@ -207,6 +210,30 @@ impl EstadoInterno {
     }
 }
 
+/// Estado del monitoreo de micrófono en vivo (`audio.test_monitor`).
+struct MonitorMic {
+    handle: Option<WasapiCaptureHandle>,
+    stop: Arc<AtomicBool>,
+    activo: Arc<AtomicBool>,
+    started: Instant,
+    duration_secs: u8,
+}
+
+impl MonitorMic {
+    fn restante_secs(&self) -> u8 {
+        let elapsed = u8::try_from(self.started.elapsed().as_secs()).unwrap_or(u8::MAX);
+        self.duration_secs.saturating_sub(elapsed)
+    }
+
+    fn detener(mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.activo.store(false, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.detener();
+        }
+    }
+}
+
 /// Contexto compartido de control del daemon.
 #[derive(Clone)]
 pub struct DaemonContext {
@@ -216,6 +243,7 @@ pub struct DaemonContext {
     bus: Arc<EventBus>,
     salud: Arc<SaludDaemon>,
     watcher: Arc<Mutex<Option<WatcherControl>>>,
+    mic_monitor: Arc<Mutex<Option<MonitorMic>>>,
     started_at: Instant,
     config_path: PathBuf,
     data_dir: PathBuf,
@@ -347,6 +375,7 @@ impl DaemonContext {
             bus,
             salud: Arc::new(SaludDaemon::nuevo()),
             watcher: Arc::new(Mutex::new(None)),
+            mic_monitor: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             config_path,
             data_dir,
@@ -975,11 +1004,51 @@ impl DaemonContext {
                 serializar_valor(res)
             }
             IpcMethod::AudioTestMonitor => {
-                let _params: TestMonitorParams = parse_params(req, "audio.test_monitor")?;
-                Err(MambaError::Validacion {
-                    campo: "audio.test_monitor".to_owned(),
-                    detalle: "el monitoreo en vivo del micrófono todavía no está disponible; usá la prueba de VU en la vista de Audio".to_owned(),
-                })
+                let params: TestMonitorParams = parse_params(req, "audio.test_monitor")?;
+                let dur = params.duration_secs.clamp(1, 15);
+                let rnnoise_on = self.config_actual().audio.mic_rnnoise_enabled;
+                if params.enabled {
+                    let mut guard = self
+                        .mic_monitor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let expirado = guard
+                        .as_ref()
+                        .is_some_and(|m| !m.activo.load(Ordering::Acquire));
+                    if expirado && let Some(old) = guard.take() {
+                        old.detener();
+                    }
+                    if guard.is_none() {
+                        let nuevo = iniciar_monitor_mic(dur, self.vu_shm.clone())?;
+                        *guard = Some(nuevo);
+                    }
+                    let Some(m) = guard.as_ref() else {
+                        return Err(MambaError::Audio {
+                            detalle: "no se pudo iniciar el monitoreo de micrófono".to_owned(),
+                        });
+                    };
+                    let activo = m.activo.load(Ordering::Acquire);
+                    let remaining_secs = if activo { m.restante_secs() } else { 0 };
+                    serializar_valor(TestMonitorResult {
+                        active: activo,
+                        remaining_secs,
+                        gain_reduction_db: 0.0,
+                    })
+                } else {
+                    let mut guard = self
+                        .mic_monitor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(m) = guard.take() {
+                        m.detener();
+                    }
+                    let _ = rnnoise_on;
+                    serializar_valor(TestMonitorResult {
+                        active: false,
+                        remaining_secs: 0,
+                        gain_reduction_db: 0.0,
+                    })
+                }
             }
             IpcMethod::ConfigGet => {
                 let guard = self.bloquear()?;
@@ -2438,6 +2507,82 @@ impl DaemonContext {
             Err(poison) => Ok(poison.into_inner()),
         }
     }
+}
+
+/// Inicia una captura real del micrófono predeterminado (WASAPI) durante `dur_secs`,
+/// publica el pico en el bloque VU SHM (canal `mic`) y finaliza sola al cumplirse el plazo.
+fn iniciar_monitor_mic(
+    dur_secs: u8,
+    vu_shm: Option<Arc<VuShmGuard>>,
+) -> Result<MonitorMic, MambaError> {
+    let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(48_000 * 2 * 2);
+    let signals = Arc::new(AudioTopologySignals {
+        default_device_generation: AtomicU64::new(0),
+        session_created_generation: AtomicU64::new(0),
+    });
+    let handle =
+        WasapiCaptureHandle::iniciar(WasapiCaptureTarget::DefaultMicrophone, producer, signals)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let activo = Arc::new(AtomicBool::new(true));
+    let stop_hilo = Arc::clone(&stop);
+    let activo_hilo = Arc::clone(&activo);
+    let shm_hilo = vu_shm.clone();
+    let duracion = Duration::from_secs(u64::from(dur_secs));
+
+    if let Some(shm) = &shm_hilo {
+        let block = shm.bloque();
+        block.channel_count.store(1, Ordering::Release);
+        if let Some(slot) = block.slots.first() {
+            let hash = u64::from_str_radix(&fnv1a_hex_64("mic"), 16).unwrap_or(0);
+            slot.escribir_hash(hash);
+        }
+    }
+
+    let hilo = std::thread::Builder::new()
+        .name("mamba-mic-monitor".to_owned())
+        .spawn(move || {
+            let inicio = Instant::now();
+            let mut pico: f32 = 0.0;
+            while !stop_hilo.load(Ordering::Acquire) && inicio.elapsed() < duracion {
+                while let Ok(muestra) = consumer.pop() {
+                    let abs = muestra.abs();
+                    if abs.is_finite() && abs > pico {
+                        pico = abs;
+                    }
+                }
+                let p = pico.clamp(0.0, 1.0);
+                if let Some(shm) = &shm_hilo {
+                    let block = shm.bloque();
+                    if let Some(slot) = block.slots.first() {
+                        slot.escribir_niveles(p * 0.85, p * 0.85, p, p, p >= 0.99, 1);
+                        block.sequence.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // Decaimiento suave para que la barra baje cuando el usuario deja de hablar.
+                pico *= 0.985;
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            activo_hilo.store(false, Ordering::Release);
+            if let Some(shm) = &shm_hilo {
+                let block = shm.bloque();
+                if let Some(slot) = block.slots.first() {
+                    slot.escribir_niveles(0.0, 0.0, 0.0, 0.0, false, 0);
+                }
+                block.channel_count.store(0, Ordering::Release);
+            }
+        })
+        .map_err(|source| MambaError::Io {
+            contexto: "lanzar hilo de monitoreo de micrófono".to_owned(),
+            source,
+        })?;
+    let _ = hilo;
+    Ok(MonitorMic {
+        handle: Some(handle),
+        stop,
+        activo,
+        started: Instant::now(),
+        duration_secs: dur_secs,
+    })
 }
 
 fn parse_params<T: DeserializeOwned>(req: &IpcRequest, metodo: &str) -> Result<T, MambaError> {

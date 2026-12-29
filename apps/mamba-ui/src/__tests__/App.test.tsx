@@ -648,7 +648,7 @@ describe("Mamba Studio UI (Fase M4 — Obsidian & Venom)", () => {
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Siguiente paso" }));
-    expect(screen.getByText("Prueba de Micrófono en Vivo (VU)")).toBeInTheDocument();
+    expect(screen.getByText("Micrófono y Prueba en Vivo (VU)")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Siguiente paso" }));
     await user.click(screen.getByRole("button", { name: "¡Listo para jugar!" }));
