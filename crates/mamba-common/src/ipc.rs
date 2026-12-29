@@ -1,0 +1,491 @@
+//! Contratos IPC SSOT (`mamba-daemon` ↔ `mamba-ui`) sobre Windows Named Pipe.
+//!
+//! Framing en cable: `[u32 little-endian payload_len][payload JSON-UTF8]`.
+//! Cualquier cambio en [`IpcMethod`] o [`IpcEventName`] exige actualizar el espejo
+//! en `apps/mamba-ui/src/lib/ipc.ts` y `fixtures/vectores_paridad.json`
+//! (verificado automáticamente por `scripts/verificar-ipc.mjs`).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::constants::{IPC_MAX_FRAME_BYTES, IPC_PIPE_PREFIX, IPC_PROTOCOL_VERSION, VU_SHM_PREFIX};
+use crate::error::MambaError;
+use crate::types::{Milliseconds, Pid};
+
+/// Todos los comandos IPC soportados desde `mamba-ui` hacia `mamba-daemon`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IpcMethod {
+    /// Verificación ligera de conectividad, versión de protocolo y latencia.
+    #[serde(rename = "daemon.ping")]
+    DaemonPing,
+    /// Consulta completa del estado vivo del daemon y telemetría local.
+    #[serde(rename = "daemon.status")]
+    DaemonStatus,
+    /// Inicia una sesión de grabación completa.
+    #[serde(rename = "capture.start_recording")]
+    CaptureStartRecording,
+    /// Detiene la grabación activa y devuelve metadatos del clip generado.
+    #[serde(rename = "capture.stop_recording")]
+    CaptureStopRecording,
+    /// Guarda los últimos segundos del buffer circular de Instant Replay.
+    #[serde(rename = "capture.save_replay")]
+    CaptureSaveReplay,
+    /// Activa o desactiva el modo Instant Replay armado.
+    #[serde(rename = "capture.toggle_replay")]
+    CaptureToggleReplay,
+    /// Inserta un marcador (Bookmark) en la sesión actual.
+    #[serde(rename = "capture.add_bookmark")]
+    CaptureAddBookmark,
+    /// Toma una captura de pantalla instantánea.
+    #[serde(rename = "capture.screenshot")]
+    CaptureScreenshot,
+    /// Enumera sesiones de audio activas detectadas por WASAPI.
+    #[serde(rename = "audio.list_sessions")]
+    AudioListSessions,
+    /// Ajusta volumen, muteo, enrutamiento de pistas y DSP de un canal.
+    #[serde(rename = "audio.set_channel")]
+    AudioSetChannel,
+    /// Cambia el grupo inteligente de FiveM entre Unificado y Pro-Split.
+    #[serde(rename = "audio.set_fivem_mode")]
+    AudioSetFivemMode,
+    /// Aplica un parche parcial de configuración sobre `config.toml`.
+    #[serde(rename = "config.update")]
+    ConfigUpdate,
+    /// Lista clips indexados en la base de datos SQLite local.
+    #[serde(rename = "library.list_clips")]
+    LibraryListClips,
+    /// Inicia un trabajo de recorte o exportación (lossless, GPU o Discord target).
+    #[serde(rename = "studio.export_clip")]
+    StudioExportClip,
+    /// Consulta GitHub Releases para verificar si existe una actualización.
+    #[serde(rename = "updater.check")]
+    UpdaterCheck,
+    /// Programa la instalación de una actualización verificada con Ed25519.
+    #[serde(rename = "updater.install")]
+    UpdaterInstall,
+}
+
+impl IpcMethod {
+    /// Lista exhaustiva de nombres de métodos en cable (usada por tests de paridad y auditoría).
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "daemon.ping",
+        "daemon.status",
+        "capture.start_recording",
+        "capture.stop_recording",
+        "capture.save_replay",
+        "capture.toggle_replay",
+        "capture.add_bookmark",
+        "capture.screenshot",
+        "audio.list_sessions",
+        "audio.set_channel",
+        "audio.set_fivem_mode",
+        "config.update",
+        "library.list_clips",
+        "studio.export_clip",
+        "updater.check",
+        "updater.install",
+    ];
+
+    /// Devuelve el nombre canónico en cable del método IPC.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DaemonPing => "daemon.ping",
+            Self::DaemonStatus => "daemon.status",
+            Self::CaptureStartRecording => "capture.start_recording",
+            Self::CaptureStopRecording => "capture.stop_recording",
+            Self::CaptureSaveReplay => "capture.save_replay",
+            Self::CaptureToggleReplay => "capture.toggle_replay",
+            Self::CaptureAddBookmark => "capture.add_bookmark",
+            Self::CaptureScreenshot => "capture.screenshot",
+            Self::AudioListSessions => "audio.list_sessions",
+            Self::AudioSetChannel => "audio.set_channel",
+            Self::AudioSetFivemMode => "audio.set_fivem_mode",
+            Self::ConfigUpdate => "config.update",
+            Self::LibraryListClips => "library.list_clips",
+            Self::StudioExportClip => "studio.export_clip",
+            Self::UpdaterCheck => "updater.check",
+            Self::UpdaterInstall => "updater.install",
+        }
+    }
+}
+
+/// Eventos unidireccionales empujados desde `mamba-daemon` hacia `mamba-ui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IpcEventName {
+    /// Cambio de estado de la máquina de estados del daemon.
+    #[serde(rename = "event.state_changed")]
+    StateChanged,
+    /// Detección de juego activo y PIDs de FiveM.
+    #[serde(rename = "event.game_detected")]
+    GameDetected,
+    /// Confirmación de un nuevo clip guardado en disco e indexado.
+    #[serde(rename = "event.clip_saved")]
+    ClipSaved,
+    /// Progreso incremental de una exportación en curso.
+    #[serde(rename = "event.export_progress")]
+    ExportProgress,
+    /// Cambio en las sesiones de audio del sistema.
+    #[serde(rename = "event.audio_sessions_changed")]
+    AudioSessionsChanged,
+    /// Advertencia operativa (disco bajo, actualización lista, etc.).
+    #[serde(rename = "event.warning")]
+    Warning,
+}
+
+impl IpcEventName {
+    /// Lista exhaustiva de nombres de eventos push en cable.
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "event.state_changed",
+        "event.game_detected",
+        "event.clip_saved",
+        "event.export_progress",
+        "event.audio_sessions_changed",
+        "event.warning",
+    ];
+}
+
+/// Estado operativo de la máquina de estados de `mamba-daemon`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonMode {
+    /// En espera en System Tray sin captura activa.
+    #[default]
+    Idle,
+    /// Instant Replay armado y listo para volcar clips.
+    ReplayArmed,
+    /// Grabación de sesión completa en curso.
+    Recording,
+    /// Volcando un clip del buffer circular de Replay.
+    Saving,
+    /// Cerrando y finalizando fragmentos `fMP4` de la grabación.
+    Finalizing,
+}
+
+/// Estado visual del ícono de Mamba en el System Tray (3 SVG oficiales).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayState {
+    /// Gris plateado (`mamba-tray-idle.svg`).
+    #[default]
+    Idle,
+    /// Esmeralda (`mamba-tray-replay.svg`).
+    Replay,
+    /// Punto carmesí (`mamba-tray-recording.svg`).
+    Recording,
+}
+
+/// Modo de captura del grupo inteligente de FiveM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FivemAudioMode {
+    /// Un solo fader combinado para `GTAProcess` + `ChromeBrowser`.
+    Unified,
+    /// Dos faders y pistas separadas (`Juego + Voz RP` y `NUI / Radios`).
+    #[default]
+    ProSplit,
+}
+
+/// Solicitud IPC correlacionada por `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IpcRequest {
+    /// Identificador único de correlación de la solicitud.
+    pub id: u64,
+    /// Método invocado sobre `mamba-daemon`.
+    pub method: IpcMethod,
+    /// Parámetros JSON del comando (`{}` si no requiere argumentos).
+    #[serde(default = "valor_objeto_vacio")]
+    pub params: Value,
+}
+
+/// Error estructurado devuelto dentro de una [`IpcResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcErrorPayload {
+    /// Código estable del error (`MAMBA_*`).
+    pub code: String,
+    /// Mensaje claro en español (`es-AR`) apto para mostrar en la interfaz.
+    pub message: String,
+}
+
+/// Respuesta IPC correlacionada por `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IpcResponse {
+    /// Identificador de la solicitud original.
+    pub id: u64,
+    /// Indica si la operación concluyó con éxito.
+    pub ok: bool,
+    /// Resultado JSON en caso de éxito.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    /// Error tipado en caso de fallo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<IpcErrorPayload>,
+}
+
+impl IpcResponse {
+    /// Construye una respuesta exitosa con payload JSON.
+    #[must_use]
+    pub fn exito(id: u64, result: Value) -> Self {
+        Self {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Construye una respuesta de error a partir de un [`MambaError`].
+    #[must_use]
+    pub fn desde_error(id: u64, err: &MambaError) -> Self {
+        Self {
+            id,
+            ok: false,
+            result: None,
+            error: Some(IpcErrorPayload {
+                code: err.codigo().to_owned(),
+                message: err.to_string(),
+            }),
+        }
+    }
+}
+
+/// Evento push enviado desde `mamba-daemon` hacia clientes suscriptos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IpcPushEvent {
+    /// Nombre canónico del evento.
+    pub event: IpcEventName,
+    /// Carga útil del evento.
+    pub payload: Value,
+}
+
+/// Respuesta del comando `daemon.ping`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PingResult {
+    /// Marca constante `"pong"`.
+    pub pong: bool,
+    /// Versión del protocolo IPC.
+    pub protocol_version: u32,
+    /// Versión semántica de `mamba-daemon`.
+    pub daemon_version: String,
+    /// PID del proceso `mamba-daemon.exe`.
+    pub daemon_pid: Pid,
+    /// Tiempo de actividad en milisegundos desde el arranque del daemon.
+    pub uptime_ms: Milliseconds,
+}
+
+/// Respuesta completa del comando `daemon.status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    /// Estado actual de la máquina de estados.
+    pub mode: DaemonMode,
+    /// Estado visual actual del ícono de System Tray.
+    pub tray_state: TrayState,
+    /// Juego detectado actualmente (si hay alguno).
+    pub active_game: Option<String>,
+    /// Encoder hardware seleccionado o detectado.
+    pub encoder: String,
+    /// Memoria RAM usada por `mamba-daemon.exe` (MB).
+    pub ram_mb: f64,
+    /// Uso promedio de CPU del daemon (%).
+    pub cpu_pct: f64,
+    /// Uso del bloque de codificación de la GPU (%).
+    pub gpu_enc_pct: f64,
+    /// Total de cuadros perdidos en la sesión activa.
+    pub dropped_frames: u64,
+    /// Segundos cargados actualmente en el buffer de Instant Replay.
+    pub replay_fill_sec: u32,
+    /// Espacio libre en disco (GB) donde se guardan los clips.
+    pub disk_free_gb: f64,
+    /// PID del proceso `mamba-daemon.exe`.
+    pub daemon_pid: Pid,
+    /// Ruta activa del Named Pipe IPC.
+    pub pipe_name: String,
+    /// Nombre del bloque Shared Memory VU activo.
+    pub vu_shm_name: String,
+    /// Tiempo de actividad del daemon en milisegundos.
+    pub uptime_ms: Milliseconds,
+}
+
+/// Parámetros del comando `capture.toggle_replay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToggleReplayParams {
+    /// Estado deseado para Instant Replay (`true` = armado, `false` = en espera).
+    pub enabled: bool,
+}
+
+/// Respuesta del comando `capture.toggle_replay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToggleReplayResult {
+    /// Estado resultante tras aplicar la transición FSM.
+    pub enabled: bool,
+    /// Estado actualizado del daemon.
+    pub mode: DaemonMode,
+    /// Estado actualizado del ícono de Tray.
+    pub tray_state: TrayState,
+}
+
+/// Parámetros del comando `audio.set_fivem_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetFivemModeParams {
+    /// Modo deseado del grupo inteligente FiveM.
+    pub mode: FivemAudioMode,
+}
+
+/// Metadatos de un clip indexado en SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipMeta {
+    /// Identificador único del clip en SQLite.
+    pub id: i64,
+    /// Identificador del perfil de juego asociado (si existe).
+    pub profile_id: Option<i64>,
+    /// Nombre visible del juego (ej. `FiveM`).
+    pub game_name: String,
+    /// Ruta absoluta del archivo `.mp4`/`.mkv`.
+    pub file_path: String,
+    /// Tipo de captura (`replay` o `recording`).
+    pub capture_kind: String,
+    /// Duración exacta en milisegundos.
+    pub duration_ms: Milliseconds,
+    /// Tamaño del archivo en bytes.
+    pub size_bytes: u64,
+    /// Marca si está protegido contra Auto-Prune.
+    pub is_favorite: bool,
+    /// Marca temporal ISO-8601 UTC de creación.
+    pub created_at: String,
+}
+
+/// Respuesta del comando `library.list_clips`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListClipsResult {
+    /// Clips encontrados para el filtro y paginación solicitados.
+    pub items: Vec<ClipMeta>,
+    /// Total de registros coincidentes.
+    pub total: u32,
+}
+
+/// Información de sesión activa escrita por `mamba-daemon` en `mamba.lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSessionInfo {
+    /// PID del daemon activo.
+    pub pid: Pid,
+    /// Versión del protocolo IPC.
+    pub protocol_version: u32,
+    /// Nombre exacto del Named Pipe (`\\.\pipe\mamba-control-v1-<SID_HASH>`).
+    pub pipe_name: String,
+    /// Nombre exacto del bloque de memoria compartida VU.
+    pub vu_shm_name: String,
+}
+
+impl DaemonSessionInfo {
+    /// Valida que los nombres de IPC publicados respeten los prefijos oficiales de protocolo.
+    pub fn validar(&self) -> Result<(), MambaError> {
+        if self.protocol_version != IPC_PROTOCOL_VERSION {
+            return Err(MambaError::Ipc {
+                detalle: format!(
+                    "versión de protocolo IPC incompatible: esperada {IPC_PROTOCOL_VERSION}, encontrada {}",
+                    self.protocol_version
+                ),
+            });
+        }
+        if !self.pipe_name.starts_with(IPC_PIPE_PREFIX) {
+            return Err(MambaError::Ipc {
+                detalle: "la ruta del Named Pipe no coincide con el prefijo oficial de Mamba"
+                    .to_owned(),
+            });
+        }
+        if !self.vu_shm_name.starts_with(VU_SHM_PREFIX) {
+            return Err(MambaError::Ipc {
+                detalle: "el nombre de memoria compartida VU no coincide con el prefijo oficial"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Construye el nombre canónico del Named Pipe para un hash de SID de usuario.
+#[must_use]
+pub fn pipe_name_para_sid_hash(sid_hash: &str) -> String {
+    format!("{IPC_PIPE_PREFIX}{sid_hash}")
+}
+
+/// Construye el nombre canónico del bloque Shared Memory VU para un hash de SID de usuario.
+#[must_use]
+pub fn vu_shm_name_para_sid_hash(sid_hash: &str) -> String {
+    format!("{VU_SHM_PREFIX}{sid_hash}")
+}
+
+/// Calcula un hash FNV-1a de 64 bits en hexadecimal minúsculo (16 dígitos) para derivar `<SID_HASH>`.
+#[must_use]
+pub fn fnv1a_hex_64(entrada: &str) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut hash = OFFSET_BASIS;
+    for byte in entrada.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+/// Codifica un payload binario con prefijo de longitud `u32` little-endian.
+pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, MambaError> {
+    if payload.len() > IPC_MAX_FRAME_BYTES {
+        return Err(MambaError::Ipc {
+            detalle: format!(
+                "el frame IPC de {} bytes excede el máximo permitido de {IPC_MAX_FRAME_BYTES} bytes",
+                payload.len()
+            ),
+        });
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| MambaError::Ipc {
+        detalle: "longitud de frame IPC fuera de rango u32".to_owned(),
+    })?;
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&len_u32.to_le_bytes());
+    framed.extend_from_slice(payload);
+    Ok(framed)
+}
+
+/// Decodifica la cabecera de longitud de 4 bytes little-endian validando el límite máximo.
+pub fn decode_frame_header(header: [u8; 4]) -> Result<usize, MambaError> {
+    let len = u32::from_le_bytes(header) as usize;
+    if len == 0 || len > IPC_MAX_FRAME_BYTES {
+        return Err(MambaError::Ipc {
+            detalle: format!(
+                "longitud de frame IPC inválida: {len} bytes (rango permitido: 1..={IPC_MAX_FRAME_BYTES})"
+            ),
+        });
+    }
+    Ok(len)
+}
+
+fn valor_objeto_vacio() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framing_ipc_codifica_y_decodifica_header_le() {
+        let payload = br#"{"id":1,"method":"daemon.ping","params":{}}"#;
+        let frame = encode_frame(payload);
+        assert!(frame.is_ok());
+        if let Ok(bytes) = frame {
+            let header = [bytes[0], bytes[1], bytes[2], bytes[3]];
+            let decoded = decode_frame_header(header);
+            assert_eq!(decoded.ok(), Some(payload.len()));
+            assert_eq!(&bytes[4..], payload);
+        }
+    }
+
+    #[test]
+    fn rechaza_header_vacio_o_excedido() {
+        assert!(decode_frame_header([0, 0, 0, 0]).is_err());
+        let demasiado = u32::try_from(IPC_MAX_FRAME_BYTES + 1).unwrap_or(u32::MAX);
+        assert!(decode_frame_header(demasiado.to_le_bytes()).is_err());
+    }
+}

@@ -6,13 +6,13 @@ Plan de ejecución secuencial y verificable por hitos. Cada hito tiene **criteri
 
 ## Fase M0 — Fundación y Esqueleto del Proyecto (Semana 1)
 **Objetivo**: Repositorio compilable end-to-end en Windows con comunicación real entre `mamba-daemon` y `mamba-ui`, scripts de auditoría automática y CI verde.
-- [ ] Inicializar Cargo Workspace (`crates/mamba-common`, `mamba-daemon`, etc.) con `[workspace.lints.clippy]` estricto (`unwrap_used = "deny"`, `expect_used = "deny"`, etc.), `#![forbid(unsafe_code)]` en crates puros y perfil `release` optimizado (`lto = "fat"`, `strip = true`).
-- [ ] Inicializar `apps/mamba-ui` (Tauri v2 + React 19 + TypeScript estricto + Tailwind v4 importando `styles/tokens.css` + Vitest + Vite `manualChunks`).
-- [ ] Implementar `mamba-daemon` mínimo: instancia única (`Local\MambaDaemonSingleInstance` + `mamba.lock`), rutas de datos en `%LOCALAPPDATA%\Mamba` (fuera de OneDrive, `MAMBA_DATA_DIR`, modo portable), icono en System Tray (3 estados SVG→ICO), hotkeys globales base, logging rotativo (`tracing`), carga/guardado de `config.toml` y base SQLite WAL (`rusqlite` bundled, `foreign_keys = ON`, `busy_timeout = 5000`).
-- [ ] Implementar IPC Named Pipe (`\\.\pipe\mamba-control-v1-*`), Shared Memory VU block vacío y vectores compartidos `fixtures/vectores_paridad.json` (validados en Rust y TypeScript).
-- [ ] Verificar ciclo abrir/cerrar `mamba-ui.exe` confirmando **0 MB de WebView2** al cerrar.
-- [ ] Crear scripts de auditoría automática (`scripts/verificar-ui.mjs`, `scripts/verificar-ipc.mjs`, `scripts/verificar-docs.mjs`) y GitHub Actions `ci.yml` en español `es-AR`.
-- **Criterio de Salida**: `mamba-daemon.exe` corre en tray con **≤ 12 MB RAM**, abre/cierra la UI sin errores, todos los scripts de auditoría y CI pasan con `0` warnings.
+- [x] Inicializar Cargo Workspace (`crates/mamba-common`, `mamba-daemon`, `apps/mamba-ui/src-tauri`) con `[workspace.lints.clippy]` estricto (`unwrap_used = "deny"`, `expect_used = "deny"`, etc.), `#![forbid(unsafe_code)]` en crates puros y perfil `release` optimizado (`lto = "fat"`, `strip = true`).
+- [x] Inicializar `apps/mamba-ui` (Tauri v2 + React 19 + TypeScript estricto + Tailwind v4 importando `styles/tokens.css` + Vitest + Vite `manualChunks`).
+- [x] Implementar `mamba-daemon` mínimo: instancia única (`Local\MambaDaemonSingleInstance` + `mamba.lock`), rutas de datos en `%LOCALAPPDATA%\Mamba` (fuera de OneDrive, `MAMBA_DATA_DIR`, modo portable), icono en System Tray (3 estados SVG→HICON), hotkeys globales base, logging rotativo (`tracing`), carga/guardado de `config.toml` y base SQLite WAL (`rusqlite` bundled, `foreign_keys = ON`, `busy_timeout = 5000`).
+- [x] Implementar IPC Named Pipe (`\\.\pipe\mamba-control-v1-*`), Shared Memory VU block vacío y vectores compartidos `fixtures/vectores_paridad.json` (validados en Rust y TypeScript).
+- [x] Verificar ciclo abrir/cerrar `mamba-ui.exe` confirmando **0 MB de WebView2** al cerrar.
+- [x] Crear scripts de auditoría automática (`scripts/verificar-ui.mjs`, `scripts/verificar-ipc.mjs`, `scripts/verificar-docs.mjs`) y GitHub Actions `ci.yml` en español `es-AR`.
+- **Criterio de Salida**: `mamba-daemon.exe` corre en tray con **≤ 12 MB RAM** *(medido en release: 5.82 MB Private / 0.91 MB Working Set, 0.06 % CPU)*, abre/cierra la UI sin errores, todos los scripts de auditoría y CI pasan con `0` warnings.
 
 ---
 

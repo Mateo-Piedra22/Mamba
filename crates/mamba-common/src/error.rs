@@ -1,0 +1,116 @@
+//! Errores semánticos tipados de Mamba en español rioplatense (`es-AR`).
+
+use std::path::PathBuf;
+use thiserror::Error;
+
+/// Error de dominio unificado para los crates de biblioteca de Mamba.
+#[derive(Debug, Error)]
+pub enum MambaError {
+    /// Otra instancia de `mamba-daemon` ya se encuentra en ejecución.
+    #[error("Mamba ya está ejecutándose en segundo plano ({detalle})")]
+    InstanciaDuplicada {
+        /// Información diagnóstica del recurso ocupado.
+        detalle: String,
+    },
+
+    /// Se intentó ubicar la base de datos o caché de Replay dentro de OneDrive.
+    #[error(
+        "No se permite guardar datos activos ni caché de Mamba dentro de OneDrive ({ruta}). Elegí una carpeta local como %LOCALAPPDATA%\\Mamba."
+    )]
+    RutaEnOneDrive {
+        /// Ruta bloqueada detectada dentro de OneDrive.
+        ruta: PathBuf,
+    },
+
+    /// No se pudo resolver una ruta de datos válida en el sistema.
+    #[error("No se pudo determinar una carpeta de datos válida para Mamba: {detalle}")]
+    RutaInvalida {
+        /// Motivo del fallo al resolver rutas.
+        detalle: String,
+    },
+
+    /// Error al leer, validar o persistir `config.toml`.
+    #[error("Error de configuración: {detalle}")]
+    Config {
+        /// Detalle técnico en español del problema de configuración.
+        detalle: String,
+    },
+
+    /// Versión de esquema no soportada en `config.toml` o migraciones.
+    #[error("Versión de esquema incompatible: esperada {esperada}, encontrada {encontrada}")]
+    EsquemaIncompatible {
+        /// Versión soportada por esta compilación.
+        esperada: u32,
+        /// Versión encontrada en el archivo.
+        encontrada: u32,
+    },
+
+    /// Error de validación de entrada o invariante de dominio.
+    #[error("Valor inválido en '{campo}': {detalle}")]
+    Validacion {
+        /// Nombre del campo o parámetro inválido.
+        campo: String,
+        /// Explicación clara de la restricción incumplida.
+        detalle: String,
+    },
+
+    /// Transición ilegal en la máquina de estados del daemon.
+    #[error("Transición de estado no permitida: no se puede pasar de {desde} a {hacia}")]
+    TransicionEstadoInvalida {
+        /// Estado de origen.
+        desde: String,
+        /// Estado solicitado.
+        hacia: String,
+    },
+
+    /// Error en el transporte, framing o contrato IPC.
+    #[error("Error de comunicación IPC: {detalle}")]
+    Ipc {
+        /// Descripción del error IPC.
+        detalle: String,
+    },
+
+    /// Error al operar sobre la base de datos local SQLite.
+    #[error("Error en la base de datos local: {detalle}")]
+    BaseDeDatos {
+        /// Descripción del error SQLite.
+        detalle: String,
+    },
+
+    /// Error de sistema operativo o entrada/salida.
+    #[error("Error de entrada/salida ({contexto}): {source}")]
+    Io {
+        /// Operación que falló.
+        contexto: String,
+        /// Error subyacente del sistema operativo.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Error de serialización o deserialización JSON/TOML.
+    #[error("Error de serialización: {detalle}")]
+    Serializacion {
+        /// Motivo del fallo al serializar o parsear.
+        detalle: String,
+    },
+}
+
+impl MambaError {
+    /// Devuelve un código estable legible por máquina para respuestas IPC y telemetría local.
+    #[must_use]
+    pub const fn codigo(&self) -> &'static str {
+        match self {
+            Self::InstanciaDuplicada { .. } => "MAMBA_INSTANCIA_DUPLICADA",
+            Self::RutaEnOneDrive { .. } => "MAMBA_RUTA_ONEDRIVE",
+            Self::RutaInvalida { .. } => "MAMBA_RUTA_INVALIDA",
+            Self::Config { .. } => "MAMBA_CONFIG_ERROR",
+            Self::EsquemaIncompatible { .. } => "MAMBA_ESQUEMA_INCOMPATIBLE",
+            Self::Validacion { .. } => "MAMBA_VALIDACION",
+            Self::TransicionEstadoInvalida { .. } => "MAMBA_ESTADO_INVALIDO",
+            Self::Ipc { .. } => "MAMBA_IPC_ERROR",
+            Self::BaseDeDatos { .. } => "MAMBA_DB_ERROR",
+            Self::Io { .. } => "MAMBA_IO_ERROR",
+            Self::Serializacion { .. } => "MAMBA_SERIALIZACION",
+        }
+    }
+}

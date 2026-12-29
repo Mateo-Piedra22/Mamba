@@ -1,0 +1,78 @@
+@import "../../../styles/tokens.css";
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: var(--mamba-bg-canvas);
+  --color-surface: var(--mamba-bg-surface);
+  --color-elevated: var(--mamba-bg-elevated);
+  --color-interactive: var(--mamba-bg-interactive);
+  --color-interactive-hover: var(--mamba-bg-interactive-hover);
+  --color-venom: var(--mamba-venom);
+  --color-venom-hover: var(--mamba-venom-hover);
+  --color-venom-active: var(--mamba-venom-active);
+  --color-venom-soft: var(--mamba-venom-soft);
+  --color-rec: var(--mamba-rec);
+  --color-rec-hover: var(--mamba-rec-hover);
+  --color-rec-soft: var(--mamba-rec-soft);
+  --color-warn: var(--mamba-warn);
+  --color-warn-soft: var(--mamba-warn-soft);
+  --color-info: var(--mamba-info);
+  --color-info-soft: var(--mamba-info-soft);
+  --color-fivem: var(--mamba-fivem);
+  --color-fivem-soft: var(--mamba-fivem-soft);
+  --color-text-primary: var(--mamba-text-primary);
+  --color-text-secondary: var(--mamba-text-secondary);
+  --color-text-muted: var(--mamba-text-muted);
+  --color-text-inverse: var(--mamba-text-inverse);
+  --font-sans: var(--mamba-font-sans);
+  --font-display: var(--mamba-font-display);
+  --font-mono: var(--mamba-font-mono);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--mamba-bg-canvas);
+    color: var(--mamba-text-primary);
+    font-family: var(--mamba-font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--mamba-venom);
+    outline-offset: 2px;
+  }
+}
+
+.mamba-border-subtle {
+  border-color: var(--mamba-border-subtle);
+}
+
+.mamba-border-default {
+  border-color: var(--mamba-border-default);
+}
+
+.mamba-border-strong {
+  border-color: var(--mamba-border-strong);
+}
+
+.mamba-border-venom {
+  border-color: var(--mamba-border-venom);
+}
+
+.mamba-border-rec {
+  border-color: var(--mamba-border-rec);
+}
+
+.mamba-card-shadow {
+  box-shadow: var(--mamba-shadow-card);
+}
+
+.mamba-transition {
+  transition-property: color, background-color, border-color, opacity, transform;
+  transition-duration: var(--mamba-duration-base);
+  transition-timing-function: var(--mamba-ease-out);
+}

@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permisos mínimos de ventana para Mamba Studio (principio de menor privilegio)",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

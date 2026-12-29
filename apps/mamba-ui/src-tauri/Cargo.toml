@@ -1,0 +1,21 @@
+[package]
+name = "mamba-ui"
+description = "Shell mínimo Tauri v2 de Mamba Studio conectado por Named Pipe a mamba-daemon (0 MB WebView2 al cerrar)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[build-dependencies]
+resvg.workspace = true
+tauri-build.workspace = true
+
+[dependencies]
+mamba-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true

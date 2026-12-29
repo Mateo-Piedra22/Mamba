@@ -6,6 +6,7 @@
 # Node / Frontend / Tauri
 node_modules/
 apps/mamba-ui/dist/
+apps/mamba-ui/coverage/
 apps/mamba-ui/src-tauri/target/
 apps/mamba-ui/src-tauri/gen/
 *.tsbuildinfo

@@ -1,0 +1,119 @@
+name: Integración Continua de Mamba
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  auditoria-ssot:
+    name: Auditoría SSOT (UI, IPC y Documentación)
+    runs-on: windows-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js desde .node-version
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".node-version"
+
+      - name: Verificar reglas visuales y seguridad UI
+        run: node scripts/verificar-ui.mjs
+
+      - name: Verificar paridad de contratos IPC y vectores
+        run: node scripts/verificar-ipc.mjs
+
+      - name: Verificar enlaces y coherencia de documentación
+        run: node scripts/verificar-docs.mjs
+
+  frontend-ui:
+    name: Frontend Studio UI (TypeScript, Lint, Tests y Build)
+    runs-on: windows-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Configurar Node.js desde .node-version
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "apps/mamba-ui/pnpm-lock.yaml"
+
+      - name: Instalar dependencias de mamba-ui
+        run: pnpm --dir apps/mamba-ui install --frozen-lockfile
+
+      - name: Verificar tipos TypeScript estrictos
+        run: pnpm --dir apps/mamba-ui typecheck
+
+      - name: Ejecutar linter ESLint
+        run: pnpm --dir apps/mamba-ui lint
+
+      - name: Ejecutar pruebas unitarias y cobertura Vitest
+        run: pnpm --dir apps/mamba-ui test:coverage
+
+      - name: Compilar bundle de producción Vite
+        run: pnpm --dir apps/mamba-ui build
+
+      - name: Auditar vulnerabilidades npm (nivel alto)
+        run: pnpm --dir apps/mamba-ui audit --audit-level=high
+
+  rust-workspace:
+    name: Workspace Rust (Fmt, Clippy, Tests y Auditoría)
+    runs-on: windows-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Configurar Node.js desde .node-version
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "apps/mamba-ui/pnpm-lock.yaml"
+
+      - name: Compilar frontend para contexto Tauri
+        run: |
+          pnpm --dir apps/mamba-ui install --frozen-lockfile
+          pnpm --dir apps/mamba-ui build
+
+      - name: Configurar toolchain Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cachear artefactos de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verificar formato con rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Analizar workspace con Clippy estricto
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Ejecutar suite de pruebas Rust
+        run: cargo test --workspace --locked
+
+      - name: Auditar vulnerabilidades en Cargo.lock
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

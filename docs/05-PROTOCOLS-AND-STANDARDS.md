@@ -10,13 +10,15 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 
 ### Canal A: Control y Eventos (Windows Named Pipe)
 - **Ruta**: `\\.\pipe\mamba-control-v1-<USER_SID_HASH>` (aislado por sesión de usuario, sin puertos TCP abiertos ni alertas de Windows Firewall).
+- **Descubrimiento seguro**: `mamba-daemon` publica la sesión activa (`pid`, `protocol_version`, `pipe_name`, `vu_shm_name`) en `mamba.lock` dentro de la carpeta de datos local (`%LOCALAPPDATA%\Mamba` o modo portable); `mamba-ui` valida los prefijos oficiales antes de conectar (`#![forbid(unsafe_code)]`).
 - **Framing**: `[u32 little-endian payload length][payload JSON-UTF8 o MessagePack]`.
 - **Semántica**: Request/Response correlacionado por `id` + Server-Push Events unidireccionales.
 
 #### Comandos Principales (UI → Daemon)
 | Método | Parámetros | Respuesta |
 | :--- | :--- | :--- |
-| `daemon.status` | `{}` | Estado completo: `mode`, `active_game`, `encoder`, `ram_mb`, `cpu_pct`, `gpu_enc_pct`, `dropped_frames`, `replay_fill_sec`, `disk_free_gb` |
+| `daemon.ping` | `{}` | `{ pong: true, protocol_version, daemon_version, daemon_pid, uptime_ms }` |
+| `daemon.status` | `{}` | Estado completo: `mode`, `tray_state`, `active_game`, `encoder`, `ram_mb`, `cpu_pct`, `gpu_enc_pct`, `dropped_frames`, `replay_fill_sec`, `disk_free_gb`, `daemon_pid`, `pipe_name`, `vu_shm_name`, `uptime_ms` |
 | `capture.start_recording` | `{ profile_id?, prepend_replay?: bool }` | `{ session_id, file_path }` |
 | `capture.stop_recording` | `{}` | `{ clip_id, duration_ms, bytes }` |
 | `capture.save_replay` | `{ duration_sec? }` | `{ clip_id, file_path, duration_ms }` |

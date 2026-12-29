@@ -1,0 +1,209 @@
+/**
+ * Contratos IPC TypeScript espejo de `crates/mamba-common/src/ipc.rs` (SSOT).
+ *
+ * Cualquier método o evento declarado aquí es validado automáticamente contra
+ * Rust y `fixtures/vectores_paridad.json` por `scripts/verificar-ipc.mjs`.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+
+/** Versión del protocolo IPC compartida con `mamba-common`. */
+export const IPC_PROTOCOL_VERSION = 1;
+
+/** Prefijo del Named Pipe de control aislado por SID de usuario. */
+export const IPC_PIPE_PREFIX = "\\\\.\\pipe\\mamba-control-v1-";
+
+/** Prefijo del bloque Shared Memory VU de 60 Hz. */
+export const VU_SHM_PREFIX = "Local\\MambaVuShmV1-";
+
+/** Tamaño máximo permitido de un frame IPC en bytes (4 MiB). */
+export const IPC_MAX_FRAME_BYTES = 4 * 1024 * 1024;
+
+/** Catálogo exhaustivo de métodos IPC (UI → Daemon). */
+export const IPC_METHODS = [
+  "daemon.ping",
+  "daemon.status",
+  "capture.start_recording",
+  "capture.stop_recording",
+  "capture.save_replay",
+  "capture.toggle_replay",
+  "capture.add_bookmark",
+  "capture.screenshot",
+  "audio.list_sessions",
+  "audio.set_channel",
+  "audio.set_fivem_mode",
+  "config.update",
+  "library.list_clips",
+  "studio.export_clip",
+  "updater.check",
+  "updater.install",
+] as const;
+
+/** Unión literal de métodos IPC válidos. */
+export type IpcMethod = (typeof IPC_METHODS)[number];
+
+/** Catálogo exhaustivo de eventos push (Daemon → UI). */
+export const IPC_EVENTS = [
+  "event.state_changed",
+  "event.game_detected",
+  "event.clip_saved",
+  "event.export_progress",
+  "event.audio_sessions_changed",
+  "event.warning",
+] as const;
+
+/** Unión literal de eventos push válidos. */
+export type IpcEventName = (typeof IPC_EVENTS)[number];
+
+/** Estado operativo de la máquina de estados del daemon. */
+export type DaemonMode =
+  | "idle"
+  | "replay_armed"
+  | "recording"
+  | "saving"
+  | "finalizing";
+
+/** Estado visual del ícono en System Tray (3 SVG oficiales). */
+export type TrayState = "idle" | "replay" | "recording";
+
+/** Modo de audio del grupo inteligente de FiveM. */
+export type FivemAudioMode = "unified" | "pro_split";
+
+/** Solicitud IPC correlacionada por `id`. */
+export interface IpcRequest<TParams = Record<string, unknown>> {
+  id: number;
+  method: IpcMethod;
+  params: TParams;
+}
+
+/** Error estructurado retornado por el daemon. */
+export interface IpcErrorPayload {
+  code: string;
+  message: string;
+}
+
+/** Respuesta IPC correlacionada por `id`. */
+export interface IpcResponse<TResult = unknown> {
+  id: number;
+  ok: boolean;
+  result?: TResult;
+  error?: IpcErrorPayload;
+}
+
+/** Respuesta del comando `daemon.ping`. */
+export interface PingResult {
+  pong: boolean;
+  protocol_version: number;
+  daemon_version: string;
+  daemon_pid: number;
+  uptime_ms: number;
+}
+
+/** Respuesta del comando `daemon.status`. */
+export interface DaemonStatus {
+  mode: DaemonMode;
+  tray_state: TrayState;
+  active_game: string | null;
+  encoder: string;
+  ram_mb: number;
+  cpu_pct: number;
+  gpu_enc_pct: number;
+  dropped_frames: number;
+  replay_fill_sec: number;
+  disk_free_gb: number;
+  daemon_pid: number;
+  pipe_name: string;
+  vu_shm_name: string;
+  uptime_ms: number;
+}
+
+/** Respuesta del comando `capture.toggle_replay`. */
+export interface ToggleReplayResult {
+  enabled: boolean;
+  mode: DaemonMode;
+  tray_state: TrayState;
+}
+
+/** Codifica la cabecera de 4 bytes little-endian del protocolo Named Pipe. */
+export function encodeFrameHeader(payloadLen: number): Uint8Array {
+  if (!Number.isInteger(payloadLen) || payloadLen <= 0 || payloadLen > IPC_MAX_FRAME_BYTES) {
+    throw new Error(
+      `Longitud de frame IPC inválida: ${payloadLen} bytes (rango permitido: 1..${IPC_MAX_FRAME_BYTES})`,
+    );
+  }
+  const buffer = new ArrayBuffer(4);
+  const view = new DataView(buffer);
+  view.setUint32(0, payloadLen, true);
+  return new Uint8Array(buffer);
+}
+
+/** Decodifica la cabecera de 4 bytes little-endian del protocolo Named Pipe. */
+export function decodeFrameHeader(header: Uint8Array | readonly number[]): number {
+  if (header.length !== 4) {
+    throw new Error(`La cabecera IPC debe medir exactamente 4 bytes, recibidos ${header.length}`);
+  }
+  const b0 = header[0] ?? 0;
+  const b1 = header[1] ?? 0;
+  const b2 = header[2] ?? 0;
+  const b3 = header[3] ?? 0;
+  const len = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+  if (len === 0 || len > IPC_MAX_FRAME_BYTES) {
+    throw new Error(`Longitud de frame IPC fuera de rango: ${len}`);
+  }
+  return len;
+}
+
+/**
+ * Calcula hash FNV-1a de 64 bits en hexadecimal minúsculo (16 dígitos),
+ * idéntico a `mamba_common::ipc::fnv1a_hex_64`.
+ */
+export function fnv1aHex64(entrada: string): string {
+  const OFFSET_BASIS = 0xcbf29ce484222325n;
+  const PRIME = 0x00000100000001b3n;
+  const MASK_64 = 0xffffffffffffffffn;
+
+  const bytes = new TextEncoder().encode(entrada);
+  let hash = OFFSET_BASIS;
+  for (const byte of bytes) {
+    hash ^= BigInt(byte);
+    hash = (hash * PRIME) & MASK_64;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+/** Detecta si la UI se está ejecutando dentro del runtime nativo Tauri v2. */
+export function esEntornoTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+let secuenciaIpc = 1;
+
+/**
+ * Envía un comando IPC tipado a `mamba-daemon` a través del comando puente Tauri `ipc_call`.
+ */
+export async function invocarDaemon<TResult>(
+  method: IpcMethod,
+  params: Record<string, unknown> = {},
+): Promise<TResult> {
+  if (!esEntornoTauri()) {
+    throw new Error(
+      "Mamba Studio debe ejecutarse dentro de mamba-ui.exe (Tauri) para conectarse por Named Pipe con mamba-daemon.",
+    );
+  }
+
+  const request: IpcRequest = {
+    id: secuenciaIpc++,
+    method,
+    params,
+  };
+
+  const response = await invoke<IpcResponse<TResult>>("ipc_call", { request });
+  if (!response.ok) {
+    const detalle = response.error?.message ?? "Error desconocido devuelto por mamba-daemon";
+    throw new Error(detalle);
+  }
+  if (response.result === undefined) {
+    throw new Error(`El daemon respondió sin payload para '${method}'`);
+  }
+  return response.result;
+}

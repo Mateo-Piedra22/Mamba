@@ -1,0 +1,162 @@
+{
+  "version": 1,
+  "descripcion": "Vectores de paridad compartidos entre crates/mamba-common (Rust) y apps/mamba-ui/src/lib (TypeScript)",
+  "ipc": {
+    "protocol_version": 1,
+    "pipe_prefix": "\\\\.\\pipe\\mamba-control-v1-",
+    "vu_shm_prefix": "Local\\MambaVuShmV1-",
+    "methods": [
+      "daemon.ping",
+      "daemon.status",
+      "capture.start_recording",
+      "capture.stop_recording",
+      "capture.save_replay",
+      "capture.toggle_replay",
+      "capture.add_bookmark",
+      "capture.screenshot",
+      "audio.list_sessions",
+      "audio.set_channel",
+      "audio.set_fivem_mode",
+      "config.update",
+      "library.list_clips",
+      "studio.export_clip",
+      "updater.check",
+      "updater.install"
+    ],
+    "events": [
+      "event.state_changed",
+      "event.game_detected",
+      "event.clip_saved",
+      "event.export_progress",
+      "event.audio_sessions_changed",
+      "event.warning"
+    ],
+    "sample_ping_request": {
+      "id": 42,
+      "method": "daemon.ping",
+      "params": {}
+    },
+    "sample_frame_headers": [
+      {
+        "payload_len": 16,
+        "header_le": [16, 0, 0, 0]
+      },
+      {
+        "payload_len": 300,
+        "header_le": [44, 1, 0, 0]
+      }
+    ],
+    "fnv1a_samples": [
+      {
+        "input": "S-1-5-21-3623811015-3361044348-30300820-1013",
+        "expected_hex": "1b010fb3e585ea33"
+      }
+    ]
+  },
+  "costos": {
+    "gb_por_hora": [
+      {
+        "nombre": "1080p60 15 Mbps + 256 kbps audio",
+        "video_kbps": 15000,
+        "audio_kbps": 256,
+        "esperado_gb_h": 6.87
+      },
+      {
+        "nombre": "1080p60 20 Mbps + 512 kbps audio (4 pistas)",
+        "video_kbps": 20000,
+        "audio_kbps": 512,
+        "esperado_gb_h": 9.23
+      },
+      {
+        "nombre": "1080p60 25 Mbps + 768 kbps audio",
+        "video_kbps": 25000,
+        "audio_kbps": 768,
+        "esperado_gb_h": 11.6
+      },
+      {
+        "nombre": "1440p60 35 Mbps + 768 kbps audio",
+        "video_kbps": 35000,
+        "audio_kbps": 768,
+        "esperado_gb_h": 16.1
+      },
+      {
+        "nombre": "Cero bitrate",
+        "video_kbps": 0,
+        "audio_kbps": 0,
+        "esperado_gb_h": 0.0
+      }
+    ],
+    "ram_buffer_mb": [
+      {
+        "nombre": "15 Mbps + 0 audio · 30 s",
+        "video_kbps": 15000,
+        "audio_kbps": 0,
+        "duracion_seg": 30,
+        "esperado_mb": 56.25
+      },
+      {
+        "nombre": "15 Mbps + 0 audio · 120 s",
+        "video_kbps": 15000,
+        "audio_kbps": 0,
+        "duracion_seg": 120,
+        "esperado_mb": 225.0
+      },
+      {
+        "nombre": "20 Mbps + 512 kbps audio · 120 s",
+        "video_kbps": 20000,
+        "audio_kbps": 512,
+        "duracion_seg": 120,
+        "esperado_mb": 307.68
+      },
+      {
+        "nombre": "25 Mbps + 384 kbps audio · 300 s",
+        "video_kbps": 25000,
+        "audio_kbps": 384,
+        "duracion_seg": 300,
+        "esperado_mb": 951.9
+      }
+    ],
+    "bitrate_discord": [
+      {
+        "nombre": "Clip 30 s a 10 MB con 128 kbps audio",
+        "objetivo_mb": 10.0,
+        "duracion_seg": 30,
+        "audio_kbps": 128,
+        "esperado_ok": true,
+        "esperado_video_kbps": 2485
+      },
+      {
+        "nombre": "Clip 90 s a 10 MB con 128 kbps audio",
+        "objetivo_mb": 10.0,
+        "duracion_seg": 90,
+        "audio_kbps": 128,
+        "esperado_ok": true,
+        "esperado_video_kbps": 743
+      },
+      {
+        "nombre": "Clip 120 s a 25 MB con 192 kbps audio",
+        "objetivo_mb": 25.0,
+        "duracion_seg": 120,
+        "audio_kbps": 192,
+        "esperado_ok": true,
+        "esperado_video_kbps": 1441
+      },
+      {
+        "nombre": "Clip 600 s a 8 MB con 128 kbps audio (excede piso mínimo)",
+        "objetivo_mb": 8.0,
+        "duracion_seg": 600,
+        "audio_kbps": 128,
+        "esperado_ok": false,
+        "esperado_video_kbps": null
+      },
+      {
+        "nombre": "Duración cero inválida",
+        "objetivo_mb": 10.0,
+        "duracion_seg": 0,
+        "audio_kbps": 128,
+        "esperado_ok": false,
+        "esperado_video_kbps": null
+      }
+    ]
+  }
+}

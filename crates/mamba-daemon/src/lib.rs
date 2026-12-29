@@ -1,0 +1,14 @@
+//! Biblioteca interna del daemon residente de Mamba (`mamba-daemon`).
+//!
+//! Expone la máquina de estados ([`state`]), persistencia SQLite WAL ([`db`]),
+//! despachador IPC ([`ipc_server`]), logging rotativo ([`logging`]), lanzador UI
+//! ([`ui_launcher`]) y adaptadores Win32 RAII encapsulados ([`sys`]).
+
+#![warn(missing_docs)]
+
+pub mod db;
+pub mod ipc_server;
+pub mod logging;
+pub mod state;
+pub mod sys;
+pub mod ui_launcher;
