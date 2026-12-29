@@ -140,8 +140,8 @@ impl AudioTrackEncoder for PortableAudioEncoder {
         }
         self.pending_l.resize(self.frame_samples, 0.0);
         self.pending_r.resize(self.frame_samples, 0.0);
-        let l_frame: Vec<f32> = self.pending_l.drain(..).collect();
-        let r_frame: Vec<f32> = self.pending_r.drain(..).collect();
+        let l_frame: Vec<f32> = std::mem::take(&mut self.pending_l);
+        let r_frame: Vec<f32> = std::mem::take(&mut self.pending_r);
         let frame_pts = self.next_pts.unwrap_or(Hns::ZERO);
         Ok(vec![self.empaquetar_frame(&l_frame, &r_frame, frame_pts)])
     }
