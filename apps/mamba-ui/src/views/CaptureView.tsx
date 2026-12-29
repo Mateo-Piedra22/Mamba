@@ -110,7 +110,7 @@ export function CaptureView({
     });
   };
 
-  const miniChannels = useMemo(() => channels.slice(0, 4), [channels]);
+  const miniChannels = useMemo(() => channels.slice(0, 8), [channels]);
 
   return (
     <div className="mx-auto max-w-6xl space-y-4">

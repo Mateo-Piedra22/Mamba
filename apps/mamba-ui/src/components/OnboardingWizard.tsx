@@ -5,6 +5,7 @@ import { estimarImpacto } from "../lib/costos";
 import {
   invocarDaemon,
   type AudioChannelConfig,
+  type AudioDevicesResult,
   type AudioSessionInfo,
   type FivemAudioMode,
   type ListAudioSessionsResult,
@@ -58,6 +59,10 @@ export function OnboardingWizard({
   const [recKey, setRecKey] = useState<string>(config?.hotkeys.toggle_recording ?? "Alt+F9");
   const [guardando, setGuardando] = useState<boolean>(false);
   const [audioCanales, setAudioCanales] = useState<AudioChannelConfig[]>([]);
+  const [audioDispositivos, setAudioDispositivos] = useState<AudioDevicesResult>({
+    outputs: [],
+    inputs: [],
+  });
   const [audioSesiones, setAudioSesiones] = useState<AudioSessionInfo[]>([]);
   const [audioAvisos, setAudioAvisos] = useState<string[]>([]);
   const [audioMsg, setAudioMsg] = useState<string | null>(null);
@@ -71,6 +76,15 @@ export function OnboardingWizard({
       setAudioCanales(res.channels);
       setAudioSesiones(res.sessions);
       setAudioAvisos(res.warnings);
+      try {
+        const devs = await invocarDaemon<AudioDevicesResult>("audio.list_devices");
+        setAudioDispositivos({
+          outputs: Array.isArray(devs?.outputs) ? devs.outputs : [],
+          inputs: Array.isArray(devs?.inputs) ? devs.inputs : [],
+        });
+      } catch {
+        setAudioDispositivos({ outputs: [], inputs: [] });
+      }
     } catch (err) {
       setAudioMsg(err instanceof Error ? err.message : "No se pudo consultar el audio del sistema");
     }
@@ -199,8 +213,12 @@ export function OnboardingWizard({
       muted: false,
       tracks: [1],
       mode: "include_tree",
+      source_exe: sesion.exe_name,
+      device_id: null,
     };
-    void actualizarCanal(nuevo, { mode: "include_tree" }).then(() => cargarAudio());
+    void actualizarCanal(nuevo, { mode: "include_tree", source_exe: sesion.exe_name }).then(() =>
+      cargarAudio(),
+    );
   };
 
   const primaryMonitor = targets?.monitors.find((m) => m.is_primary) ?? targets?.monitors[0];
@@ -378,17 +396,37 @@ export function OnboardingWizard({
               </label>
               <select
                 id="onb-mic-dispositivo"
-                value="default"
-                onChange={() => undefined}
-                className="mamba-border-strong w-full rounded-lg border bg-interactive px-3 py-2 text-xs text-text-primary"
+                value={
+                  canalMic?.device_id ??
+                  audioDispositivos.inputs.find((d) => d.is_default)?.id ??
+                  ""
+                }
+                disabled={!canalMic || audioDispositivos.inputs.length === 0}
+                onChange={(e) => {
+                  if (canalMic) {
+                    void actualizarCanal(canalMic, {
+                      device_id: e.target.value,
+                      mode: "microphone",
+                    });
+                  }
+                }}
+                className="mamba-border-strong w-full rounded-lg border bg-interactive px-3 py-2 text-xs text-text-primary disabled:opacity-60"
               >
-                <option value="default">
-                  Micrófono predeterminado de Windows (comunicaciones)
-                </option>
+                {audioDispositivos.inputs.length === 0 ? (
+                  <option value="">No se detectaron micrófonos activos</option>
+                ) : (
+                  audioDispositivos.inputs.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                      {d.is_default ? " (predeterminado)" : ""}
+                    </option>
+                  ))
+                )}
               </select>
               <p className="mt-1 text-[11px] text-text-muted">
-                Mamba captura el micrófono predeterminado del sistema. Para cambiar de equipo,
-                elegilo en Configuración → Sistema → Sonido de Windows.
+                {audioDispositivos.inputs.length === 0
+                  ? "Conectá un micrófono o verificá que esté habilitado en Sonido de Windows."
+                  : `Se detectaron ${audioDispositivos.inputs.length} entrada(s) de audio. La selección se guarda por canal.`}
               </p>
             </div>
             <VuMeterCanvas channelId="mic" vuFramesRef={vuFramesRef} height={20} label="Micrófono" />
@@ -518,6 +556,24 @@ export function OnboardingWizard({
                           {canal.display_name}
                         </span>
                         <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            aria-label={`Quitar canal ${canal.display_name}`}
+                            onClick={() => {
+                              void invocarDaemon("audio.remove_channel", {
+                                channel_id: canal.channel_id,
+                              })
+                                .then(() => cargarAudio())
+                                .catch((err: unknown) =>
+                                  setAudioMsg(
+                                    err instanceof Error ? err.message : "No se pudo quitar el canal",
+                                  ),
+                                );
+                            }}
+                            className="mamba-transition cursor-pointer rounded-md border border-transparent px-1.5 py-0.5 text-[11px] text-text-muted hover:bg-rec-soft hover:text-rec"
+                          >
+                            Quitar
+                          </button>
                           <button
                             type="button"
                             aria-pressed={canal.muted}

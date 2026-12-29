@@ -1,4 +1,4 @@
-import { useMemo, useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useMemo, useState, type MutableRefObject } from "react";
 import { IconMic, IconVolume } from "../components/Icons";
 import {
   ActionButton,
@@ -10,15 +10,19 @@ import {
 } from "../components/Primitives";
 import { VuMeterCanvas } from "../components/VuMeterCanvas";
 import { dbAPorcentaje, porcentajeADb } from "../lib/format";
-import type {
-  AudioChannelConfig,
-  AudioDspConfig,
-  AudioSessionInfo,
-  FivemAudioMode,
-  ListAudioSessionsResult,
-  SetAudioChannelParams,
-  TestMonitorResult,
-  VuMeterSample,
+import { daemonStore } from "../store/daemonStore";
+import {
+  invocarDaemon,
+  type AudioChannelConfig,
+  type AudioDevicesResult,
+  type AudioDspConfig,
+  type AudioSessionInfo,
+  type FivemAudioMode,
+  type ListAudioSessionsResult,
+  type RemoveChannelResult,
+  type SetAudioChannelParams,
+  type TestMonitorResult,
+  type VuMeterSample,
 } from "../lib/ipc";
 
 interface AudioViewProps {
@@ -84,6 +88,159 @@ export function AudioView({
   onToggleMicMonitor,
 }: AudioViewProps) {
   const [appPickerOpen, setAppPickerOpen] = useState(false);
+
+  const [dispositivos, setDispositivos] = useState<AudioDevicesResult | null>(null);
+  const [pruebaCanal, setPruebaCanal] = useState<{ channelId: string; mensaje: string } | null>(
+    null,
+  );
+  const [probandoCanal, setProbandoCanal] = useState<string | null>(null);
+
+  const cargarDispositivos = useCallback(async () => {
+    try {
+      const res = await invocarDaemon<AudioDevicesResult>("audio.list_devices");
+      setDispositivos({
+        outputs: Array.isArray(res?.outputs) ? res.outputs : [],
+        inputs: Array.isArray(res?.inputs) ? res.inputs : [],
+      });
+    } catch {
+      setDispositivos({ outputs: [], inputs: [] });
+    }
+  }, []);
+
+  useEffect(() => {
+    void cargarDispositivos();
+  }, [cargarDispositivos]);
+
+  const quitarCanal = async (channelId: string) => {
+    try {
+      const res = await invocarDaemon<RemoveChannelResult>("audio.remove_channel", {
+        channel_id: channelId,
+      });
+      if (res.ok) {
+        daemonStore.clearError();
+        await onRefreshSessions();
+      }
+    } catch {
+      // El error queda visible vía el store al refrescar
+    }
+  };
+
+  const probarCanal = async (canal: AudioChannelConfig) => {
+    if (canal.channel_id === "mic") {
+      await onToggleMicMonitor(!monitorStatus?.active);
+      return;
+    }
+    setProbandoCanal(canal.channel_id);
+    setPruebaCanal(null);
+    let picoMax = 0;
+    try {
+      for (let i = 0; i < 6; i += 1) {
+        const res = await invocarDaemon<ListAudioSessionsResult>("audio.list_sessions");
+        for (const ses of res.sessions) {
+          const coincide =
+            (canal.source_exe && ses.exe_name.toLowerCase() === canal.source_exe.toLowerCase()) ||
+            (!canal.source_exe &&
+              (ses.matched_family?.startsWith(canal.channel_id.split("-")[0] ?? canal.channel_id) ||
+                ses.exe_name.toLowerCase().includes(canal.channel_id.split("-")[0] ?? canal.channel_id) ||
+                ses.display_name.toLowerCase().includes(canal.display_name.toLowerCase().split(" ")[0] ?? "")));
+          if (coincide && ses.peak_level > picoMax) {
+            picoMax = ses.peak_level;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 450));
+      }
+      const db = picoMax > 0.0001 ? Math.round(20 * Math.log10(picoMax)) : -96;
+      setPruebaCanal({
+        channelId: canal.channel_id,
+        mensaje:
+          picoMax > 0.0001
+            ? `Señal detectada: ${db} dB (${Math.round(picoMax * 100)} %)`
+            : "Sin señal en los últimos 3 s",
+      });
+    } catch (err) {
+      setPruebaCanal({
+        channelId: canal.channel_id,
+        mensaje: err instanceof Error ? err.message : "No se pudo probar el canal",
+      });
+    } finally {
+      setProbandoCanal(null);
+    }
+  };
+
+  const aplicarFuente = (canal: AudioChannelConfig, valor: string) => {
+    if (canal.channel_id === "mic") {
+      void onUpdateChannel({
+        channel_id: canal.channel_id,
+        display_name: canal.display_name,
+        volume_db: canal.volume_db,
+        muted: canal.muted,
+        tracks: canal.tracks,
+        mode: "microphone",
+        dsp: canal.dsp,
+        device_id: valor,
+        source_exe: "",
+      });
+      return;
+    }
+    if (valor.startsWith("exe:")) {
+      const exe = valor.slice(4);
+      const ses = sessions.find((x) => x.exe_name === exe);
+      void onUpdateChannel({
+        channel_id: canal.channel_id,
+        display_name: ses ? ses.display_name || ses.exe_name : canal.display_name,
+        volume_db: canal.volume_db,
+        muted: canal.muted,
+        tracks: canal.tracks,
+        mode: "include_tree",
+        dsp: canal.dsp,
+        source_exe: exe,
+        device_id: "",
+      });
+    } else if (valor.startsWith("dev:")) {
+      const id = valor.slice(4);
+      const dev = (dispositivos?.outputs ?? []).find((d) => d.id === id);
+      void onUpdateChannel({
+        channel_id: canal.channel_id,
+        display_name: dev?.name ?? canal.display_name,
+        volume_db: canal.volume_db,
+        muted: canal.muted,
+        tracks: canal.tracks,
+        mode: "default_output_device",
+        dsp: canal.dsp,
+        source_exe: "",
+        device_id: id,
+      });
+    } else {
+      void onUpdateChannel({
+        channel_id: canal.channel_id,
+        display_name: canal.display_name,
+        volume_db: canal.volume_db,
+        muted: canal.muted,
+        tracks: canal.tracks,
+        mode: canal.channel_id.startsWith("fivem") ? "include_tree" : "include_tree_root",
+        dsp: canal.dsp,
+        source_exe: "",
+        device_id: "",
+      });
+    }
+  };
+
+  const agregarDispositivo = (deviceId: string, nombre: string, esEntrada: boolean) => {
+    const base = nombre.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const channelId = `${esEntrada ? "mic" : "salida"}-${base || deviceId.slice(-6)}`.slice(0, 48);
+    void onUpdateChannel({
+      channel_id: channelId,
+      display_name: nombre,
+      volume_db: 0,
+      muted: false,
+      tracks: esEntrada ? [1, 4] : [1],
+      mode: esEntrada ? "microphone" : "default_output_device",
+      device_id: deviceId,
+      source_exe: "",
+    });
+    setAppPickerOpen(false);
+  };
+
   const [exclusionMode, setExclusionMode] = useState(false);
 
   const channels = useMemo(() => audioState?.channels ?? [], [audioState]);
@@ -148,8 +305,10 @@ export function AudioView({
       display_name: sess.display_name || sess.exe_name,
       volume_db: exclusionMode ? -96 : 0,
       muted: exclusionMode,
-      tracks: exclusionMode ? [] : [1, 6],
+      tracks: exclusionMode ? [1] : [1, 6],
       mode: exclusionMode ? "exclude_tree" : "include_tree",
+      source_exe: sess.exe_name,
+      device_id: "",
     });
     setAppPickerOpen(false);
   };
@@ -350,6 +509,81 @@ export function AudioView({
                       </div>
                     </div>
 
+                    <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-text-secondary">
+                      <label className="flex min-w-0 flex-1 items-center gap-2">
+                        <span className="shrink-0">Fuente:</span>
+                        <select
+                          aria-label={`Fuente de audio para ${ch.display_name}`}
+                          value={
+                            ch.channel_id === "mic"
+                              ? (ch.device_id ?? (dispositivos?.inputs ?? []).find((d) => d.is_default)?.id ?? "")
+                              : ch.source_exe
+                                ? `exe:${ch.source_exe}`
+                                : ch.device_id
+                                  ? `dev:${ch.device_id}`
+                                  : ""
+                          }
+                          onChange={(e) => aplicarFuente(ch, e.target.value)}
+                          className="mamba-border-strong min-w-0 flex-1 rounded-md border bg-interactive px-2 py-1 text-[11px] text-text-primary"
+                        >
+                          {ch.channel_id === "mic" ? (
+                            (dispositivos?.inputs ?? []).length === 0 ? (
+                              <option value="">Micrófono predeterminado de Windows</option>
+                            ) : (
+                              (dispositivos?.inputs ?? []).map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  {d.name}
+                                  {d.is_default ? " (predeterminado)" : ""}
+                                </option>
+                              ))
+                            )
+                          ) : (
+                            <>
+                              <option value="">Automático ({ch.display_name})</option>
+                              {(dispositivos?.outputs ?? []).map((d) => (
+                                <option key={d.id} value={`dev:${d.id}`}>
+                                  Dispositivo: {d.name}
+                                </option>
+                              ))}
+                              {sessions
+                                .filter((x) => !x.is_internal_excluded)
+                                .map((x) => (
+                                  <option key={`exe:${x.exe_name}`} value={`exe:${x.exe_name}`}>
+                                    Proceso: {x.display_name || x.exe_name}
+                                  </option>
+                                ))}
+                            </>
+                          )}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void probarCanal(ch)}
+                        disabled={probandoCanal === ch.channel_id}
+                        className="mamba-border-venom mamba-transition shrink-0 cursor-pointer rounded-md border bg-venom-soft px-2 py-1 font-semibold text-venom disabled:opacity-50"
+                      >
+                        {probandoCanal === ch.channel_id
+                          ? "Probando..."
+                          : monitorStatus?.active && ch.channel_id === "mic"
+                            ? `Detener (${monitorStatus.remaining_secs}s)`
+                            : "Probar"}
+                      </button>
+                      {ch.channel_id !== "mic" ? (
+                        <button
+                          type="button"
+                          aria-label={`Quitar canal ${ch.display_name}`}
+                          onClick={() => void quitarCanal(ch.channel_id)}
+                          className="mamba-transition shrink-0 cursor-pointer rounded-md border border-transparent px-2 py-1 text-text-muted hover:bg-rec-soft hover:text-rec"
+                        >
+                          Quitar
+                        </button>
+                      ) : null}
+                    </div>
+                    {pruebaCanal?.channelId === ch.channel_id ? (
+                      <p className="mb-2 text-[11px] text-text-secondary" role="status">
+                        {pruebaCanal.mensaje}
+                      </p>
+                    ) : null}
                     <VuMeterCanvas
                       channelId={ch.channel_id}
                       vuFramesRef={vuFramesRef}
@@ -569,6 +803,42 @@ export function AudioView({
           </ActionButton>
         }
       >
+        <div className="mb-4 space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
+            Dispositivos de audio detectados
+          </p>
+          {(dispositivos?.outputs ?? []).length === 0 && (dispositivos?.inputs ?? []).length === 0 ? (
+            <p className="text-sm text-text-secondary">No se detectaron dispositivos WASAPI.</p>
+          ) : (
+            <ul className="space-y-1.5">
+              {(dispositivos?.outputs ?? []).map((d) => (
+                <li key={d.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate text-text-secondary">
+                    Salida · {d.name}
+                    {d.is_default ? " (predeterminado)" : ""}
+                  </span>
+                  <ActionButton size="sm" variant="secondary" onClick={() => agregarDispositivo(d.id, d.name, false)}>
+                    Agregar canal
+                  </ActionButton>
+                </li>
+              ))}
+              {(dispositivos?.inputs ?? []).map((d) => (
+                <li key={d.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate text-text-secondary">
+                    Entrada · {d.name}
+                    {d.is_default ? " (predeterminado)" : ""}
+                  </span>
+                  <ActionButton size="sm" variant="secondary" onClick={() => agregarDispositivo(d.id, d.name, true)}>
+                    Agregar canal
+                  </ActionButton>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-secondary">
+          Aplicaciones con audio
+        </p>
         {sessions.filter((s) => !s.is_internal_excluded).length === 0 ? (
           <p className="text-sm text-text-secondary">
             No se detectaron aplicaciones activas emitiendo audio en este momento. Reproducí sonido en el juego o app que quieras capturar y reintentá.

@@ -31,7 +31,9 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 | `audio.set_channel` | `{ channel_id, display_name?, volume_db, muted, tracks: u8[], mode?, dsp? }` | `{ ok: true, channel: AudioChannelConfig }` |
 | `audio.set_fivem_mode` | `{ mode: "unified" \| "pro_split" }` | `{ ok: true, mode, channels: AudioChannelConfig[] }` |
 | `audio.vu_snapshot` | `{}` | `{ sequence, shm_name, channels: VuMeterSample[] }` (lectura atómica del bloque Shared Memory VU) |
-| `audio.test_monitor` | `{ enabled: bool, duration_secs?: u8 }` | Devuelve `MambaError::Validacion` explícito mientras el monitoreo en vivo no esté implementado (no simula éxito) |
+| `audio.test_monitor` | `{ enabled: bool, duration_secs?: u8 }` | `{ active, remaining_secs, gain_reduction_db }` — captura real del micrófono predeterminado (WASAPI) y publica el pico en el bloque VU SHM |
+| `audio.list_devices` | `{}` | `{ outputs: AudioDeviceInfo[], inputs: AudioDeviceInfo[] }` — endpoints WASAPI activos con nombre e indicador de predeterminado |
+| `audio.remove_channel` | `{ channel_id: string }` | `{ ok: bool, channels: AudioChannelConfig[] }` (no permite quitar `mic`; persiste en `audio_channels.json`) |
 | `config.get` | `{}` | `{ config: MambaConfig, profiles: GameProfileItem[], storage_usage: StorageUsageSummary, data_dir }` |
 | `config.update` | `{ patch: PartialConfig }` | `{ applied: bool, restart_pipeline: bool, restart_required: bool, warnings: string[] }` (transaccional: valida sobre copia y persiste atómico; si falla, `config.toml` queda intacto) |
 | `profiles.save` | `{ action: "upsert" \| "delete", id?, name?, exe_pattern?, video_codec?, cqp_level?, fivem_mode?, replay_duration_secs? }` | `{ profiles: GameProfileItem[], saved?: GameProfileItem }` |

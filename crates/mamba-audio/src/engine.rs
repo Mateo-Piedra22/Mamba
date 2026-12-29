@@ -14,6 +14,7 @@ use mamba_common::audio::{
 };
 use mamba_common::constants::MAX_AUDIO_TRACK;
 use mamba_common::error::MambaError;
+use mamba_common::ipc::AudioDevicesResult;
 use mamba_common::ipc::{
     FivemAudioMode, ListAudioSessionsResult, SetAudioChannelParams, SetAudioChannelResult,
     SetFivemModeResult,
@@ -176,6 +177,8 @@ impl AudioEngine {
             tracks: vec![1, 4],
             mode: AudioCaptureMode::Microphone,
             dsp: Some(mic_dsp),
+            source_exe: None,
+            device_id: None,
         });
         self.registrar_canal(AudioChannelConfig {
             channel_id: "discord".to_owned(),
@@ -185,6 +188,8 @@ impl AudioEngine {
             tracks: vec![1, 5],
             mode: AudioCaptureMode::IncludeTreeRoot,
             dsp: None,
+            source_exe: None,
+            device_id: None,
         });
         self.registrar_canal(AudioChannelConfig {
             channel_id: "spotify".to_owned(),
@@ -194,6 +199,8 @@ impl AudioEngine {
             tracks: vec![1, 6],
             mode: AudioCaptureMode::IncludeTreeRoot,
             dsp: None,
+            source_exe: None,
+            device_id: None,
         });
 
         self.aplicar_canales_fivem(self.fivem_mode);
@@ -231,6 +238,8 @@ impl AudioEngine {
                     tracks: vec![1, 2],
                     mode: AudioCaptureMode::IncludeTree,
                     dsp: None,
+                    source_exe: None,
+                    device_id: None,
                 });
             }
             FivemAudioMode::ProSplit => {
@@ -243,6 +252,8 @@ impl AudioEngine {
                     tracks: vec![1, 2],
                     mode: AudioCaptureMode::IncludeTree,
                     dsp: None,
+                    source_exe: None,
+                    device_id: None,
                 });
                 self.registrar_canal(AudioChannelConfig {
                     channel_id: FIVEM_NUI_FAMILY_ID.to_owned(),
@@ -252,6 +263,8 @@ impl AudioEngine {
                     tracks: vec![1, 3],
                     mode: AudioCaptureMode::IncludeTree,
                     dsp: None,
+                    source_exe: None,
+                    device_id: None,
                 });
             }
         }
@@ -323,6 +336,28 @@ impl AudioEngine {
             .dsp
             .clone()
             .or_else(|| prev.and_then(|c| c.dsp.clone()));
+        let source_exe = match &params.source_exe {
+            Some(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            }
+            None => prev.and_then(|c| c.source_exe.clone()),
+        };
+        let device_id = match &params.device_id {
+            Some(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            }
+            None => prev.and_then(|c| c.device_id.clone()),
+        };
 
         let mut tracks = params.tracks.clone();
         tracks.sort_unstable();
@@ -336,6 +371,8 @@ impl AudioEngine {
             tracks,
             mode,
             dsp,
+            source_exe,
+            device_id,
         };
         cfg.validar()?;
 
@@ -377,6 +414,39 @@ impl AudioEngine {
             tracks.push(AudioTrackConfig::estandar(idx, name, codec, bitrate_kbps));
         }
         Ok(tracks)
+    }
+
+    /// Elimina un canal del mezclador (no permite quitar el micrófono base).
+    pub fn eliminar_canal(&mut self, channel_id: &str) -> bool {
+        if channel_id == "mic" {
+            return false;
+        }
+        self.live_controls.remove(channel_id);
+        self.channels.remove(channel_id).is_some()
+    }
+
+    /// Carga canales persistidos (personalizados) sobrescribiendo los existentes por id.
+    pub fn cargar_canales(&mut self, canales: Vec<AudioChannelConfig>) {
+        for canal in canales {
+            if canal.validar().is_ok() {
+                self.registrar_canal(canal);
+            }
+        }
+    }
+
+    /// Enumera dispositivos de salida y entrada activos del sistema vía WASAPI.
+    pub fn listar_dispositivos(&self) -> Result<AudioDevicesResult, MambaError> {
+        #[cfg(windows)]
+        {
+            crate::sys::devices::enumerar_dispositivos_audio()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(AudioDevicesResult {
+                outputs: Vec::new(),
+                inputs: Vec::new(),
+            })
+        }
     }
 
     /// Obtiene o crea el controlador atómico lock-free de un canal para pasar al mezclador.

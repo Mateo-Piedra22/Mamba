@@ -349,6 +349,12 @@ pub struct AudioChannelConfig {
     /// Configuración DSP opcional (activa en el canal de micrófono).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dsp: Option<AudioDspConfig>,
+    /// Ejecutable/proceso vinculado al canal (ej. `spotify.exe`); `None` = automático por familia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_exe: Option<String>,
+    /// Identificador del endpoint WASAPI vinculado (dispositivo de salida o micrófono).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 impl AudioChannelConfig {
@@ -443,6 +449,8 @@ mod tests {
             tracks: vec![1, 2],
             mode: AudioCaptureMode::IncludeTree,
             dsp: None,
+            source_exe: None,
+            device_id: None,
         };
         ch.validar()?;
         assert_eq!(ch.track_mask(), 0b0000_0011);

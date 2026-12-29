@@ -20,6 +20,8 @@
       "audio.set_fivem_mode",
       "audio.vu_snapshot",
       "audio.test_monitor",
+      "audio.list_devices",
+      "audio.remove_channel",
       "config.get",
       "config.update",
       "profiles.save",
@@ -53,11 +55,21 @@
     "sample_frame_headers": [
       {
         "payload_len": 16,
-        "header_le": [16, 0, 0, 0]
+        "header_le": [
+          16,
+          0,
+          0,
+          0
+        ]
       },
       {
         "payload_len": 300,
-        "header_le": [44, 1, 0, 0]
+        "header_le": [
+          44,
+          1,
+          0,
+          0
+        ]
       }
     ],
     "fnv1a_samples": [

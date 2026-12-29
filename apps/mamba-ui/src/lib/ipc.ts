@@ -36,6 +36,8 @@ export const IPC_METHODS = [
   "audio.set_fivem_mode",
   "audio.vu_snapshot",
   "audio.test_monitor",
+  "audio.list_devices",
+  "audio.remove_channel",
   "config.get",
   "config.update",
   "profiles.save",
@@ -428,6 +430,32 @@ export interface AudioChannelConfig {
   tracks: number[];
   mode: AudioCaptureMode;
   dsp?: AudioDspConfig;
+  source_exe?: string | null;
+  device_id?: string | null;
+}
+
+/** Dispositivo de audio enumerado por WASAPI. */
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_default?: boolean;
+}
+
+/** Respuesta de `audio.list_devices`. */
+export interface AudioDevicesResult {
+  outputs: AudioDeviceInfo[];
+  inputs: AudioDeviceInfo[];
+}
+
+/** Parámetros de `audio.remove_channel`. */
+export interface RemoveChannelParams {
+  channel_id: string;
+}
+
+/** Respuesta de `audio.remove_channel`. */
+export interface RemoveChannelResult {
+  ok: boolean;
+  channels: AudioChannelConfig[];
 }
 
 /** Respuesta del comando `audio.list_sessions`. */
@@ -448,6 +476,8 @@ export interface SetAudioChannelParams {
   tracks: number[];
   mode?: AudioCaptureMode;
   dsp?: AudioDspConfig;
+  source_exe?: string | null;
+  device_id?: string | null;
 }
 
 /** Respuesta del comando `audio.set_channel`. */

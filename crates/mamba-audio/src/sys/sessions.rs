@@ -345,10 +345,11 @@ pub fn enumerar_sesiones_wasapi(
         let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
             continue;
         };
-        // SAFETY: `IsSystemSoundsSession` retorna `S_OK` para sonidos del sistema (PID 0).
-        let is_sys = unsafe { ctrl2.IsSystemSoundsSession() }.is_ok();
+        // Nota: `IsSystemSoundsSession` devuelve S_OK (sistema) o S_FALSE (normal), y windows-rs
+        // mapea ambos a `Ok`, por lo que filtrar por `.is_ok()` descartaba TODAS las sesiones.
+        // Los sonidos del sistema tienen PID 0: alcanza con descartar ese caso.
         let pid_raw = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
-        if is_sys || pid_raw == 0 {
+        if pid_raw == 0 {
             continue;
         }
         let pid = Pid(pid_raw);

@@ -17,18 +17,19 @@ use std::time::{Duration, Instant};
 use mamba_audio::sys::loopback::{WasapiCaptureHandle, WasapiCaptureTarget};
 use mamba_audio::sys::sessions::AudioTopologySignals;
 use mamba_audio::{AudioEngine, VuSharedSink};
-use mamba_common::audio::EncodedAudioPacket;
+use mamba_common::audio::{AudioChannelConfig, EncodedAudioPacket};
 use mamba_common::config::{MambaConfig, ReplayStorageMode, VideoCodec};
 use mamba_common::constants::IPC_PROTOCOL_VERSION;
 use mamba_common::error::MambaError;
 use mamba_common::ipc::{
-    AddBookmarkParams, AddBookmarkResult, BookmarkItem, ClipAction, ClipSavedEvent,
-    CopyClipboardParams, CopyClipboardResult, DaemonMode, DaemonStatus, DismissWhatsNewParams,
-    DismissWhatsNewResult, ExportClipParams, ExportDiagnosticsParams, ExportProgressEvent,
-    FivemAudioMode, GameProfileItem, GetClipDetailParams, GetConfigResult, IpcEventName, IpcMethod,
-    IpcPushEvent, IpcRequest, IpcResponse, ListClipsParams, ListClipsResult, PingResult,
-    RunPruneParams, SaveProfileAction, SaveProfileParams, SaveProfileResult, SaveReplayParams,
-    SaveReplayResult, ScreenshotFormat, ScreenshotParams, ScreenshotResult, SetAudioChannelParams,
+    AddBookmarkParams, AddBookmarkResult, AudioDevicesResult, BookmarkItem, ClipAction,
+    ClipSavedEvent, CopyClipboardParams, CopyClipboardResult, DaemonMode, DaemonStatus,
+    DismissWhatsNewParams, DismissWhatsNewResult, ExportClipParams, ExportDiagnosticsParams,
+    ExportProgressEvent, FivemAudioMode, GameProfileItem, GetClipDetailParams, GetConfigResult,
+    IpcEventName, IpcMethod, IpcPushEvent, IpcRequest, IpcResponse, ListClipsParams,
+    ListClipsResult, PingResult, RemoveChannelParams, RemoveChannelResult, RunPruneParams,
+    SaveProfileAction, SaveProfileParams, SaveProfileResult, SaveReplayParams, SaveReplayResult,
+    ScreenshotFormat, ScreenshotParams, ScreenshotResult, SetAudioChannelParams,
     SetFivemModeParams, StartRecordingParams, StartRecordingResult, StateChangedEvent,
     StitchClipsParams, StopRecordingResult, TestMonitorParams, TestMonitorResult,
     ToggleReplayParams, ToggleReplayResult, TrayState, UpdateClipParams, UpdateClipResult,
@@ -290,7 +291,7 @@ impl DaemonContext {
 
         let detected_encoder = detectar_etiqueta_encoder_principal();
         let user_families = data_dir.join("app_families_user.toml");
-        let audio = AudioEngine::nuevo(
+        let mut audio = AudioEngine::nuevo(
             config.audio.fivem_mode,
             config.audio.mic_rnnoise_enabled,
             None,
@@ -312,6 +313,12 @@ impl DaemonContext {
                 config.audio.mic_rnnoise_enabled,
             )
         });
+        // Restaurar canales personalizados/ajustes persistidos de sesiones anteriores.
+        if let Ok(raw) = std::fs::read_to_string(data_dir.join("audio_channels.json"))
+            && let Ok(canales) = serde_json::from_str::<Vec<AudioChannelConfig>>(&raw)
+        {
+            audio.cargar_canales(canales);
+        }
 
         // BUG-A3-015: si el anillo falla al iniciar, el FSM no debe quedar en ReplayArmed sin buffer.
         let mut fsm_habilitado = config.replay.enabled_on_startup;
@@ -967,19 +974,69 @@ impl DaemonContext {
             }
             IpcMethod::AudioSetChannel => {
                 let params: SetAudioChannelParams = parse_params(req, "audio.set_channel")?;
-                let mut guard = self.bloquear()?;
-                let res = guard.audio.configurar_canal(&params)?;
-                if res.channel.channel_id == "mic" {
-                    guard.enviar_hud(HudCommand::SetMicStatus {
-                        muted: res.channel.muted,
-                        speaking_while_muted: false,
+                if params.channel_id.trim().is_empty() {
+                    return Err(MambaError::Validacion {
+                        campo: "channel_id".to_owned(),
+                        detalle: "el identificador del canal no puede estar vacío".to_owned(),
                     });
                 }
-                guard.audio_sessions_cache = None;
-                guard.emitir_evento(
-                    IpcEventName::AudioSessionsChanged,
-                    &json!({ "motivo": "audio.set_channel", "channel_id": res.channel.channel_id }),
-                );
+                let (res, canales) = {
+                    let mut guard = self.bloquear()?;
+                    let res = guard.audio.configurar_canal(&params)?;
+                    if res.channel.channel_id == "mic" {
+                        guard.enviar_hud(HudCommand::SetMicStatus {
+                            muted: res.channel.muted,
+                            speaking_while_muted: false,
+                        });
+                    }
+                    guard.audio_sessions_cache = None;
+                    guard.emitir_evento(
+                        IpcEventName::AudioSessionsChanged,
+                        &json!({ "motivo": "audio.set_channel", "channel_id": res.channel.channel_id }),
+                    );
+                    (res, guard.audio.canales())
+                };
+                self.persistir_canales(&canales);
+                serializar_valor(res)
+            }
+            IpcMethod::AudioRemoveChannel => {
+                let params: RemoveChannelParams = parse_params(req, "audio.remove_channel")?;
+                let channel_id = params.channel_id.trim().to_owned();
+                if channel_id.is_empty() {
+                    return Err(MambaError::Validacion {
+                        campo: "channel_id".to_owned(),
+                        detalle: "el identificador del canal no puede estar vacío".to_owned(),
+                    });
+                }
+                if channel_id == "mic" {
+                    return Err(MambaError::Validacion {
+                        campo: "channel_id".to_owned(),
+                        detalle: "el canal de micrófono no se puede eliminar".to_owned(),
+                    });
+                }
+                let (ok, canales) = {
+                    let mut guard = self.bloquear()?;
+                    let ok = guard.audio.eliminar_canal(&channel_id);
+                    guard.audio_sessions_cache = None;
+                    if ok {
+                        guard.emitir_evento(
+                            IpcEventName::AudioSessionsChanged,
+                            &json!({ "motivo": "audio.remove_channel", "channel_id": channel_id }),
+                        );
+                    }
+                    (ok, guard.audio.canales())
+                };
+                if ok {
+                    self.persistir_canales(&canales);
+                }
+                serializar_valor(RemoveChannelResult {
+                    ok,
+                    channels: canales,
+                })
+            }
+            IpcMethod::AudioListDevices => {
+                let guard = self.bloquear()?;
+                let res: AudioDevicesResult = guard.audio.listar_dispositivos()?;
                 serializar_valor(res)
             }
             IpcMethod::AudioSetFivemMode => {
@@ -1634,6 +1691,23 @@ impl DaemonContext {
             hud_ok,
             replay_ring_ok,
             last_error: self.salud.ultimo_error(),
+        }
+    }
+
+    fn persistir_canales(&self, canales: &[AudioChannelConfig]) {
+        let path = self.data_dir.join("audio_channels.json");
+        let tmp = path.with_extension("json.tmp");
+        match serde_json::to_string_pretty(canales) {
+            Ok(json) => {
+                if let Err(err) =
+                    std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &path))
+                {
+                    warn!(error = %err, "No se pudieron persistir los canales de audio");
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "No se pudieron serializar los canales de audio");
+            }
         }
     }
 

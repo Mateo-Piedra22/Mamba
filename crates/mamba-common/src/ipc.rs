@@ -75,6 +75,12 @@ pub enum IpcMethod {
     /// Activa o detiene la prueba de monitoreo de micrófono (5 s) con DSP.
     #[serde(rename = "audio.test_monitor")]
     AudioTestMonitor,
+    /// Enumera dispositivos de audio de salida y entrada de Windows (WASAPI).
+    #[serde(rename = "audio.list_devices")]
+    AudioListDevices,
+    /// Elimina un canal del mezclador de audio.
+    #[serde(rename = "audio.remove_channel")]
+    AudioRemoveChannel,
     /// Obtiene la configuración vigente, perfiles de juego y cuota de disco.
     #[serde(rename = "config.get")]
     ConfigGet,
@@ -142,6 +148,8 @@ impl IpcMethod {
         "audio.set_fivem_mode",
         "audio.vu_snapshot",
         "audio.test_monitor",
+        "audio.list_devices",
+        "audio.remove_channel",
         "config.get",
         "config.update",
         "profiles.save",
@@ -178,6 +186,8 @@ impl IpcMethod {
             Self::AudioSetFivemMode => "audio.set_fivem_mode",
             Self::AudioVuSnapshot => "audio.vu_snapshot",
             Self::AudioTestMonitor => "audio.test_monitor",
+            Self::AudioListDevices => "audio.list_devices",
+            Self::AudioRemoveChannel => "audio.remove_channel",
             Self::ConfigGet => "config.get",
             Self::ConfigUpdate => "config.update",
             Self::ProfilesSave => "profiles.save",
@@ -718,6 +728,49 @@ pub struct SetAudioChannelParams {
     /// Configuración DSP opcional (aplicable al micrófono).
     #[serde(default)]
     pub dsp: Option<AudioDspConfig>,
+    /// Ejecutable/proceso vinculado al canal (cadena vacía desvincula).
+    #[serde(default)]
+    pub source_exe: Option<String>,
+    /// Identificador de endpoint WASAPI vinculado (cadena vacía desvincula).
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+/// Información de un dispositivo de audio enumerado por WASAPI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    /// Identificador único del endpoint (`{0.0.0.00000000}.{...}`).
+    pub id: String,
+    /// Nombre legible del dispositivo (ej. `USB Gaming Headset`).
+    pub name: String,
+    /// Indica si es el endpoint predeterminado actual para su dirección.
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Respuesta de `audio.list_devices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevicesResult {
+    /// Dispositivos de salida (render) activos.
+    pub outputs: Vec<AudioDeviceInfo>,
+    /// Dispositivos de entrada (micrófonos) activos.
+    pub inputs: Vec<AudioDeviceInfo>,
+}
+
+/// Parámetros de `audio.remove_channel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveChannelParams {
+    /// Identificador del canal a eliminar.
+    pub channel_id: String,
+}
+
+/// Respuesta de `audio.remove_channel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoveChannelResult {
+    /// Confirma que el canal fue eliminado.
+    pub ok: bool,
+    /// Canales restantes del mezclador.
+    pub channels: Vec<AudioChannelConfig>,
 }
 
 /// Respuesta del comando `audio.set_channel`.

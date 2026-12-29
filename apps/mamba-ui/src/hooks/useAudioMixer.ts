@@ -113,7 +113,7 @@ export function useAudioMixer(active = true, pollVu = true): UseAudioMixerResult
     void refrescarSesiones();
     const timer = window.setInterval(() => {
       void refrescarSesiones();
-    }, 3_000);
+    }, 1_500);
     return () => {
       window.clearInterval(timer);
     };
