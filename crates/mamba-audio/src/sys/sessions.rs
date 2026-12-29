@@ -17,7 +17,7 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE, EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2,
     IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
     IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    eConsole, eRender,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -70,23 +70,16 @@ impl IMMNotificationClient_Impl for MambaDeviceNotificationClient_Impl {
         _pwstrdeviceid: &PCWSTR,
         _dwnewstate: DEVICE_STATE,
     ) -> WinResult<()> {
-        self.signals
-            .default_device_generation
-            .fetch_add(1, Ordering::Release);
+        // Solo se reacciona a cambios del endpoint por defecto (ver OnDefaultDeviceChanged)
+        // para evitar tormentas de reinicio por dispositivos ajenos.
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
-        self.signals
-            .default_device_generation
-            .fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
-        self.signals
-            .default_device_generation
-            .fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -96,6 +89,11 @@ impl IMMNotificationClient_Impl for MambaDeviceNotificationClient_Impl {
         role: ERole,
         _pwstrdefaultdeviceid: &PCWSTR,
     ) -> WinResult<()> {
+        let flujo_relevante = flow == eRender || flow == eCapture;
+        let rol_relevante = role == eConsole || role == eMultimedia || role == eCommunications;
+        if !flujo_relevante || !rol_relevante {
+            return Ok(());
+        }
         debug!(
             ?flow,
             ?role,

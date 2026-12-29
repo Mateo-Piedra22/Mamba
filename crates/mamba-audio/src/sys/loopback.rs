@@ -9,9 +9,10 @@
 
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use mamba_common::audio::AudioCaptureMode;
 use mamba_common::constants::AUDIO_SAMPLE_RATE_HZ;
@@ -19,10 +20,10 @@ use mamba_common::error::MambaError;
 use mamba_common::types::Pid;
 use rtrb::Producer;
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_IN_USE,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -38,10 +39,10 @@ use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0};
 use windows::Win32::System::Com::{
-    BLOB, CLSCTX_ALL, CoCreateInstance, IAgileObject, IAgileObject_Impl,
+    BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IAgileObject, IAgileObject_Impl,
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
-use windows::Win32::System::Variant::VT_BLOB;
+use windows::Win32::System::Variant::{VT_BLOB, VT_EMPTY};
 use windows::core::{HRESULT, Interface, Ref, Result as WinResult, implement};
 
 use crate::sys::guards::{AudioComGuard, MmcssGuard, Win32HandleGuard};
@@ -63,13 +64,31 @@ pub enum WasapiCaptureTarget {
     DefaultMicrophone,
 }
 
+/// Estado de salud observable de un capturador WASAPI activo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureHealth {
+    /// El endpoint fue invalidado (hot-swap de audio) y el capturador se está reinicializando.
+    pub invalidated: bool,
+    /// Una app externa bloqueó el dispositivo en Modo Exclusivo.
+    pub exclusive_conflict: bool,
+    /// Errores transitorios de captura (`GetBuffer`/`Initialize`/etc.) contabilizados.
+    pub capture_errors: u64,
+    /// Frames estéreo descartados porque el ring SPSC estaba lleno.
+    pub frames_dropped: u64,
+    /// Paquetes con `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`.
+    pub discontinuities: u64,
+}
+
 /// Capturador WASAPI en ejecución sobre su hilo MMCSS `"Pro Audio"`.
 pub struct WasapiCaptureHandle {
     stop_flag: Arc<AtomicBool>,
-    /// Señal atómica si el endpoint fue invalidado por hot-swap (permite re-inicializar limpio).
+    /// Señal atómica si el endpoint fue invalidado por hot-swap (no se limpia sola).
     device_invalidated: Arc<AtomicBool>,
     /// Señal atómica si una app externa bloqueó el dispositivo en Exclusive Mode.
     exclusive_mode_conflict: Arc<AtomicBool>,
+    capture_errors: Arc<AtomicU64>,
+    frames_dropped: Arc<AtomicU64>,
+    discontinuities: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -83,15 +102,23 @@ impl WasapiCaptureHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let device_invalidated = Arc::new(AtomicBool::new(false));
         let exclusive_mode_conflict = Arc::new(AtomicBool::new(false));
+        let capture_errors = Arc::new(AtomicU64::new(0));
+        let frames_dropped = Arc::new(AtomicU64::new(0));
+        let discontinuities = Arc::new(AtomicU64::new(0));
 
         let stop_w = Arc::clone(&stop_flag);
         let inv_w = Arc::clone(&device_invalidated);
         let exc_w = Arc::clone(&exclusive_mode_conflict);
+        let err_w = Arc::clone(&capture_errors);
+        let drop_w = Arc::clone(&frames_dropped);
+        let disc_w = Arc::clone(&discontinuities);
 
         let worker = thread::Builder::new()
             .name("mamba-wasapi-cap".to_owned())
             .spawn(move || {
-                ejecutar_hilo_wasapi(target, producer, &stop_w, &inv_w, &exc_w, &signals);
+                ejecutar_hilo_wasapi(
+                    target, producer, &stop_w, &inv_w, &exc_w, &err_w, &drop_w, &disc_w, &signals,
+                );
             })
             .map_err(|source| MambaError::Io {
                 contexto: "lanzar hilo de captura WASAPI".to_owned(),
@@ -102,6 +129,9 @@ impl WasapiCaptureHandle {
             stop_flag,
             device_invalidated,
             exclusive_mode_conflict,
+            capture_errors,
+            frames_dropped,
+            discontinuities,
             worker: Some(worker),
         })
     }
@@ -116,6 +146,18 @@ impl WasapiCaptureHandle {
     #[must_use]
     pub fn hay_conflicto_exclusivo(&self) -> bool {
         self.exclusive_mode_conflict.load(Ordering::Acquire)
+    }
+
+    /// Instantánea consistente del estado de salud de la captura.
+    #[must_use]
+    pub fn salud(&self) -> CaptureHealth {
+        CaptureHealth {
+            invalidated: self.device_invalidated.load(Ordering::Acquire),
+            exclusive_conflict: self.exclusive_mode_conflict.load(Ordering::Acquire),
+            capture_errors: self.capture_errors.load(Ordering::Relaxed),
+            frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+            discontinuities: self.discontinuities.load(Ordering::Relaxed),
+        }
     }
 
     /// Detiene ordenadamente el hilo de captura WASAPI.
@@ -140,17 +182,28 @@ struct SendAudioClient(IAudioClient);
 
 // SAFETY: `IAudioClient` activado mediante `ActivateAudioInterfaceAsync` en un apartamento
 // COM MTA (`IAgileObject`) se transfiere una única vez del callback de completado al hilo
-// que espera sobre el Win32 Event `event_guard`.
+// que espera sobre el Win32 Event compartido.
 unsafe impl Send for SendAudioClient {}
+
+/// Evento Win32 compartido entre el hilo que espera y el callback COM asíncrono.
+///
+/// El callback mantiene un `Arc` del evento: si la espera expira, el evento sigue vivo hasta
+/// que Windows libera el handler al completar la activación, evitando `SetEvent` sobre un
+/// handle cerrado o reutilizado.
+struct SharedActivationEvent(Win32HandleGuard);
+
+// SAFETY: `HANDLE` de evento Win32 es un objeto kernel seguro de usar entre hilos.
+unsafe impl Send for SharedActivationEvent {}
+// SAFETY: `SetEvent`/`WaitForSingleObject` sobre un evento manual-reset son thread-safe.
+unsafe impl Sync for SharedActivationEvent {}
 
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
 struct ProcessLoopbackActivationHandler {
-    event: HANDLE,
+    event: Arc<SharedActivationEvent>,
     result: Arc<Mutex<Option<Result<SendAudioClient, MambaError>>>>,
 }
 
-// SAFETY: `event` es un handle Win32 válido mientras dura la espera en `activar_process_loopback`
-// y `result` está protegido por `Arc<Mutex<...>>`.
+// SAFETY: `event` es un `Arc` de un handle Win32 válido y `result` está protegido por `Arc<Mutex<...>>`.
 unsafe impl Send for ProcessLoopbackActivationHandler {}
 // SAFETY: acceso exclusivo sincronizado por Win32 Event y Mutex en la fase de inicialización (no hot path).
 unsafe impl Sync for ProcessLoopbackActivationHandler {}
@@ -193,9 +246,55 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackActivation
         if let Ok(mut guard) = self.result.lock() {
             *guard = Some(outcome);
         }
-        // SAFETY: señala el evento de completado esperado en `activar_process_loopback`.
-        let _ = unsafe { SetEvent(self.event) };
+        // SAFETY: `self.event` permanece vivo mientras el handler COM exista y señala la espera.
+        let _ = unsafe { SetEvent(self.event.0.raw()) };
         Ok(())
+    }
+}
+
+/// Guarda RAII de un `PROPVARIANT` `VT_BLOB` que apunta a un buffer en pila.
+///
+/// En `Drop` anula el blob y marca `VT_EMPTY` para que el destructor de `PROPVARIANT` no llame
+/// `CoTaskMemFree` sobre memoria de pila.
+struct PropVariantBlobGuard {
+    prop: PROPVARIANT,
+}
+
+impl PropVariantBlobGuard {
+    fn nuevo_pila(params: &mut AUDIOCLIENT_ACTIVATION_PARAMS) -> Self {
+        let mut prop = PROPVARIANT::default();
+        // SAFETY: inicializamos la unión `VT_BLOB` apuntando a `params` (vive en el llamador
+        // hasta después del `Drop` de este guard) con el tamaño exacto del struct.
+        unsafe {
+            let inner = PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: std::mem::zeroed(),
+            };
+            prop.Anonymous = PROPVARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(inner),
+            };
+            (*prop.Anonymous.Anonymous).Anonymous.blob = BLOB {
+                cbSize: u32::try_from(size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>()).unwrap_or(0),
+                pBlobData: (params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>(),
+            };
+        }
+        Self { prop }
+    }
+}
+
+impl Drop for PropVariantBlobGuard {
+    fn drop(&mut self) {
+        // SAFETY: ponemos `VT_EMPTY` y blob nulo antes de que corra el Drop de `PROPVARIANT`.
+        unsafe {
+            (*self.prop.Anonymous.Anonymous).vt = VT_EMPTY;
+            (*self.prop.Anonymous.Anonymous).Anonymous.blob = BLOB {
+                cbSize: 0,
+                pBlobData: std::ptr::null_mut(),
+            };
+        }
     }
 }
 
@@ -217,66 +316,47 @@ pub fn activar_process_loopback(pid: Pid, exclude: bool) -> Result<IAudioClient,
         },
     };
 
-    // Construimos PROPVARIANT VT_BLOB apuntando a `params` (vive durante toda la llamada)
-    let mut prop = PROPVARIANT::default();
-    // SAFETY: inicializamos los campos estándar de unión VT_BLOB de `PROPVARIANT` apuntando
-    // a `params` en pila, cuyo tamaño coincide exactamente con `size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>()`.
-    unsafe {
-        let inner = PROPVARIANT_0_0 {
-            vt: VT_BLOB,
-            wReserved1: 0,
-            wReserved2: 0,
-            wReserved3: 0,
-            Anonymous: std::mem::zeroed(),
-        };
-        prop.Anonymous = PROPVARIANT_0 {
-            Anonymous: std::mem::ManuallyDrop::new(inner),
-        };
-        (*prop.Anonymous.Anonymous).Anonymous.blob = BLOB {
-            cbSize: u32::try_from(size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>()).unwrap_or(0),
-            pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>(),
-        };
-    }
-
+    // El evento se crea antes del blob y se comparte con el callback COM mediante Arc.
     // SAFETY: crea un evento manual-reset Win32 liberado por `Win32HandleGuard`.
     let event =
         unsafe { CreateEventW(None, true, false, None) }.map_err(|e| MambaError::Audio {
             detalle: format!("CreateEventW falló para Process Loopback: {e}"),
         })?;
-    let event_guard = Win32HandleGuard(event);
+    let event_shared = Arc::new(SharedActivationEvent(Win32HandleGuard(event)));
+
+    let prop_guard = PropVariantBlobGuard::nuevo_pila(&mut params);
 
     let result_slot: Arc<Mutex<Option<Result<SendAudioClient, MambaError>>>> =
         Arc::new(Mutex::new(None));
     let handler: IActivateAudioInterfaceCompletionHandler = ProcessLoopbackActivationHandler {
-        event: event_guard.raw(),
+        event: Arc::clone(&event_shared),
         result: Arc::clone(&result_slot),
     }
     .into();
 
+    // `_op` mantiene viva la operación; Windows también conserva una referencia al handler hasta
+    // invocar `ActivateCompleted`, por lo que el evento sigue válido aunque expirase la espera.
     // SAFETY: `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` es el identificador oficial de Microsoft,
-    // `prop` es válido durante la invocación y esperamos explícitamente el evento antes de soltarlo.
+    // `prop_guard` es válido durante la invocación y `handler` implementa `IAgileObject`.
     let _op = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&prop),
+            Some(&prop_guard.prop),
             &handler,
         )
     }
-    .map_err(|e| {
-        // Anulamos el blob antes del Drop de PROPVARIANT para no liberar memoria de pila
-        limpiar_propvariant_blob_pila(&mut prop);
-        MambaError::Audio {
-            detalle: format!(
-                "ActivateAudioInterfaceAsync falló para PID {}: {e}",
-                pid.raw()
-            ),
-        }
+    .map_err(|e| MambaError::Audio {
+        detalle: format!(
+            "ActivateAudioInterfaceAsync falló para PID {}: {e}",
+            pid.raw()
+        ),
     })?;
 
-    // SAFETY: esperamos hasta 2 segundos la activación asíncrona antes de liberar `params`.
-    let wait = unsafe { WaitForSingleObject(event_guard.raw(), 2_000) };
-    limpiar_propvariant_blob_pila(&mut prop);
+    // SAFETY: esperamos hasta 2 segundos la activación asíncrona; el handler compartido mantiene
+    // el evento vivo si el callback llega tarde.
+    let wait = unsafe { WaitForSingleObject(event_shared.0.raw(), 2_000) };
+    drop(prop_guard);
 
     if wait != WAIT_OBJECT_0 {
         return Err(MambaError::Audio {
@@ -295,18 +375,6 @@ pub fn activar_process_loopback(pid: Pid, exclude: bool) -> Result<IAudioClient,
             detalle: "ActivateAudioInterfaceAsync concluyó sin resultado".to_owned(),
         })?
         .map(|wrapped| wrapped.0)
-}
-
-fn limpiar_propvariant_blob_pila(prop: &mut PROPVARIANT) {
-    // SAFETY: ponemos `vt = VT_EMPTY` (0) y puntero nulo para evitar que `Drop` de `PROPVARIANT`
-    // intente liberar con `CoTaskMemFree` un struct que vive en nuestra pila.
-    unsafe {
-        (*prop.Anonymous.Anonymous).Anonymous.blob = BLOB {
-            cbSize: 0,
-            pBlobData: std::ptr::null_mut(),
-        };
-        (*prop.Anonymous.Anonymous).vt = windows::Win32::System::Variant::VT_EMPTY;
-    }
 }
 
 fn crear_formato_f32_48k_stereo() -> WAVEFORMATEXTENSIBLE {
@@ -386,12 +454,111 @@ fn abrir_audio_client(target: &WasapiCaptureTarget) -> Result<(IAudioClient, boo
     }
 }
 
+/// Empuja frames estéreo completos al ring SPSC; nunca corta a mitad de frame L/R.
+///
+/// Devuelve la cantidad de frames descartados por ring lleno.
+fn empujar_frames_estereo(producer: &mut Producer<f32>, samples: &[f32]) -> u64 {
+    let total_frames = samples.len() / 2;
+    let mut descartados = 0u64;
+    for (idx, frame) in samples.chunks_exact(2).enumerate() {
+        // Verificar espacio para ambos canales antes de empujar evita desalineación L/R.
+        if producer.slots() < 2 {
+            descartados = u64::try_from(total_frames - idx).unwrap_or(u64::MAX);
+            break;
+        }
+        let _ = producer.push(frame[0]);
+        let _ = producer.push(frame[1]);
+    }
+    descartados
+}
+
+fn empujar_silencio_estereo(producer: &mut Producer<f32>, total_frames: usize) -> u64 {
+    let mut descartados = 0u64;
+    for idx in 0..total_frames {
+        if producer.slots() < 2 {
+            descartados = u64::try_from(total_frames - idx).unwrap_or(u64::MAX);
+            break;
+        }
+        let _ = producer.push(0.0);
+        let _ = producer.push(0.0);
+    }
+    descartados
+}
+
+fn formato_float_estereo_ptr(fmt: *const WAVEFORMATEX) -> bool {
+    if fmt.is_null() {
+        return false;
+    }
+    // SAFETY: `fmt` apunta a un WAVEFORMATEX válido devuelto por WASAPI.
+    let wfx = unsafe { &*fmt };
+    if wfx.nChannels != 2 || wfx.wBitsPerSample != 32 {
+        return false;
+    }
+    // WAVE_FORMAT_IEEE_FLOAT = 0x0003; WAVE_FORMAT_EXTENSIBLE = 0xFFFE.
+    if wfx.wFormatTag == 0x0003 {
+        return true;
+    }
+    if wfx.wFormatTag != 0xFFFE || wfx.cbSize < 22 {
+        return false;
+    }
+    // SAFETY: el formato declaró `WAVE_FORMAT_EXTENSIBLE` con extensión de 22 bytes; el campo
+    // `SubFormat` puede estar desalineado dentro del struct empaquetado, se copia con read_unaligned.
+    let subformat = unsafe {
+        let ext = fmt.cast::<WAVEFORMATEXTENSIBLE>();
+        std::ptr::read_unaligned(std::ptr::addr_of!((*ext).SubFormat))
+    };
+    subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+}
+
+fn inicializar_cliente(client: &IAudioClient, flags: u32) -> Result<(), windows::core::Error> {
+    let format = crear_formato_f32_48k_stereo();
+    // SAFETY: `format.Format` apunta al `WAVEFORMATEXTENSIBLE` válido en pila.
+    let inicial = unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            200_000,
+            0,
+            (&format as *const WAVEFORMATEXTENSIBLE).cast::<WAVEFORMATEX>(),
+            None,
+        )
+    };
+    if inicial.is_ok() {
+        return Ok(());
+    }
+    // Fallback con el formato de mezcla del endpoint si AUTOCONVERTPCM no fue aceptado.
+    // SAFETY: `GetMixFormat` devuelve un bloque asignado con `CoTaskMemAlloc`.
+    if let Ok(mix_ptr) = unsafe { client.GetMixFormat() }
+        && !mix_ptr.is_null()
+    {
+        let es_compatible = formato_float_estereo_ptr(mix_ptr);
+        let mut reintento_ok = false;
+        if es_compatible {
+            // SAFETY: `mix_ptr` es un WAVEFORMATEX válido del endpoint.
+            reintento_ok = unsafe {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, mix_ptr, None)
+            }
+            .is_ok();
+        }
+        // SAFETY: libera el bloque devuelto por GetMixFormat.
+        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+        if reintento_ok {
+            return Ok(());
+        }
+    }
+    inicial
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ejecutar_hilo_wasapi(
     target: WasapiCaptureTarget,
     mut producer: Producer<f32>,
     stop_flag: &AtomicBool,
     device_invalidated: &AtomicBool,
     exclusive_mode_conflict: &AtomicBool,
+    capture_errors: &AtomicU64,
+    frames_dropped: &AtomicU64,
+    discontinuities: &AtomicU64,
     signals: &AudioTopologySignals,
 ) {
     let Ok(_com) = AudioComGuard::inicializar() else {
@@ -401,18 +568,24 @@ fn ejecutar_hilo_wasapi(
     let _mmcss = MmcssGuard::entrar_pro_audio().ok();
 
     let mut last_gen = signals.device_gen();
+    let mut backoff_ms: u64 = 120;
+    let mut intentos_fallidos: u64 = 0;
 
     while !stop_flag.load(Ordering::Acquire) {
         let (client, is_loopback) = match abrir_audio_client(&target) {
             Ok(pair) => pair,
             Err(err) => {
-                debug!(error = %err, ?target, "Esperando disponibilidad de endpoint WASAPI");
-                thread::sleep(std::time::Duration::from_millis(120));
+                loguear_reintento(
+                    &mut intentos_fallidos,
+                    &mut backoff_ms,
+                    &err,
+                    &target,
+                    false,
+                );
                 continue;
             }
         };
 
-        let format = crear_formato_f32_48k_stereo();
         let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -420,61 +593,91 @@ fn ejecutar_hilo_wasapi(
             flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
 
-        // 20 ms de buffer compartido (200_000 HNS)
-        // SAFETY: `format.Format` apunta al `WAVEFORMATEXTENSIBLE` válido en pila.
-        let init_res = unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                200_000,
-                0,
-                (&format as *const WAVEFORMATEXTENSIBLE).cast::<WAVEFORMATEX>(),
-                None,
-            )
-        };
-        if let Err(err) = init_res {
+        if let Err(err) = inicializar_cliente(&client, flags) {
             if err.code() == AUDCLNT_E_DEVICE_IN_USE {
                 exclusive_mode_conflict.store(true, Ordering::Release);
                 warn!(
                     ?target,
                     "Conflicto de Modo Exclusivo detectado en dispositivo de audio"
                 );
-            } else {
-                warn!(error = %err, ?target, "IAudioClient::Initialize falló");
             }
-            thread::sleep(std::time::Duration::from_millis(200));
+            loguear_reintento(
+                &mut intentos_fallidos,
+                &mut backoff_ms,
+                &err,
+                &target,
+                false,
+            );
             continue;
         }
         exclusive_mode_conflict.store(false, Ordering::Release);
 
         // SAFETY: crea evento de notificación de paquetes de WASAPI.
         let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else {
-            break;
+            capture_errors.fetch_add(1, Ordering::Relaxed);
+            loguear_fallo_etapa(
+                &mut intentos_fallidos,
+                &mut backoff_ms,
+                &target,
+                "CreateEventW",
+            );
+            continue;
         };
         let ev_guard = Win32HandleGuard(ev);
 
         // SAFETY: asocia el evento válido al cliente WASAPI antes de `Start`.
-        if unsafe { client.SetEventHandle(ev_guard.raw()) }.is_err() {
-            break;
+        if let Err(err) = unsafe { client.SetEventHandle(ev_guard.raw()) } {
+            capture_errors.fetch_add(1, Ordering::Relaxed);
+            loguear_reintento(
+                &mut intentos_fallidos,
+                &mut backoff_ms,
+                &err,
+                &target,
+                false,
+            );
+            continue;
         }
 
         // SAFETY: obtiene la interfaz `IAudioCaptureClient` del cliente inicializado.
-        let Ok(capture_client) = (unsafe { client.GetService::<IAudioCaptureClient>() }) else {
-            break;
+        let capture_client = match unsafe { client.GetService::<IAudioCaptureClient>() } {
+            Ok(c) => c,
+            Err(err) => {
+                capture_errors.fetch_add(1, Ordering::Relaxed);
+                loguear_reintento(
+                    &mut intentos_fallidos,
+                    &mut backoff_ms,
+                    &err,
+                    &target,
+                    false,
+                );
+                continue;
+            }
         };
 
         // SAFETY: inicia la captura de audio.
-        if unsafe { client.Start() }.is_err() {
-            break;
+        if let Err(err) = unsafe { client.Start() } {
+            capture_errors.fetch_add(1, Ordering::Relaxed);
+            loguear_reintento(
+                &mut intentos_fallidos,
+                &mut backoff_ms,
+                &err,
+                &target,
+                false,
+            );
+            continue;
         }
+
+        // Stream activo: reiniciamos backoff y contamos intentos exitosos.
+        backoff_ms = 120;
+        intentos_fallidos = 0;
+        let mut necesita_reinicio = false;
 
         // HOT PATH REAL-TIME: cero alocaciones, cero Mutex::lock()
         while !stop_flag.load(Ordering::Acquire) {
             let current_gen = signals.device_gen();
-            if current_gen != last_gen
-                && !matches!(target, WasapiCaptureTarget::ProcessLoopback { .. })
-            {
-                // Hot-swap detectado por IMMNotificationClient: re-inicializamos limpiamente
+            if current_gen != last_gen {
+                // Hot-swap de dispositivo por defecto: reabre también Process Loopback para
+                // seguir el endpoint de salida actual.
                 last_gen = current_gen;
                 device_invalidated.store(true, Ordering::Release);
                 break;
@@ -483,6 +686,7 @@ fn ejecutar_hilo_wasapi(
             // SAFETY: espera evento WASAPI con timeout de 20 ms para reaccionar rápido a stop_flag.
             let _ = unsafe { WaitForSingleObject(ev_guard.raw(), 20) };
 
+            let mut error_lectura = false;
             loop {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut num_frames = 0u32;
@@ -507,14 +711,13 @@ fn ejecutar_hilo_wasapi(
                             break;
                         }
                         let is_silent = (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                        if (buf_flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
+                            discontinuities.fetch_add(1, Ordering::Relaxed);
+                        }
                         let total_floats = (num_frames as usize).saturating_mul(2);
 
-                        if is_silent || data_ptr.is_null() {
-                            for _ in 0..total_floats {
-                                if producer.push(0.0).is_err() {
-                                    break;
-                                }
-                            }
+                        let descartados = if is_silent || data_ptr.is_null() {
+                            empujar_silencio_estereo(&mut producer, num_frames as usize)
                         } else {
                             // SAFETY: WASAPI entrega `num_frames` frames Float32 estéreo (`2 * num_frames` f32)
                             // cuando el formato inicializado fue IEEE Float 32-bit 2ch.
@@ -524,11 +727,10 @@ fn ejecutar_hilo_wasapi(
                                     total_floats,
                                 )
                             };
-                            for &s in samples {
-                                if producer.push(s).is_err() {
-                                    break;
-                                }
-                            }
+                            empujar_frames_estereo(&mut producer, samples)
+                        };
+                        if descartados > 0 {
+                            frames_dropped.fetch_add(descartados, Ordering::Relaxed);
                         }
 
                         // SAFETY: libera exactamente `num_frames` entregados por `GetBuffer`.
@@ -536,21 +738,91 @@ fn ejecutar_hilo_wasapi(
                     }
                     Err(err) if err.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
                         device_invalidated.store(true, Ordering::Release);
+                        necesita_reinicio = true;
                         break;
                     }
                     Err(_) => {
-                        // AUDCLNT_S_BUFFER_EMPTY o sin más paquetes pendientes en este ciclo
+                        // AUDCLNT_S_BUFFER_EMPTY o error transitorio: reintenta en el próximo evento.
+                        error_lectura = true;
                         break;
                     }
                 }
             }
 
-            if device_invalidated.swap(false, Ordering::AcqRel) {
+            if error_lectura {
+                capture_errors.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            if necesita_reinicio {
                 break;
             }
         }
 
         // SAFETY: detiene el stream WASAPI antes de soltarlo o re-inicializar tras hot-swap.
         let _ = unsafe { client.Stop() };
+    }
+}
+
+fn loguear_reintento<T: std::fmt::Display>(
+    intentos: &mut u64,
+    backoff_ms: &mut u64,
+    err: &T,
+    target: &WasapiCaptureTarget,
+    es_error_lectura: bool,
+) {
+    let actual = *intentos;
+    *intentos = actual.saturating_add(1);
+    // Rate-limit: loguea el primero, y luego cada 8 intentos para no inundar el log.
+    if actual == 0 || actual.is_multiple_of(8) {
+        if es_error_lectura {
+            warn!(error = %err, ?target, intentos = *intentos, "Error transitorio en captura WASAPI");
+        } else {
+            debug!(error = %err, ?target, intentos = *intentos, "Reintentando apertura WASAPI");
+        }
+    }
+    thread::sleep(Duration::from_millis(*backoff_ms));
+    *backoff_ms = (*backoff_ms * 2).min(1_000);
+}
+
+fn loguear_fallo_etapa(
+    intentos: &mut u64,
+    backoff_ms: &mut u64,
+    target: &WasapiCaptureTarget,
+    etapa: &str,
+) {
+    let actual = *intentos;
+    *intentos = actual.saturating_add(1);
+    if actual == 0 || actual.is_multiple_of(8) {
+        warn!(
+            ?target,
+            etapa,
+            intentos = *intentos,
+            "Fallo transitorio preparando captura WASAPI"
+        );
+    }
+    thread::sleep(Duration::from_millis(*backoff_ms));
+    *backoff_ms = (*backoff_ms * 2).min(1_000);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtrb::RingBuffer;
+
+    #[test]
+    fn empujar_frames_no_desalinea_canales_cuando_el_ring_esta_lleno() {
+        // Capacidad 3 muestras (no múltiplo de 2 frame estéreo).
+        let (mut producer, mut consumer) = RingBuffer::<f32>::new(3);
+        let muestra = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let descartados = empujar_frames_estereo(&mut producer, &muestra);
+        // Entra 1 frame completo (2 slots); el segundo frame no entra (solo queda 1 slot).
+        assert_eq!(descartados, 2);
+        let mut leidas = Vec::new();
+        while let Ok(v) = consumer.pop() {
+            leidas.push(v);
+        }
+        assert_eq!(leidas.len(), 2);
+        assert!((leidas[0] - 0.1).abs() < 1e-6);
+        assert!((leidas[1] - 0.2).abs() < 1e-6);
     }
 }
