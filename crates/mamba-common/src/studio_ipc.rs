@@ -261,6 +261,8 @@ pub struct GetClipDetailResult {
     pub waveforms: Vec<TrackWaveform>,
     /// Indica si el archivo físico existe actualmente en disco.
     pub file_exists: bool,
+    /// Indica si se pudieron extraer waveforms reales del archivo `fMP4` (sin fabricar picos sintéticos).
+    pub waveforms_available: bool,
 }
 
 /// Acciones sobre un clip en la biblioteca (`library.update_clip`).

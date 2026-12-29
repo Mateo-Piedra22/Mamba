@@ -306,6 +306,7 @@ const MOCK_CLIP_DETAIL: GetClipDetailResult = {
     { track_index: 5, label: "Track 5 — Discord", peaks: [0.1, 0.9, 0.2, 0.3] },
   ],
   file_exists: true,
+  waveforms_available: true,
 };
 
 const MOCK_RELEASE_V1: ReleaseManifest = {

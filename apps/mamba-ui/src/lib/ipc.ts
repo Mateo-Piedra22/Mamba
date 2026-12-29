@@ -877,6 +877,7 @@ export interface GetClipDetailResult {
   audio_tracks: ClipAudioTrackInfo[];
   waveforms: TrackWaveform[];
   file_exists: boolean;
+  waveforms_available: boolean;
 }
 
 /** Acciones permitidas en `library.update_clip`. */

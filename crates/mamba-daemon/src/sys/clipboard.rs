@@ -183,15 +183,28 @@ pub fn copiar_archivo_al_portapapeles(path: &Path) -> Result<(), MambaError> {
 /// `SHOpenFolderAndSelectItems` (sin parseo de línea de comandos de `explorer.exe`).
 pub fn revelar_en_explorador(path: &Path) -> Result<(), MambaError> {
     if !path.exists() {
+        warn!(ruta = %path.display(), "No se puede revelar en el Explorador: la ruta no existe");
         return Err(MambaError::Validacion {
             campo: "file_path".to_owned(),
             detalle: format!("la ruta '{}' no existe en disco", path.display()),
         });
     }
-    let wide = crate::sys::to_wide_null(&path.to_string_lossy());
+    let ruta = path.to_string_lossy();
+    if ruta.chars().any(char::is_control) {
+        warn!(ruta = %ruta, "No se puede revelar en el Explorador: caracteres de control en la ruta");
+        return Err(MambaError::Validacion {
+            campo: "file_path".to_owned(),
+            detalle: "la ruta contiene caracteres de control no permitidos".to_owned(),
+        });
+    }
+    // Las comillas no son válidas en nombres de archivo de Windows; se escapan por defensa
+    // en profundidad antes de pasar la ruta a la API de Shell.
+    let ruta_escapada = ruta.replace('"', "\\\"");
+    let wide = crate::sys::to_wide_null(&ruta_escapada);
     // SAFETY: `wide` es UTF-16 terminado en nulo; `ILCreateFromPathW` devuelve un PIDL o nulo.
     let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
     if pidl.is_null() {
+        warn!(ruta = %ruta, "ILCreateFromPathW devolvió un PIDL nulo");
         return Err(MambaError::Ipc {
             detalle: format!(
                 "no se pudo crear el identificador de shell para '{}'",
@@ -203,12 +216,16 @@ pub fn revelar_en_explorador(path: &Path) -> Result<(), MambaError> {
     let res = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
     // SAFETY: `pidl` fue asignado por `ILCreateFromPathW` y se libera una única vez.
     unsafe { ILFree(Some(pidl)) };
-    res.map_err(|e| MambaError::Ipc {
-        detalle: format!(
-            "no se pudo abrir el Explorador para '{}': {e}",
-            path.display()
-        ),
-    })?;
+    if let Err(err) = res {
+        warn!(ruta = %ruta, error = %err, "No se pudo abrir el Explorador");
+        return Err(MambaError::Ipc {
+            detalle: format!(
+                "no se pudo abrir el Explorador para '{}': {err}",
+                path.display()
+            ),
+        });
+    }
+    info!(ruta = %ruta, "Archivo revelado en el Explorador de Windows");
     Ok(())
 }
 

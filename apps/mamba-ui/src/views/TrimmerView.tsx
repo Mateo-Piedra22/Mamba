@@ -235,7 +235,13 @@ export function TrimmerView({
     );
   }
 
-  const { clip, bookmarks, audio_tracks: audioTracks, waveforms } = detail;
+  const {
+    clip,
+    bookmarks,
+    audio_tracks: audioTracks,
+    waveforms,
+    waveforms_available: waveformsAvailable,
+  } = detail;
   const inPct = (inMs / durationMs) * 100;
   const outPct = (outMs / durationMs) * 100;
 
@@ -475,6 +481,14 @@ export function TrimmerView({
 
               {/* Pistas con formas de onda + controles de remix */}
               <div className="relative z-10 mt-6 space-y-2">
+                {!waveformsAvailable && (
+                  <p
+                    role="status"
+                    className="mamba-border-subtle rounded-lg border bg-surface px-3 py-2 text-xs text-text-muted"
+                  >
+                    Sin datos de forma de onda disponibles
+                  </p>
+                )}
                 {waveforms.map((wf) => {
                   const gain = trackGains[wf.track_index] ?? {
                     track_index: wf.track_index,

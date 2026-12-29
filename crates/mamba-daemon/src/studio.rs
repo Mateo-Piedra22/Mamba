@@ -1,38 +1,56 @@
 //! Backend de Estudio (Fase M4):
-//! - Generación y cacheo de thumbnails de clips.
-//! - Gestor **Auto-Prune** (cuota en GB o retención en días, protegiendo siempre favoritos).
-//! - **Trimmer Lossless** (`< 0.5 s`), **Exportación Frame-Exact con Remix de Audio** y
-//!   **Compresor 1-Click Discord** (`8 / 10 / 25 / 50 / 100 MB`) con cálculo exacto SSOT
-//!   + copia al portapapeles de Windows (`CF_HDROP`).
-//! - **Stitcher rápido** de 2+ clips en secuencia.
+//! - Generación y cacheo atómico de thumbnails de clips con colores de `styles/tokens.css`.
+//! - Gestor **Auto-Prune** (cuota en GB o retención en días, protegiendo siempre favoritos)
+//!   con reconciliación de tamaños reales y transacción SQLite.
+//! - **Trimmer Lossless** (stream-copy alineado a keyframes), **Exportación Frame-Exact con
+//!   Remix de Audio** y **Compresor 1-Click Discord** (`8 / 10 / 25 / 50 / 100 MB`) sin
+//!   truncar la duración + copia al portapapeles de Windows (`CF_HDROP`).
+//! - **Stitcher rápido** de 2+ clips en secuencia con streaming y validación previa.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufReader, ErrorKind};
+use std::path::Path;
 use std::time::Instant;
 
 use mamba_common::config::MambaConfig;
 use mamba_common::costos::calcular_bitrate_discord;
 use mamba_common::error::MambaError;
 use mamba_common::ipc::{
-    BookmarkItem, ClipAudioTrackInfo, ClipMeta, ExportClipParams, ExportClipResult, ExportMode,
-    GetClipDetailResult, RunPruneResult, StitchClipsParams, StitchClipsResult, TrackWaveform,
+    BookmarkItem, ClipMeta, ExportClipParams, ExportClipResult, ExportMode, GetClipDetailResult,
+    RunPruneResult, StitchClipsParams, StitchClipsResult,
 };
-use mamba_common::types::BitrateKbps;
-use mamba_mux::{
-    exportar_fmp4_frame_exact_y_remix, extraer_waveforms_y_pistas, recortar_fmp4_lossless,
-    unir_clips_fmp4,
+use mamba_common::types::{BitrateKbps, Milliseconds};
+use mamba_mux::studio::{
+    ReadSeek, exportar_fmp4_frame_exact_y_remix_streaming, extraer_waveforms_y_pistas_streaming,
+    recortar_fmp4_lossless_streaming, unir_clips_fmp4_streaming,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use tracing::{info, warn};
 
+use crate::archivos::{
+    EscrituraAtomica, LIMITE_DETALLE_BYTES, LIMITE_EDICION_BYTES, MAX_CLIPS_STITCH, escapar_xml,
+    escribir_atomico, nombre_unico, validar_ruta_salida,
+};
 use crate::db::repositories::{BookmarkRepository, ClipRepository, NuevoClip};
 use crate::pipeline::{resolver_carpeta_grabaciones, sanitizar_nombre};
 use crate::sys::clipboard::copiar_archivo_al_portapapeles;
 use crate::sys::thread_prio::marca_temporal_local_compacta;
 
 const AUDIO_BITRATE_DISCORD_KBPS: u32 = 128;
+/// Margen de tolerancia sobre la duración declarada del clip origen.
+const MARGEN_DURACION_MS: u64 = 250;
+/// Intervalo de keyframe / flush del muxer fMP4 de captura (2 s).
+const INTERVALO_KEYFRAME_MS: u64 = 2_000;
+/// Desvío máximo aceptable antes de sugerir exportación `reencode`.
+const MARGEN_DESVIO_KEYFRAME_MS: u64 = 250;
 
-/// Genera y cachea una miniatura visual liviana (`SVG` determinista con metadatos de keyframe)
-/// en `%LOCALAPPDATA%\Mamba\cache\thumbnails\clip_<id>.svg` y devuelve la ruta generada.
+fn tamano_real(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Genera y cachea de forma atómica una miniatura visual liviana (`SVG` determinista con
+/// metadatos de keyframe) en `%LOCALAPPDATA%\Mamba\cache\thumbnails\clip_<id>.svg`.
 pub fn asegurar_thumbnail_clip(data_dir: &Path, clip: &ClipMeta) -> Option<String> {
     let thumb_dir = data_dir.join("cache").join("thumbnails");
     if std::fs::create_dir_all(&thumb_dir).is_err() {
@@ -41,7 +59,7 @@ pub fn asegurar_thumbnail_clip(data_dir: &Path, clip: &ClipMeta) -> Option<Strin
     let path = thumb_dir.join(format!("clip_{}.svg", clip.id));
     if !path.exists() {
         let svg = construir_svg_thumbnail(clip);
-        if let Err(err) = std::fs::write(&path, svg) {
+        if let Err(err) = escribir_atomico(&path, svg.as_bytes()) {
             warn!(clip_id = clip.id, error = %err, "No se pudo escribir thumbnail en caché");
             return None;
         }
@@ -49,96 +67,265 @@ pub fn asegurar_thumbnail_clip(data_dir: &Path, clip: &ClipMeta) -> Option<Strin
     Some(path.to_string_lossy().into_owned())
 }
 
-/// Construye una Data URL liviana para previsualizar el thumbnail instantáneamente en Studio UI.
-#[must_use]
-pub fn generar_thumbnail_data_url(clip: &ClipMeta) -> String {
-    let svg = construir_svg_thumbnail(clip);
-    let encoded = codificar_base64(svg.as_bytes());
-    format!("data:image/svg+xml;base64,{encoded}")
+/// Elimina thumbnails en caché cuyo clip ya no existe en SQLite.
+pub fn barrer_thumbnails_huerfanos(data_dir: &Path, conn: &Connection) -> Result<u32, MambaError> {
+    let thumb_dir = data_dir.join("cache").join("thumbnails");
+    let entries = match std::fs::read_dir(&thumb_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(MambaError::Io {
+                contexto: format!("listar thumbnails en {}", thumb_dir.display()),
+                source: err,
+            });
+        }
+    };
+
+    let mut ids = HashSet::new();
+    let mut query = conn
+        .prepare("SELECT id FROM clips")
+        .map_err(|e| MambaError::BaseDeDatos {
+            detalle: format!("error consultando IDs de clips para limpiar thumbnails: {e}"),
+        })?;
+    let filas = query
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|e| MambaError::BaseDeDatos {
+            detalle: format!("error leyendo IDs de clips para limpiar thumbnails: {e}"),
+        })?;
+    for fila in filas {
+        let id = fila.map_err(|e| MambaError::BaseDeDatos {
+            detalle: format!("error en fila de IDs de clips: {e}"),
+        })?;
+        ids.insert(id);
+    }
+    drop(query);
+
+    let mut barridos = 0u32;
+    for entrada in entries {
+        let entrada = entrada.map_err(|err| MambaError::Io {
+            contexto: format!("recorrer thumbnails en {}", thumb_dir.display()),
+            source: err,
+        })?;
+        let nombre = entrada.file_name();
+        let Some(texto) = nombre.to_str() else {
+            continue;
+        };
+        let Some(id_txt) = texto
+            .strip_prefix("clip_")
+            .and_then(|resto| resto.strip_suffix(".svg"))
+        else {
+            continue;
+        };
+        let Ok(id) = id_txt.parse::<i64>() else {
+            continue;
+        };
+        if ids.contains(&id) {
+            continue;
+        }
+        match std::fs::remove_file(entrada.path()) {
+            Ok(()) => barridos = barridos.saturating_add(1),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => warn!(
+                ruta = %entrada.path().display(),
+                error = %err,
+                "No se pudo eliminar thumbnail huérfano"
+            ),
+        }
+    }
+    Ok(barridos)
 }
 
 /// Ejecuta el gestor **Auto-Prune** respetando cuota máxima en GB y retención en días.
 ///
-/// Invariante crítica: jamás elimina clips marcados como favoritos (`is_favorite = true`).
+/// Invariantes críticas:
+/// - Jamás elimina clips marcados como favoritos (`is_favorite = true`).
+/// - La cuota y `freed_bytes` usan siempre `metadata().len()` real, nunca `size_bytes` de DB.
+/// - `remove_file` con `NotFound` borra solo la fila (limpieza de índice) y no suma bytes.
+/// - Cualquier otro error de borrado conserva la fila y se contabiliza en `failed`.
+/// - `dry_run` no muta archivos ni base de datos.
 pub fn ejecutar_auto_prune(
     conn: &Connection,
     config: &MambaConfig,
     data_dir: &Path,
     dry_run: bool,
 ) -> Result<RunPruneResult, MambaError> {
+    let inicio = Instant::now();
     let recordings_dir = resolver_carpeta_grabaciones(config, data_dir)
         .to_string_lossy()
         .into_owned();
     let repo = ClipRepository::new(conn);
+
+    if !dry_run {
+        // Sincroniza tamaños de DB con el disco antes de decidir sobre la cuota.
+        let faltantes = repo.reconciliar_tamanos()?;
+        if faltantes > 0 {
+            info!(
+                faltantes,
+                "Auto-Prune detectó archivos indexados ausentes en disco"
+            );
+        }
+    }
+
     let resumen_inicial =
         repo.resumen_almacenamiento(&recordings_dir, config.storage.max_quota_gb)?;
     let candidatos = repo.listar_candidatos_prune(config.storage.max_age_days)?;
+    let excede_cuota_inicial =
+        resumen_inicial.quota_bytes > 0 && resumen_inicial.used_bytes > resumen_inicial.quota_bytes;
+    let protected_skipped =
+        contar_favoritos_candidatos(conn, config.storage.max_age_days, excede_cuota_inicial)?;
 
     let mut remaining_bytes = resumen_inicial.used_bytes;
     let quota_bytes = resumen_inicial.quota_bytes;
-    let mut a_eliminar: Vec<ClipMeta> = Vec::new();
+    let mut a_eliminar: Vec<(ClipMeta, u64)> = Vec::new();
 
     for (clip, expired) in candidatos {
+        let real = tamano_real(Path::new(&clip.file_path));
         let excede_cuota = quota_bytes > 0 && remaining_bytes > quota_bytes;
         if expired || excede_cuota {
-            remaining_bytes = remaining_bytes.saturating_sub(clip.size_bytes);
-            a_eliminar.push(clip);
+            remaining_bytes = remaining_bytes.saturating_sub(real);
+            a_eliminar.push((clip, real));
         }
     }
 
     let mut pruned_count = 0u32;
     let mut freed_bytes = 0u64;
+    let mut failed = 0u32;
 
-    for clip in &a_eliminar {
-        if !dry_run {
-            let file_path = Path::new(&clip.file_path);
-            if file_path.exists()
-                && let Err(err) = std::fs::remove_file(file_path)
-            {
-                warn!(
-                    clip_id = clip.id,
-                    ruta = %clip.file_path,
-                    error = %err,
-                    "No se pudo eliminar archivo físico durante Auto-Prune"
-                );
-            }
+    if !dry_run {
+        // El daemon posee el guard de DB en exclusiva; la transacción agrupa todas las bajas.
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("no se pudo abrir transacción de Auto-Prune: {e}"),
+            })?;
+        let repo_tx = ClipRepository::new(&tx);
+        for (clip, real) in &a_eliminar {
+            let eliminado_fisicamente = match std::fs::remove_file(&clip.file_path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == ErrorKind::NotFound => false,
+                Err(err) => {
+                    warn!(
+                        clip_id = clip.id,
+                        ruta = %clip.file_path,
+                        error = %err,
+                        "No se pudo eliminar archivo físico durante Auto-Prune; se conserva la fila"
+                    );
+                    failed = failed.saturating_add(1);
+                    continue;
+                }
+            };
+
             if let Some(thumb) = &clip.thumbnail_path {
-                let tp = Path::new(thumb);
-                if tp.exists() {
-                    let _ = std::fs::remove_file(tp);
+                match std::fs::remove_file(thumb) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => warn!(
+                        clip_id = clip.id,
+                        ruta = %thumb,
+                        error = %err,
+                        "No se pudo eliminar thumbnail del clip durante Auto-Prune"
+                    ),
                 }
             }
-            let _ = repo.eliminar(clip.id)?;
+
+            if let Err(err) = repo_tx.eliminar(clip.id) {
+                warn!(
+                    clip_id = clip.id,
+                    error = %err,
+                    "No se pudo eliminar la fila del clip durante Auto-Prune"
+                );
+                failed = failed.saturating_add(1);
+                continue;
+            }
+
+            pruned_count = pruned_count.saturating_add(1);
+            if eliminado_fisicamente {
+                freed_bytes = freed_bytes.saturating_add(*real);
+            }
         }
-        pruned_count = pruned_count.saturating_add(1);
-        freed_bytes = freed_bytes.saturating_add(clip.size_bytes);
+        tx.commit().map_err(|e| MambaError::BaseDeDatos {
+            detalle: format!("no se pudo confirmar transacción de Auto-Prune: {e}"),
+        })?;
+        let _barridos = barrer_thumbnails_huerfanos(data_dir, conn)?;
+    } else {
+        pruned_count = u32::try_from(a_eliminar.len()).unwrap_or(u32::MAX);
+        for (_, real) in &a_eliminar {
+            freed_bytes = freed_bytes.saturating_add(*real);
+        }
     }
 
     let storage_usage = if dry_run {
-        resumen_inicial.clone()
+        resumen_inicial
     } else {
         repo.resumen_almacenamiento(&recordings_dir, config.storage.max_quota_gb)?
     };
 
-    if pruned_count > 0 {
+    if pruned_count > 0 || failed > 0 {
         info!(
             dry_run,
             pruned_count,
+            failed,
             freed_bytes,
-            protegidos = storage_usage.protected_clips,
-            "Auto-Prune ejecutado respetando favoritos"
+            protected_skipped,
+            elapsed_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(0),
+            "Auto-Prune ejecutado respetando favoritos y tamaños reales"
         );
     }
 
     Ok(RunPruneResult {
         pruned_count,
         freed_bytes,
-        protected_skipped: storage_usage.protected_clips,
+        protected_skipped,
         storage_usage,
     })
 }
 
+fn contar_favoritos_candidatos(
+    conn: &Connection,
+    max_age_days: u32,
+    excede_cuota: bool,
+) -> Result<u32, MambaError> {
+    let check_age = i64::from(max_age_days > 0);
+    let age_modifier = format!("-{max_age_days} days");
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM clips
+             WHERE is_favorite = 1
+               AND (?1 = 1 OR (?2 = 1 AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?3)))",
+            params![i64::from(excede_cuota), check_age, age_modifier],
+            |row| row.get(0),
+        )
+        .map_err(|e| MambaError::BaseDeDatos {
+            detalle: format!("error contando favoritos candidatos a Auto-Prune: {e}"),
+        })?;
+    Ok(u32::try_from(total).unwrap_or(u32::MAX))
+}
+
+/// Calcula el rango alineado a keyframes que produce realmente el recorte Lossless
+/// y el desvío total en milisegundos respecto a lo solicitado por el operador.
+#[must_use]
+pub fn rango_efectivo_recorte(
+    duracion_total_ms: Milliseconds,
+    in_ms: Milliseconds,
+    out_ms: Milliseconds,
+) -> (Milliseconds, Milliseconds, u64) {
+    let in_efectivo = Milliseconds((in_ms.raw() / INTERVALO_KEYFRAME_MS) * INTERVALO_KEYFRAME_MS);
+    let out_efectivo = Milliseconds(
+        (out_ms.raw().div_ceil(INTERVALO_KEYFRAME_MS) * INTERVALO_KEYFRAME_MS)
+            .min(duracion_total_ms.raw()),
+    );
+    let desvio = in_ms
+        .raw()
+        .saturating_sub(in_efectivo.raw())
+        .saturating_add(out_efectivo.raw().saturating_sub(out_ms.raw()));
+    (in_efectivo, out_efectivo, desvio)
+}
+
 /// Obtiene el detalle completo de un clip para el Estudio Trimmer (bookmarks, pistas y waveforms).
+///
+/// Las waveforms se extraen por streaming del `fMP4` real con tope [`LIMITE_DETALLE_BYTES`].
+/// Ante archivo ausente, corrupto o sobredimensionado se devuelven listas vacías y
+/// `waveforms_available = false`, sin fabricar jamás picos sintéticos.
 pub fn obtener_detalle_clip(
     conn: &Connection,
     clip_id: i64,
@@ -163,16 +350,56 @@ pub fn obtener_detalle_clip(
     let file_exists = path.exists();
     let bins = usize::from(waveform_bins).clamp(24, 192);
 
-    let (audio_tracks, waveforms) = if file_exists {
-        match std::fs::read(path)
-            .ok()
-            .and_then(|bytes| extraer_waveforms_y_pistas(&bytes, bins).ok())
-        {
-            Some((tracks, waves)) if !tracks.is_empty() => (tracks, waves),
-            _ => generar_pistas_y_waveforms_respaldo(&clip, bins),
-        }
+    let (audio_tracks, waveforms, waveforms_available) = if !file_exists {
+        warn!(
+            clip_id,
+            ruta = %path.display(),
+            "No se puede extraer waveforms: el archivo físico no existe"
+        );
+        (Vec::new(), Vec::new(), false)
     } else {
-        generar_pistas_y_waveforms_respaldo(&clip, bins)
+        match std::fs::metadata(path) {
+            Err(err) => {
+                warn!(clip_id, error = %err, "No se pudo estadear el clip para extraer waveforms");
+                (Vec::new(), Vec::new(), false)
+            }
+            Ok(meta) if meta.len() > LIMITE_DETALLE_BYTES => {
+                warn!(
+                    clip_id,
+                    bytes = meta.len(),
+                    limite = LIMITE_DETALLE_BYTES,
+                    "No se extraen waveforms: el clip supera el tope seguro de detalle"
+                );
+                (Vec::new(), Vec::new(), false)
+            }
+            Ok(_) => match File::open(path) {
+                Err(err) => {
+                    warn!(clip_id, error = %err, "No se pudo abrir el clip para extraer waveforms");
+                    (Vec::new(), Vec::new(), false)
+                }
+                Ok(archivo) => {
+                    let mut reader = BufReader::new(archivo);
+                    match extraer_waveforms_y_pistas_streaming(&mut reader, bins) {
+                        Ok((tracks, waves)) if !tracks.is_empty() => (tracks, waves, true),
+                        Ok(_) => {
+                            warn!(
+                                clip_id,
+                                "No se encontraron pistas de audio reales en el clip"
+                            );
+                            (Vec::new(), Vec::new(), false)
+                        }
+                        Err(err) => {
+                            warn!(
+                                clip_id,
+                                error = %err,
+                                "No se pudieron extraer waveforms reales del archivo fMP4"
+                            );
+                            (Vec::new(), Vec::new(), false)
+                        }
+                    }
+                }
+            },
+        }
     };
 
     Ok(GetClipDetailResult {
@@ -181,7 +408,80 @@ pub fn obtener_detalle_clip(
         audio_tracks,
         waveforms,
         file_exists,
+        waveforms_available,
     })
+}
+
+fn validar_export_params(
+    origen: &ClipMeta,
+    params: &ExportClipParams,
+) -> Result<(u32, Option<BitrateKbps>, Option<u64>), MambaError> {
+    if params.in_ms.raw() >= params.out_ms.raw() {
+        return Err(MambaError::Validacion {
+            campo: "in_ms..out_ms".to_owned(),
+            detalle: "el rango de recorte debe tener Out mayor que In".to_owned(),
+        });
+    }
+    if params.in_ms.raw() >= origen.duration_ms.raw().saturating_add(MARGEN_DURACION_MS)
+        || params.out_ms.raw() > origen.duration_ms.raw().saturating_add(MARGEN_DURACION_MS)
+    {
+        return Err(MambaError::Validacion {
+            campo: "out_ms".to_owned(),
+            detalle: format!(
+                "el rango solicitado excede la duración del clip ({} ms)",
+                origen.duration_ms.raw()
+            ),
+        });
+    }
+
+    if let Some(target_mb) = params.target_mb
+        && (!target_mb.is_finite() || !(0.5..=200.0).contains(&target_mb))
+    {
+        return Err(MambaError::Validacion {
+            campo: "target_mb".to_owned(),
+            detalle: "el objetivo debe ser un número finito entre 0,5 y 200 MB".to_owned(),
+        });
+    }
+
+    let dur_seg = u32::try_from((params.out_ms.raw() - params.in_ms.raw()).div_ceil(1_000))
+        .map_err(|_| MambaError::Validacion {
+            campo: "out_ms".to_owned(),
+            detalle: "la duración del rango supera el límite admitido".to_owned(),
+        })?
+        .max(1);
+
+    let mut target_video_kbps = None;
+    let mut max_target_bytes = None;
+    if params.mode == ExportMode::DiscordTarget {
+        let target_mb = params.target_mb.unwrap_or(10.0);
+        let bitrate =
+            calcular_bitrate_discord(target_mb, dur_seg, BitrateKbps(AUDIO_BITRATE_DISCORD_KBPS))?;
+        target_video_kbps = Some(bitrate);
+        // Margen estricto de 99.5 % del objetivo decimal para entrar seguro en Discord
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let max_bytes = (target_mb * 995_000.0) as u64;
+        max_target_bytes = Some(max_bytes);
+    }
+
+    Ok((dur_seg, target_video_kbps, max_target_bytes))
+}
+
+fn validar_stitch_params(params: &StitchClipsParams) -> Result<Vec<i64>, MambaError> {
+    let mut ids = Vec::with_capacity(params.clip_ids.len());
+    for &cid in &params.clip_ids {
+        if !ids.contains(&cid) {
+            ids.push(cid);
+        }
+    }
+    if !(2..=MAX_CLIPS_STITCH).contains(&ids.len()) {
+        return Err(MambaError::Validacion {
+            campo: "clip_ids".to_owned(),
+            detalle: format!(
+                "seleccioná entre 2 y {MAX_CLIPS_STITCH} clips distintos para unir con el Stitcher"
+            ),
+        });
+    }
+    Ok(ids)
 }
 
 /// Ejecuta la exportación de un clip en el Estudio Trimmer (`lossless`, `reencode` o `discord_target`).
@@ -199,57 +499,55 @@ pub fn exportar_clip_estudio(
             campo: "clip_id".to_owned(),
             detalle: format!("no se encontró el clip #{} para exportar", params.clip_id),
         })?;
+    let (_dur_seg, target_video_kbps, max_target_bytes) = validar_export_params(&origen, params)?;
 
-    if params.out_ms.raw() <= params.in_ms.raw() {
-        return Err(MambaError::Validacion {
-            campo: "in_ms..out_ms".to_owned(),
-            detalle: "el rango de recorte debe tener Out mayor que In".to_owned(),
-        });
-    }
-
-    let dur_seg = u32::try_from((params.out_ms.raw() - params.in_ms.raw()).div_ceil(1_000))
-        .unwrap_or(1)
-        .max(1);
-
-    let mut target_video_kbps: Option<BitrateKbps> = None;
-    let mut max_target_bytes: Option<usize> = None;
-
-    if params.mode == ExportMode::DiscordTarget {
-        let target_mb = params.target_mb.unwrap_or(10.0);
-        let bitrate =
-            calcular_bitrate_discord(target_mb, dur_seg, BitrateKbps(AUDIO_BITRATE_DISCORD_KBPS))?;
-        target_video_kbps = Some(bitrate);
-        // Margen estricto de 99.5 % del objetivo decimal para entrar seguro en Discord
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let max_bytes = (target_mb * 995_000.0) as usize;
-        max_target_bytes = Some(max_bytes);
+    if params.mode == ExportMode::Lossless {
+        let (in_ef, out_ef, desvio) =
+            rango_efectivo_recorte(origen.duration_ms, params.in_ms, params.out_ms);
+        let sugerencia = if desvio > MARGEN_DESVIO_KEYFRAME_MS {
+            "la diferencia supera 250 ms: usá modo reencode para un corte frame-exact"
+        } else {
+            "desvío dentro del margen de keyframe"
+        };
+        info!(
+            clip_id = origen.id,
+            in_ms = params.in_ms.raw(),
+            out_ms = params.out_ms.raw(),
+            in_efectivo_ms = in_ef.raw(),
+            out_efectivo_ms = out_ef.raw(),
+            desvio_ms = desvio,
+            sugerencia,
+            "Alineación a keyframes del recorte lossless"
+        );
     }
 
     let input_path = Path::new(&origen.file_path);
-    let raw_bytes = std::fs::read(input_path).map_err(|source| MambaError::Io {
-        contexto: format!("leer clip origen {}", input_path.display()),
+    let meta_origen = std::fs::metadata(input_path).map_err(|source| MambaError::Io {
+        contexto: format!("estadear clip origen {}", input_path.display()),
         source,
     })?;
-
-    let edit_res = match params.mode {
-        ExportMode::Lossless => recortar_fmp4_lossless(&raw_bytes, params.in_ms, params.out_ms)?,
-        ExportMode::Reencode => exportar_fmp4_frame_exact_y_remix(
-            &raw_bytes,
-            params.in_ms,
-            params.out_ms,
-            &params.track_gains,
-            None,
-        )?,
-        ExportMode::DiscordTarget => exportar_fmp4_frame_exact_y_remix(
-            &raw_bytes,
-            params.in_ms,
-            params.out_ms,
-            &params.track_gains,
-            max_target_bytes,
-        )?,
-    };
+    if meta_origen.len() > LIMITE_EDICION_BYTES {
+        return Err(MambaError::Validacion {
+            campo: "size_bytes".to_owned(),
+            detalle: format!(
+                "el clip origen supera el límite seguro de edición de {LIMITE_EDICION_BYTES} bytes"
+            ),
+        });
+    }
+    let archivo_origen = File::open(input_path).map_err(|source| MambaError::Io {
+        contexto: format!("abrir clip origen {}", input_path.display()),
+        source,
+    })?;
+    let mut reader = BufReader::new(archivo_origen);
+    info!(
+        etapa = "metadatos",
+        clip_id = origen.id,
+        elapsed_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(0),
+        "Exportación: metadatos validados"
+    );
 
     let out_dir = resolver_carpeta_grabaciones(config, data_dir).join("Exports");
+    validar_ruta_salida(&out_dir)?;
     std::fs::create_dir_all(&out_dir).map_err(|source| MambaError::Io {
         contexto: format!("crear carpeta de exportaciones {}", out_dir.display()),
         source,
@@ -261,44 +559,88 @@ pub fn exportar_clip_estudio(
         ExportMode::DiscordTarget => "Discord",
     };
     let stamp = marca_temporal_local_compacta();
-    let file_name = format!(
-        "Mamba_{sufijo}_{}_{stamp}.mp4",
-        sanitizar_nombre(&origen.game_name)
+    let out_path = nombre_unico(
+        &out_dir,
+        &format!("Mamba_{sufijo}"),
+        &sanitizar_nombre(&origen.game_name),
+        "mp4",
+    )?;
+    let (mut archivo_destino, guarda) = EscrituraAtomica::nuevo(&out_path)?;
+
+    let t_streaming = Instant::now();
+    let edit_res = match params.mode {
+        ExportMode::Lossless => recortar_fmp4_lossless_streaming(
+            &mut reader,
+            &mut archivo_destino,
+            params.in_ms,
+            params.out_ms,
+        )?,
+        ExportMode::Reencode => exportar_fmp4_frame_exact_y_remix_streaming(
+            &mut reader,
+            &mut archivo_destino,
+            params.in_ms,
+            params.out_ms,
+            &params.track_gains,
+            None,
+        )?,
+        ExportMode::DiscordTarget => exportar_fmp4_frame_exact_y_remix_streaming(
+            &mut reader,
+            &mut archivo_destino,
+            params.in_ms,
+            params.out_ms,
+            &params.track_gains,
+            max_target_bytes,
+        )?,
+    };
+    let out_path = guarda.publicar(archivo_destino)?;
+    let size_bytes = tamano_real(&out_path);
+    info!(
+        etapa = "streaming",
+        clip_id = origen.id,
+        fragments_written = edit_res.fragments_written,
+        bytes_written = edit_res.bytes_written,
+        duration_ms = edit_res.duration_ms.raw(),
+        elapsed_ms = u64::try_from(t_streaming.elapsed().as_millis()).unwrap_or(0),
+        "Exportación: archivo publicado atómicamente"
     );
-    let out_path: PathBuf = out_dir.join(file_name);
-    std::fs::write(&out_path, &edit_res.bytes).map_err(|source| MambaError::Io {
-        contexto: format!("escribir clip exportado {}", out_path.display()),
-        source,
-    })?;
 
     let out_path_str = out_path.to_string_lossy().into_owned();
-    let size_bytes = u64::try_from(edit_res.bytes.len()).unwrap_or(0);
-
-    let output_clip_id = repo.insertar(&NuevoClip {
-        profile_id: origen.profile_id,
-        game_name: &origen.game_name,
-        file_path: &out_path_str,
-        capture_kind: "replay",
-        duration_ms: edit_res.duration_ms,
-        size_bytes,
-        width: origen.width,
-        height: origen.height,
-        fps: origen.fps,
-        codec: &origen.codec,
-        thumbnail_path: None,
-        audio_tracks_count: origen.audio_tracks_count,
-    })?;
+    let (output_clip_id, thumb) = indexar_clip_nuevo(
+        conn,
+        data_dir,
+        &out_path,
+        &NuevoClip {
+            profile_id: origen.profile_id,
+            parent_clip_id: Some(origen.id),
+            game_name: &origen.game_name,
+            file_path: &out_path_str,
+            capture_kind: "export",
+            duration_ms: edit_res.duration_ms,
+            size_bytes,
+            width: origen.width,
+            height: origen.height,
+            fps: origen.fps,
+            codec: &origen.codec,
+            thumbnail_path: None,
+            audio_tracks_count: edit_res.tracks_count.clamp(1, 6),
+        },
+    )?;
 
     let mut new_meta =
         repo.obtener_por_id(output_clip_id)?
             .ok_or_else(|| MambaError::BaseDeDatos {
                 detalle: "el clip exportado no pudo leerse tras indexarlo".to_owned(),
             })?;
-    if let Some(thumb) = asegurar_thumbnail_clip(data_dir, &new_meta) {
-        let _ = repo.actualizar_thumbnail(output_clip_id, &thumb);
-        new_meta.thumbnail_path = Some(thumb);
+    if let Some(thumb_path) = thumb {
+        new_meta.thumbnail_path = Some(thumb_path);
     }
     new_meta.thumbnail_data_url = Some(generar_thumbnail_data_url(&new_meta));
+    info!(
+        etapa = "indice",
+        output_clip_id,
+        elapsed_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(0),
+        "Exportación: clip indexado en SQLite"
+    );
 
     let copied_to_clipboard = if params.copy_clipboard {
         match copiar_archivo_al_portapapeles(&out_path) {
@@ -339,95 +681,158 @@ pub fn unir_clips_estudio(
     data_dir: &Path,
     params: &StitchClipsParams,
 ) -> Result<(StitchClipsResult, ClipMeta), MambaError> {
-    if params.clip_ids.len() < 2 {
-        return Err(MambaError::Validacion {
-            campo: "clip_ids".to_owned(),
-            detalle: "seleccioná al menos 2 clips para unir con el Stitcher".to_owned(),
-        });
-    }
-
     let inicio = Instant::now();
+    let ids = validar_stitch_params(params)?;
     let repo = ClipRepository::new(conn);
-    let mut metas = Vec::with_capacity(params.clip_ids.len());
-    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(params.clip_ids.len());
+    let mut metas = Vec::with_capacity(ids.len());
+    let mut total_origen_bytes = 0u64;
 
-    for &cid in &params.clip_ids {
+    for &cid in &ids {
         let meta = repo
             .obtener_por_id(cid)?
             .ok_or_else(|| MambaError::Validacion {
                 campo: "clip_ids".to_owned(),
                 detalle: format!("no existe el clip #{cid} para unir"),
             })?;
-        let data = std::fs::read(&meta.file_path).map_err(|source| MambaError::Io {
-            contexto: format!("leer clip #{} ({})", meta.id, meta.file_path),
-            source,
-        })?;
+        let real = tamano_real(Path::new(&meta.file_path));
+        if real == 0 {
+            return Err(MambaError::Validacion {
+                campo: "clip_ids".to_owned(),
+                detalle: format!("no se pudo leer el tamaño real del clip #{cid}"),
+            });
+        }
+        total_origen_bytes = total_origen_bytes.saturating_add(real);
         metas.push(meta);
-        buffers.push(data);
+    }
+    if total_origen_bytes > LIMITE_EDICION_BYTES {
+        return Err(MambaError::Validacion {
+            campo: "size_bytes".to_owned(),
+            detalle: format!(
+                "la suma de tamaños reales supera el límite seguro de edición de {LIMITE_EDICION_BYTES} bytes"
+            ),
+        });
     }
 
-    let slices: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
-    let merged = unir_clips_fmp4(&slices)?;
+    let first = &metas[0];
+    for meta in &metas[1..] {
+        if meta.width != first.width
+            || meta.height != first.height
+            || meta.fps != first.fps
+            || meta.codec != first.codec
+            || meta.audio_tracks_count != first.audio_tracks_count
+        {
+            return Err(MambaError::Validacion {
+                campo: "clip_ids".to_owned(),
+                detalle: format!(
+                    "el clip #{} no es compatible con #{} (resolución, FPS, códec o pistas distintos)",
+                    meta.id, first.id
+                ),
+            });
+        }
+    }
+    info!(
+        etapa = "metadatos",
+        clips = metas.len(),
+        total_origen_bytes,
+        elapsed_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(0),
+        "Stitcher: metadatos y compatibilidad validados"
+    );
+
+    let mut readers: Vec<Box<dyn ReadSeek>> = Vec::with_capacity(metas.len());
+    for meta in &metas {
+        let archivo = File::open(&meta.file_path).map_err(|source| MambaError::Io {
+            contexto: format!("abrir clip #{} ({})", meta.id, meta.file_path),
+            source,
+        })?;
+        readers.push(Box::new(BufReader::new(archivo)));
+    }
 
     let out_dir = resolver_carpeta_grabaciones(config, data_dir).join("Exports");
+    validar_ruta_salida(&out_dir)?;
     std::fs::create_dir_all(&out_dir).map_err(|source| MambaError::Io {
         contexto: format!("crear carpeta de exportaciones {}", out_dir.display()),
         source,
     })?;
 
-    let first = &metas[0];
     let game_name = params
         .output_title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&first.game_name);
-    let stamp = marca_temporal_local_compacta();
-    let out_path = out_dir.join(format!(
-        "Mamba_Stitch_{}_{stamp}.mp4",
-        sanitizar_nombre(game_name)
-    ));
-    std::fs::write(&out_path, &merged.bytes).map_err(|source| MambaError::Io {
-        contexto: format!("escribir clip unido {}", out_path.display()),
-        source,
-    })?;
+    let out_path = nombre_unico(
+        &out_dir,
+        "Mamba_Stitch",
+        &sanitizar_nombre(game_name),
+        "mp4",
+    )?;
+    let (mut archivo_destino, guarda) = EscrituraAtomica::nuevo(&out_path)?;
+
+    let t_streaming = Instant::now();
+    let merged = unir_clips_fmp4_streaming(&mut readers, &mut archivo_destino)?;
+    drop(readers);
+    let out_path = guarda.publicar(archivo_destino)?;
+    let size_bytes = tamano_real(&out_path);
+    info!(
+        etapa = "streaming",
+        clips = metas.len(),
+        fragments_written = merged.fragments_written,
+        bytes_written = merged.bytes_written,
+        duration_ms = merged.duration_ms.raw(),
+        elapsed_ms = u64::try_from(t_streaming.elapsed().as_millis()).unwrap_or(0),
+        "Stitcher: archivo unido publicado atómicamente"
+    );
 
     let out_path_str = out_path.to_string_lossy().into_owned();
-    let size_bytes = u64::try_from(merged.bytes.len()).unwrap_or(0);
-    let output_clip_id = repo.insertar(&NuevoClip {
-        profile_id: first.profile_id,
-        game_name,
-        file_path: &out_path_str,
-        capture_kind: "replay",
-        duration_ms: merged.duration_ms,
-        size_bytes,
-        width: first.width,
-        height: first.height,
-        fps: first.fps,
-        codec: &first.codec,
-        thumbnail_path: None,
-        audio_tracks_count: first.audio_tracks_count,
-    })?;
+    let (output_clip_id, thumb) = indexar_clip_nuevo(
+        conn,
+        data_dir,
+        &out_path,
+        &NuevoClip {
+            profile_id: first.profile_id,
+            parent_clip_id: Some(first.id),
+            game_name,
+            file_path: &out_path_str,
+            capture_kind: "stitch",
+            duration_ms: merged.duration_ms,
+            size_bytes,
+            width: first.width,
+            height: first.height,
+            fps: first.fps,
+            codec: &first.codec,
+            thumbnail_path: None,
+            audio_tracks_count: merged.tracks_count.clamp(1, 6),
+        },
+    )?;
 
     let mut new_meta =
         repo.obtener_por_id(output_clip_id)?
             .ok_or_else(|| MambaError::BaseDeDatos {
                 detalle: "no se pudo leer el clip unido tras indexarlo".to_owned(),
             })?;
-    if let Some(thumb) = asegurar_thumbnail_clip(data_dir, &new_meta) {
-        let _ = repo.actualizar_thumbnail(output_clip_id, &thumb);
-        new_meta.thumbnail_path = Some(thumb);
+    if let Some(thumb_path) = thumb {
+        new_meta.thumbnail_path = Some(thumb_path);
     }
     new_meta.thumbnail_data_url = Some(generar_thumbnail_data_url(&new_meta));
 
     let copied_to_clipboard = if params.copy_clipboard {
-        copiar_archivo_al_portapapeles(&out_path).is_ok()
+        match copiar_archivo_al_portapapeles(&out_path) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(error = %err, "No se pudo copiar el clip unido al portapapeles CF_HDROP");
+                false
+            }
+        }
     } else {
         false
     };
 
     let elapsed_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(0);
     let clips_merged = u32::try_from(metas.len()).unwrap_or(2);
+    info!(
+        etapa = "finalizado",
+        output_clip_id, elapsed_ms, "Stitcher: clip unido indexado"
+    );
 
     Ok((
         StitchClipsResult {
@@ -443,44 +848,77 @@ pub fn unir_clips_estudio(
     ))
 }
 
-fn generar_pistas_y_waveforms_respaldo(
-    clip: &ClipMeta,
-    bins: usize,
-) -> (Vec<ClipAudioTrackInfo>, Vec<TrackWaveform>) {
-    let labels = [
-        (1u8, "Track 1 — Master Mix"),
-        (2u8, "Track 2 — FiveM Juego + Voz RP"),
-        (3u8, "Track 3 — FiveM NUI / Radios"),
-        (4u8, "Track 4 — Micrófono (RNNoise)"),
-        (5u8, "Track 5 — Discord"),
-        (6u8, "Track 6 — Apps Extras"),
-    ];
-    let count = usize::from(clip.audio_tracks_count.clamp(1, 6));
-    let mut tracks = Vec::with_capacity(count);
-    let mut waves = Vec::with_capacity(count);
-
-    for &(idx, label) in labels.iter().take(count) {
-        tracks.push(ClipAudioTrackInfo {
-            track_index: idx,
-            name: label.to_owned(),
-            codec: "mp4a".to_owned(),
-            enabled: true,
-            is_master: idx == 1,
-        });
-        let mut peaks = Vec::with_capacity(bins);
-        for b in 0..bins {
-            let phase = (b as f32 * 0.27) + (f32::from(idx) * 1.15) + (clip.id as f32 * 0.3);
-            let env = (phase.sin().abs() * 0.65 + (phase * 0.43).cos().abs() * 0.25 + 0.08)
-                .clamp(0.08, 0.96);
-            peaks.push((env * 100.0).round() / 100.0);
+/// Indexa un clip publicado en una transacción corta; si falla, borra el archivo publicado
+/// para no dejar huérfanos en disco.
+fn indexar_clip_nuevo(
+    conn: &Connection,
+    data_dir: &Path,
+    ruta_publicada: &Path,
+    nuevo: &NuevoClip<'_>,
+) -> Result<(i64, Option<String>), MambaError> {
+    let resultado = (|| -> Result<(i64, Option<String>), MambaError> {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("no se pudo abrir transacción de indexado: {e}"),
+            })?;
+        let repo_tx = ClipRepository::new(&tx);
+        let id = repo_tx.insertar(nuevo)?;
+        let meta = repo_tx
+            .obtener_por_id(id)?
+            .ok_or_else(|| MambaError::BaseDeDatos {
+                detalle: "el clip recién indexado no pudo leerse".to_owned(),
+            })?;
+        let thumb = asegurar_thumbnail_clip(data_dir, &meta);
+        if let Some(path) = &thumb {
+            repo_tx.actualizar_thumbnail(id, path)?;
         }
-        waves.push(TrackWaveform {
-            track_index: idx,
-            label: label.to_owned(),
-            peaks,
-        });
+        tx.commit().map_err(|e| MambaError::BaseDeDatos {
+            detalle: format!("no se pudo confirmar el indexado del clip: {e}"),
+        })?;
+        Ok((id, thumb))
+    })();
+
+    if let Err(err) = resultado {
+        if let Err(clean) = std::fs::remove_file(ruta_publicada) {
+            warn!(
+                ruta = %ruta_publicada.display(),
+                error = %clean,
+                "No se pudo revertir el archivo publicado tras fallar el indexado"
+            );
+        }
+        return Err(err);
     }
-    (tracks, waves)
+    resultado
+}
+
+/// Construye una Data URL liviana para previsualizar el thumbnail instantáneamente en Studio UI.
+#[must_use]
+pub fn generar_thumbnail_data_url(clip: &ClipMeta) -> String {
+    let svg = construir_svg_thumbnail(clip);
+    let encoded = codificar_base64(svg.as_bytes());
+    format!("data:image/svg+xml;base64,{encoded}")
+}
+
+/// Resuelve un color del design system leyendo `styles/tokens.css` (SSOT de tokens visuales).
+fn token_color(nombre: &str) -> &'static str {
+    const TOKENS: &str = include_str!("../../../styles/tokens.css");
+    let prefijo = format!("{nombre}:");
+    for linea in TOKENS.lines() {
+        let Some(resto) = linea.trim().strip_prefix(&prefijo) else {
+            continue;
+        };
+        let valor = resto.split(';').next().unwrap_or("").trim();
+        let resuelto = valor
+            .strip_prefix("var(")
+            .and_then(|v| v.strip_suffix(')'))
+            .map(str::trim)
+            .unwrap_or(valor);
+        if resuelto.starts_with('#') || resuelto.starts_with("rgb") {
+            return resuelto;
+        }
+    }
+    ""
 }
 
 fn construir_svg_thumbnail(clip: &ClipMeta) -> String {
@@ -491,40 +929,41 @@ fn construir_svg_thumbnail(clip: &ClipMeta) -> String {
     } else {
         escapar_xml(&clip.game_name)
     };
-    let res = format!("{}×{} · {} FPS", clip.width, clip.height, clip.fps);
-    let codec = clip.codec.to_ascii_uppercase();
+    let res = escapar_xml(&format!(
+        "{}×{} · {} FPS",
+        clip.width, clip.height, clip.fps
+    ));
+    let codec = escapar_xml(&clip.codec.to_ascii_uppercase());
     let accent = if clip.game_name.to_ascii_lowercase().contains("fivem") {
-        "#A855F7"
+        token_color("--mamba-fivem")
     } else {
-        "#00E676"
+        token_color("--mamba-venom")
     };
+    let bg_inicio = token_color("--mamba-bg-surface");
+    let bg_fin = token_color("--mamba-bg-interactive");
+    let venom = token_color("--mamba-venom");
+    let texto_primario = token_color("--mamba-text-primary");
+    let texto_secundario = token_color("--mamba-text-secondary");
+
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180" width="320" height="180">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0E1217"/>
-      <stop offset="100%" stop-color="#1C242E"/>
+      <stop offset="0%" stop-color="{bg_inicio}"/>
+      <stop offset="100%" stop-color="{bg_fin}"/>
     </linearGradient>
     <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="{accent}"/>
-      <stop offset="100%" stop-color="#00E676"/>
+      <stop offset="100%" stop-color="{venom}"/>
     </linearGradient>
   </defs>
   <rect width="320" height="180" fill="url(#bg)"/>
   <rect x="0" y="176" width="320" height="4" fill="url(#bar)"/>
   <circle cx="28" cy="28" r="5" fill="{accent}"/>
-  <text x="42" y="33" fill="#F1F5F3" font-family="Segoe UI, sans-serif" font-size="14" font-weight="700">{titulo}</text>
-  <text x="20" y="152" fill="#96A59F" font-family="Consolas, monospace" font-size="11">{res} · {codec}</text>
+  <text x="42" y="33" fill="{texto_primario}" font-family="Segoe UI, sans-serif" font-size="14" font-weight="700">{titulo}</text>
+  <text x="20" y="152" fill="{texto_secundario}" font-family="Consolas, monospace" font-size="11">{res} · {codec}</text>
 </svg>"##
     )
-}
-
-fn escapar_xml(texto: &str) -> String {
-    texto
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn codificar_base64(input: &[u8]) -> String {
@@ -556,6 +995,8 @@ fn codificar_base64(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use mamba_common::audio::{AudioCodec, AudioTrackConfig, EncodedAudioPacket};
     use mamba_common::config::VideoCodec;
     use mamba_common::constants::HNS_PER_SECOND;
@@ -563,11 +1004,16 @@ mod tests {
     use mamba_common::media::EncodedVideoPacket;
     use mamba_common::types::{Decibels, Hns, Milliseconds, TrackIndex};
     use mamba_mux::{Fmp4Muxer, Fmp4MuxerConfig, inspeccionar_fmp4};
+    use tempfile::tempdir;
 
     use super::*;
     use crate::db::Database;
 
-    fn crear_fmp4_en_disco(path: &Path, segundos: u32) -> Result<u64, MambaError> {
+    fn crear_fmp4_en_disco(
+        path: &Path,
+        segundos: u32,
+        payload_extra: usize,
+    ) -> Result<(u64, Milliseconds), MambaError> {
         let tracks = vec![
             AudioTrackConfig::estandar(
                 TrackIndex::new(1)?,
@@ -604,6 +1050,7 @@ mod tests {
             } else {
                 data.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x11, 0x09]);
             }
+            data.resize(data.len() + payload_extra, 0x5A);
             muxer.escribir_paquete(&EncodedVideoPacket {
                 pts,
                 dts: pts,
@@ -629,143 +1076,404 @@ mod tests {
             contexto: "escribir fmp4 de prueba".to_owned(),
             source,
         })?;
-        Ok(u64::try_from(buf.len()).unwrap_or(0))
+        Ok((
+            u64::try_from(buf.len()).unwrap_or(0),
+            Milliseconds(u64::from(segundos) * 1_000),
+        ))
     }
 
-    #[test]
-    fn auto_prune_respeta_favoritos_y_libera_exceso_de_cuota() -> Result<(), MambaError> {
-        let dir = std::env::temp_dir().join(format!("mamba_m4_prune_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|source| MambaError::Io {
-            contexto: "crear temp".to_owned(),
-            source,
-        })?;
-
-        let db = Database::abrir_en_memoria()?;
-        let repo = ClipRepository::new(db.conexion());
-
-        let f1 = dir.join("clip_fav.mp4");
-        let f2 = dir.join("clip_old.mp4");
-        let f3 = dir.join("clip_new.mp4");
-        std::fs::write(&f1, b"abc").ok();
-        std::fs::write(&f2, b"abc").ok();
-        std::fs::write(&f3, b"abc").ok();
-
-        let id_fav = repo.insertar(&NuevoClip {
+    fn insertar_clip_prueba(
+        repo: &ClipRepository<'_>,
+        game: &str,
+        path: &Path,
+        size_bytes: u64,
+        duration_ms: Milliseconds,
+    ) -> Result<i64, MambaError> {
+        repo.insertar(&NuevoClip {
             profile_id: None,
-            game_name: "FiveM",
-            file_path: &f1.to_string_lossy(),
+            parent_clip_id: None,
+            game_name: game,
+            file_path: &path.to_string_lossy(),
             capture_kind: "replay",
-            duration_ms: Milliseconds(30_000),
-            size_bytes: 800_000_000,
+            duration_ms,
+            size_bytes,
             width: 1920,
             height: 1080,
-            fps: 60,
+            fps: 30,
             codec: "h264",
             thumbnail_path: None,
-            audio_tracks_count: 4,
-        })?;
-        let _ = repo.alternar_favorito(id_fav)?;
+            audio_tracks_count: 3,
+        })
+    }
 
-        let id_old = repo.insertar(&NuevoClip {
-            profile_id: None,
-            game_name: "FiveM",
-            file_path: &f2.to_string_lossy(),
-            capture_kind: "replay",
-            duration_ms: Milliseconds(30_000),
-            size_bytes: 600_000_000,
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            codec: "h264",
-            thumbnail_path: None,
-            audio_tracks_count: 4,
-        })?;
-
-        let _id_new = repo.insertar(&NuevoClip {
-            profile_id: None,
-            game_name: "FiveM",
-            file_path: &f3.to_string_lossy(),
-            capture_kind: "replay",
-            duration_ms: Milliseconds(30_000),
-            size_bytes: 150_000_000,
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            codec: "h264",
-            thumbnail_path: None,
-            audio_tracks_count: 4,
-        })?;
-
+    fn cfg_prueba(dir: &Path) -> MambaConfig {
         let mut cfg = MambaConfig::default();
         cfg.storage.recordings_dir = Some(dir.to_string_lossy().into_owned());
-        cfg.storage.max_quota_gb = 1; // 1 GB; total actual = 1.55 GB
-        cfg.storage.max_age_days = 0;
+        cfg
+    }
 
-        let res = ejecutar_auto_prune(db.conexion(), &cfg, &dir, false)?;
-        assert_eq!(res.pruned_count, 1);
-        assert_eq!(res.protected_skipped, 1);
-        // El favorito sigue intacto y el más viejo no favorito fue borrado
-        assert!(repo.obtener_por_id(id_fav)?.is_some());
-        assert!(repo.obtener_por_id(id_old)?.is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
+    fn marcar_antiguo(conn: &Connection, id: i64) -> Result<(), MambaError> {
+        conn.execute(
+            "UPDATE clips SET created_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [id],
+        )
+        .map_err(|e| MambaError::BaseDeDatos {
+            detalle: format!("marcar clip antiguo #{id}: {e}"),
+        })?;
         Ok(())
     }
 
     #[test]
-    fn exportar_lossless_discord_y_stitcher_funcionan_e2e() -> Result<(), MambaError> {
-        let dir = std::env::temp_dir().join(format!("mamba_m4_export_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|source| MambaError::Io {
-            contexto: "crear temp".to_owned(),
-            source,
+    fn auto_prune_usa_tamanos_reales_y_registra_archivo_faltante_sin_sumar_bytes()
+    -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
         })?;
-
         let db = Database::abrir_en_memoria()?;
         let repo = ClipRepository::new(db.conexion());
-        let p1 = dir.join("c1.mp4");
-        let p2 = dir.join("c2.mp4");
-        let sz1 = crear_fmp4_en_disco(&p1, 4)?;
-        let sz2 = crear_fmp4_en_disco(&p2, 2)?;
 
-        let id1 = repo.insertar(&NuevoClip {
-            profile_id: None,
-            game_name: "FiveM",
-            file_path: &p1.to_string_lossy(),
-            capture_kind: "replay",
-            duration_ms: Milliseconds(4_000),
-            size_bytes: sz1,
-            width: 1920,
-            height: 1080,
-            fps: 30,
-            codec: "h264",
-            thumbnail_path: None,
-            audio_tracks_count: 3,
+        let f_fav = dir.path().join("clip_fav.mp4");
+        let f_old = dir.path().join("clip_old.mp4");
+        let f_missing = dir.path().join("clip_missing.mp4");
+        std::fs::write(&f_fav, vec![7u8; 40]).map_err(|e| MambaError::Io {
+            contexto: "escribir fav".to_owned(),
+            source: e,
         })?;
-        let id2 = repo.insertar(&NuevoClip {
-            profile_id: None,
-            game_name: "FiveM",
-            file_path: &p2.to_string_lossy(),
-            capture_kind: "replay",
-            duration_ms: Milliseconds(2_000),
-            size_bytes: sz2,
-            width: 1920,
-            height: 1080,
-            fps: 30,
-            codec: "h264",
-            thumbnail_path: None,
-            audio_tracks_count: 3,
+        std::fs::write(&f_old, vec![9u8; 120]).map_err(|e| MambaError::Io {
+            contexto: "escribir old".to_owned(),
+            source: e,
         })?;
 
-        let mut cfg = MambaConfig::default();
-        cfg.storage.recordings_dir = Some(dir.to_string_lossy().into_owned());
+        let id_fav = insertar_clip_prueba(&repo, "FiveM", &f_fav, 999_000, Milliseconds(30_000))?;
+        let _ = repo.alternar_favorito(id_fav)?;
+        let id_old = insertar_clip_prueba(&repo, "FiveM", &f_old, 999_000, Milliseconds(30_000))?;
+        let id_missing =
+            insertar_clip_prueba(&repo, "FiveM", &f_missing, 999_000, Milliseconds(30_000))?;
+        marcar_antiguo(db.conexion(), id_missing)?;
 
-        // 1. Trimmer Lossless < 0.5 s
+        let mut cfg = cfg_prueba(dir.path());
+        cfg.storage.max_age_days = 1; // Solo el archivo faltante expiró por edad
+
+        let res = ejecutar_auto_prune(db.conexion(), &cfg, dir.path(), false)?;
+        assert_eq!(res.pruned_count, 1);
+        assert_eq!(res.freed_bytes, 0); // No existía físicamente: NO sumar bytes
+        assert_eq!(res.protected_skipped, 0); // El favorito no era candidato por edad/cuota
+        assert!(repo.obtener_por_id(id_fav)?.is_some());
+        assert!(repo.obtener_por_id(id_old)?.is_some());
+        assert!(repo.obtener_por_id(id_missing)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_prune_dry_run_no_muta_y_freed_bytes_es_real() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+
+        let f1 = dir.path().join("a.mp4");
+        let f2 = dir.path().join("b.mp4");
+        std::fs::write(&f1, vec![1u8; 320]).map_err(|e| MambaError::Io {
+            contexto: "escribir a".to_owned(),
+            source: e,
+        })?;
+        std::fs::write(&f2, vec![2u8; 480]).map_err(|e| MambaError::Io {
+            contexto: "escribir b".to_owned(),
+            source: e,
+        })?;
+        let id1 = insertar_clip_prueba(&repo, "FiveM", &f1, 10_000, Milliseconds(2_000))?;
+        let id2 = insertar_clip_prueba(&repo, "FiveM", &f2, 10_000, Milliseconds(2_000))?;
+        marcar_antiguo(db.conexion(), id1)?;
+        marcar_antiguo(db.conexion(), id2)?;
+
+        let mut cfg = cfg_prueba(dir.path());
+        cfg.storage.max_age_days = 1;
+
+        let estimado = ejecutar_auto_prune(db.conexion(), &cfg, dir.path(), true)?;
+        assert_eq!(estimado.pruned_count, 2);
+        assert_eq!(estimado.freed_bytes, 800);
+        assert!(f1.exists() && f2.exists());
+        assert!(repo.obtener_por_id(id1)?.is_some());
+        assert!(repo.obtener_por_id(id2)?.is_some());
+
+        let real = ejecutar_auto_prune(db.conexion(), &cfg, dir.path(), false)?;
+        assert_eq!(real.pruned_count, 2);
+        assert_eq!(real.freed_bytes, 800);
+        assert!(!f1.exists() && !f2.exists());
+        assert!(repo.obtener_por_id(id1)?.is_none());
+        assert!(repo.obtener_por_id(id2)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_prune_fallo_de_borrado_conserva_fila_y_cuenta_failed() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+
+        // Un directorio en lugar de archivo hace fallar `remove_file` con un error real.
+        let bloqueada = dir.path().join("clip_bloqueada.mp4");
+        std::fs::create_dir(&bloqueada).map_err(|e| MambaError::Io {
+            contexto: "crear directorio bloqueante".to_owned(),
+            source: e,
+        })?;
+        let id = insertar_clip_prueba(&repo, "FiveM", &bloqueada, 50, Milliseconds(2_000))?;
+        marcar_antiguo(db.conexion(), id)?;
+
+        let mut cfg = cfg_prueba(dir.path());
+        cfg.storage.max_age_days = 1;
+
+        let res = ejecutar_auto_prune(db.conexion(), &cfg, dir.path(), false)?;
+        assert_eq!(res.pruned_count, 0);
+        assert_eq!(res.freed_bytes, 0);
+        assert!(repo.obtener_por_id(id)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_prune_protege_favoritos_candidatos_por_edad() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        let f1 = dir.path().join("fav.mp4");
+        let f2 = dir.path().join("normal.mp4");
+        std::fs::write(&f1, vec![3u8; 100]).map_err(|e| MambaError::Io {
+            contexto: "escribir fav".to_owned(),
+            source: e,
+        })?;
+        std::fs::write(&f2, vec![4u8; 200]).map_err(|e| MambaError::Io {
+            contexto: "escribir normal".to_owned(),
+            source: e,
+        })?;
+        let id_fav = insertar_clip_prueba(&repo, "FiveM", &f1, 100, Milliseconds(2_000))?;
+        let _ = repo.alternar_favorito(id_fav)?;
+        let id_normal = insertar_clip_prueba(&repo, "FiveM", &f2, 200, Milliseconds(2_000))?;
+        marcar_antiguo(db.conexion(), id_fav)?;
+        marcar_antiguo(db.conexion(), id_normal)?;
+
+        let mut cfg = cfg_prueba(dir.path());
+        cfg.storage.max_age_days = 1;
+
+        let res = ejecutar_auto_prune(db.conexion(), &cfg, dir.path(), false)?;
+        assert_eq!(res.pruned_count, 1);
+        assert_eq!(res.freed_bytes, 200);
+        assert_eq!(res.protected_skipped, 1);
+        assert!(repo.obtener_por_id(id_fav)?.is_some());
+        assert!(repo.obtener_por_id(id_normal)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn obtener_detalle_clip_sin_picos_sinteticos_y_con_fixture_real() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+
+        let corrupto = dir.path().join("corrupto.mp4");
+        std::fs::write(&corrupto, b"no es un fmp4").map_err(|e| MambaError::Io {
+            contexto: "escribir corrupto".to_owned(),
+            source: e,
+        })?;
+        let id_corrupto = insertar_clip_prueba(&repo, "FiveM", &corrupto, 13, Milliseconds(2_000))?;
+        let detalle_bad = obtener_detalle_clip(db.conexion(), id_corrupto, 48)?;
+        assert!(detalle_bad.file_exists);
+        assert!(!detalle_bad.waveforms_available);
+        assert!(detalle_bad.audio_tracks.is_empty());
+        assert!(detalle_bad.waveforms.is_empty());
+
+        let real = dir.path().join("real.mp4");
+        let (size, dur) = crear_fmp4_en_disco(&real, 3, 0)?;
+        let id_real = insertar_clip_prueba(&repo, "FiveM", &real, size, dur)?;
+        let detalle_ok = obtener_detalle_clip(db.conexion(), id_real, 48)?;
+        assert!(detalle_ok.file_exists);
+        assert!(detalle_ok.waveforms_available);
+        assert_eq!(detalle_ok.audio_tracks.len(), 3);
+        assert_eq!(detalle_ok.waveforms.len(), 3);
+        assert_eq!(detalle_ok.waveforms[0].peaks.len(), 48);
+        Ok(())
+    }
+
+    #[test]
+    fn exportar_valida_rangos_target_y_no_sobrescribe_en_el_mismo_segundo() -> Result<(), MambaError>
+    {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        let src = dir.path().join("src.mp4");
+        let (size, dur) = crear_fmp4_en_disco(&src, 4, 0)?;
+        let id = insertar_clip_prueba(&repo, "FiveM", &src, size, dur)?;
+        let cfg = cfg_prueba(dir.path());
+
+        let base = ExportClipParams {
+            clip_id: id,
+            in_ms: Milliseconds(0),
+            out_ms: Milliseconds(2_000),
+            mode: ExportMode::Lossless,
+            target_mb: None,
+            track_gains: Vec::new(),
+            copy_clipboard: false,
+        };
+        assert!(
+            exportar_clip_estudio(
+                db.conexion(),
+                &cfg,
+                dir.path(),
+                &ExportClipParams {
+                    out_ms: Milliseconds(9_000),
+                    ..base.clone()
+                }
+            )
+            .is_err()
+        );
+        for target in [0.0, f64::NAN, f64::INFINITY, 500.0] {
+            assert!(
+                exportar_clip_estudio(
+                    db.conexion(),
+                    &cfg,
+                    dir.path(),
+                    &ExportClipParams {
+                        mode: ExportMode::DiscordTarget,
+                        target_mb: Some(target),
+                        ..base.clone()
+                    }
+                )
+                .is_err()
+            );
+        }
+
+        let (a, _) = exportar_clip_estudio(db.conexion(), &cfg, dir.path(), &base)?;
+        let (b, _) = exportar_clip_estudio(db.conexion(), &cfg, dir.path(), &base)?;
+        assert_ne!(a.output_path, b.output_path);
+        assert!(Path::new(&a.output_path).exists() && Path::new(&b.output_path).exists());
+        assert_eq!(a.size_bytes, tamano_real(Path::new(&a.output_path)));
+        Ok(())
+    }
+
+    #[test]
+    fn exportar_discord_con_input_mayor_al_objetivo_falla_sin_truncar() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        let src = dir.path().join("src.mp4");
+        // 12 KB por cuadro => ~1,44 MB para 4 s, por encima del objetivo de 1 MB.
+        let (size, dur) = crear_fmp4_en_disco(&src, 4, 12_000)?;
+        let id = insertar_clip_prueba(&repo, "FiveM", &src, size, dur)?;
+        let cfg = cfg_prueba(dir.path());
+
+        let exports_dir = dir.path().join("Exports");
+        let antes: Vec<PathBuf> = std::fs::read_dir(&exports_dir)
+            .ok()
+            .map(|it| it.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+
+        let res = exportar_clip_estudio(
+            db.conexion(),
+            &cfg,
+            dir.path(),
+            &ExportClipParams {
+                clip_id: id,
+                in_ms: Milliseconds(0),
+                out_ms: Milliseconds(4_000),
+                mode: ExportMode::DiscordTarget,
+                target_mb: Some(1.0),
+                track_gains: Vec::new(),
+                copy_clipboard: false,
+            },
+        );
+        assert!(matches!(res, Err(MambaError::Validacion { campo, .. }) if campo == "target_mb"));
+        let despues: Vec<PathBuf> = std::fs::read_dir(&exports_dir)
+            .ok()
+            .map(|it| it.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert_eq!(antes.len(), despues.len()); // Sin publicar archivo truncado ni temporales
+        Ok(())
+    }
+
+    #[test]
+    fn exportar_fallo_de_db_revierte_archivo_publicado() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        let src = dir.path().join("src.mp4");
+        let (size, dur) = crear_fmp4_en_disco(&src, 3, 0)?;
+        let id = insertar_clip_prueba(&repo, "FiveM", &src, size, dur)?;
+        let cfg = cfg_prueba(dir.path());
+
+        // Una restricción CHECK artificial sobre `capture_kind` fuerza el fallo de `insertar`.
+        db.conexion()
+            .execute_batch("CREATE TRIGGER fallo_indexado BEFORE INSERT ON clips BEGIN SELECT RAISE(ABORT, 'indexado bloqueado'); END;")
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("crear trigger de prueba: {e}"),
+            })?;
+        let antes = repo.listar(100, 0)?.1;
+        let res = exportar_clip_estudio(
+            db.conexion(),
+            &cfg,
+            dir.path(),
+            &ExportClipParams {
+                clip_id: id,
+                in_ms: Milliseconds(0),
+                out_ms: Milliseconds(2_000),
+                mode: ExportMode::Lossless,
+                target_mb: None,
+                track_gains: Vec::new(),
+                copy_clipboard: false,
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(repo.listar(100, 0)?.1, antes);
+        let exports_dir = dir.path().join("Exports");
+        let restantes: Vec<_> = std::fs::read_dir(&exports_dir)
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        assert!(restantes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn exportacion_lossless_discord_y_stitcher_funcionan_e2e() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        let p1 = dir.path().join("c1.mp4");
+        let p2 = dir.path().join("c2.mp4");
+        let (sz1, dur1) = crear_fmp4_en_disco(&p1, 4, 0)?;
+        let (sz2, dur2) = crear_fmp4_en_disco(&p2, 2, 0)?;
+
+        let id1 = insertar_clip_prueba(&repo, "FiveM", &p1, sz1, dur1)?;
+        let id2 = insertar_clip_prueba(&repo, "FiveM", &p2, sz2, dur2)?;
+        let cfg = cfg_prueba(dir.path());
+
+        // 1. Trimmer Lossless (sin assert de latencia: PRB-A4-022 / CAM-A4-025)
         let (lossless, _) = exportar_clip_estudio(
             db.conexion(),
             &cfg,
-            &dir,
+            dir.path(),
             &ExportClipParams {
                 clip_id: id1,
                 in_ms: Milliseconds(0),
@@ -776,7 +1484,6 @@ mod tests {
                 copy_clipboard: false,
             },
         )?;
-        assert!(lossless.elapsed_ms < 500);
         let bytes_lossless =
             std::fs::read(&lossless.output_path).map_err(|source| MambaError::Io {
                 contexto: "leer lossless".to_owned(),
@@ -785,10 +1492,10 @@ mod tests {
         assert!(inspeccionar_fmp4(&bytes_lossless)?.timestamps_monotonicos());
 
         // 2. Discord 1-Click 10 MB con Remix muteando Discord (Track 3)
-        let (discord, _) = exportar_clip_estudio(
+        let (discord, meta_discord) = exportar_clip_estudio(
             db.conexion(),
             &cfg,
-            &dir,
+            dir.path(),
             &ExportClipParams {
                 clip_id: id1,
                 in_ms: Milliseconds(0),
@@ -806,12 +1513,25 @@ mod tests {
         assert!(discord.audio_remixed);
         assert!(discord.target_video_kbps.is_some());
         assert!(discord.size_bytes <= 10_000_000);
+        assert_eq!(meta_discord.capture_kind, "export");
+        assert_eq!(meta_discord.size_bytes, discord.size_bytes);
+        let padre: Option<i64> = db
+            .conexion()
+            .query_row(
+                "SELECT parent_clip_id FROM clips WHERE id = ?1",
+                [discord.output_clip_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("consultar parent_clip_id: {e}"),
+            })?;
+        assert_eq!(padre, Some(id1));
 
         // 3. Stitcher 2 clips
-        let (stitch, _) = unir_clips_estudio(
+        let (stitch, meta_stitch) = unir_clips_estudio(
             db.conexion(),
             &cfg,
-            &dir,
+            dir.path(),
             &StitchClipsParams {
                 clip_ids: vec![id1, id2],
                 output_title: Some("FiveM Compilado".to_owned()),
@@ -820,8 +1540,200 @@ mod tests {
         )?;
         assert_eq!(stitch.clips_merged, 2);
         assert!(stitch.duration_ms.raw() >= 5_800);
+        assert_eq!(meta_stitch.capture_kind, "stitch");
+        assert_eq!(meta_stitch.size_bytes, stitch.size_bytes);
+        let padre: Option<i64> = db
+            .conexion()
+            .query_row(
+                "SELECT parent_clip_id FROM clips WHERE id = ?1",
+                [stitch.output_clip_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("consultar parent_clip_id del stitch: {e}"),
+            })?;
+        assert_eq!(padre, Some(id1));
+        Ok(())
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn stitch_rechaza_ids_duplicados_mas_de_16_y_clips_incompatibles() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        let p1 = dir.path().join("c1.mp4");
+        let p2 = dir.path().join("c2.mp4");
+        let (sz1, dur1) = crear_fmp4_en_disco(&p1, 2, 0)?;
+        let (sz2, dur2) = crear_fmp4_en_disco(&p2, 2, 0)?;
+        let id1 = insertar_clip_prueba(&repo, "FiveM", &p1, sz1, dur1)?;
+        let id2 = insertar_clip_prueba(&repo, "FiveM", &p2, sz2, dur2)?;
+        let cfg = cfg_prueba(dir.path());
+
+        // Duplicados + exceso de cantidad
+        assert!(
+            unir_clips_estudio(
+                db.conexion(),
+                &cfg,
+                dir.path(),
+                &StitchClipsParams {
+                    clip_ids: vec![id1, id1],
+                    output_title: None,
+                    copy_clipboard: false,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            unir_clips_estudio(
+                db.conexion(),
+                &cfg,
+                dir.path(),
+                &StitchClipsParams {
+                    clip_ids: (1..=17i64).collect(),
+                    output_title: None,
+                    copy_clipboard: false,
+                }
+            )
+            .is_err()
+        );
+
+        // Incompatibilidad de resolución
+        let incompatible = dir.path().join("otra.mp4");
+        let mut buf = Vec::new();
+        let cfg_mux =
+            Fmp4MuxerConfig::estandar(1280, 720, 30, VideoCodec::H264).con_pistas_audio(vec![
+                AudioTrackConfig::estandar(
+                    TrackIndex::new(1)?,
+                    "Track 1 — Master Mix",
+                    AudioCodec::AacLc,
+                    BitrateKbps(192),
+                ),
+            ])?;
+        let mut muxer = Fmp4Muxer::nuevo(&mut buf, cfg_mux)?;
+        let frame_hns = HNS_PER_SECOND / 30;
+        for f in 0..60i64 {
+            let pts = Hns(f * frame_hns);
+            let idr = f % 60 == 0;
+            let mut data = Vec::new();
+            if idr {
+                data.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9]);
+                data.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0]);
+                data.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x10]);
+            } else {
+                data.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x11, 0x09]);
+            }
+            muxer.escribir_paquete(&EncodedVideoPacket {
+                pts,
+                dts: pts,
+                duration: Hns(frame_hns),
+                is_keyframe: idr,
+                codec: VideoCodec::H264,
+                data,
+                codec_private_data: None,
+            })?;
+        }
+        let _ = muxer.finalizar()?;
+        std::fs::write(&incompatible, &buf).map_err(|e| MambaError::Io {
+            contexto: "escribir incompatible".to_owned(),
+            source: e,
+        })?;
+        let id3 = insertar_clip_prueba(
+            &repo,
+            "FiveM",
+            &incompatible,
+            u64::try_from(buf.len()).unwrap_or(0),
+            Milliseconds(2_000),
+        )?;
+        let res = unir_clips_estudio(
+            db.conexion(),
+            &cfg,
+            dir.path(),
+            &StitchClipsParams {
+                clip_ids: vec![id1, id3],
+                output_title: None,
+                copy_clipboard: false,
+            },
+        );
+        assert!(matches!(res, Err(MambaError::Validacion { campo, .. }) if campo == "clip_ids"));
+        assert!(id2 > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn thumbnail_escape_xml_control_comillas_emojis_y_titulo_largo() {
+        let clip = ClipMeta {
+            id: 1,
+            profile_id: None,
+            game_name: "🎮 FiveM <RP> & \"Juego\" 'Beta' \x00\x01 con un título muchísimo más largo de lo normal".to_owned(),
+            file_path: String::new(),
+            capture_kind: "replay".to_owned(),
+            duration_ms: Milliseconds(1_000),
+            size_bytes: 1,
+            is_favorite: false,
+            created_at: String::new(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: "h264".to_owned(),
+            thumbnail_path: None,
+            thumbnail_data_url: None,
+            bookmark_count: 0,
+            audio_tracks_count: 4,
+        };
+        let svg = construir_svg_thumbnail(&clip);
+        assert!(svg.contains("&lt;RP&gt;"));
+        assert!(svg.contains("&amp;"));
+        assert!(svg.contains("&quot;"));
+        assert!(svg.contains("&apos;"));
+        assert!(svg.contains("🎮"));
+        assert!(!svg.contains('\x00'));
+        assert!(!svg.contains('\x01'));
+        assert!(svg.contains('…'));
+        assert!(svg.contains(token_color("--mamba-fivem")));
+        assert!(svg.contains(token_color("--mamba-text-primary")));
+        // El título truncado a 24 caracteres + ellipsis no contiene el final del texto original
+        assert!(!svg.contains("normal"));
+        assert_eq!(
+            escapar_xml("a<b>&\"'\x00\n"),
+            "a&lt;b&gt;&amp;&quot;&apos;\n"
+        );
+    }
+
+    #[test]
+    fn barrer_thumbnails_huerfanos_elimina_solo_los_sin_fila() -> Result<(), MambaError> {
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        let src = dir.path().join("c.mp4");
+        std::fs::write(&src, b"x").map_err(|e| MambaError::Io {
+            contexto: "escribir c".to_owned(),
+            source: e,
+        })?;
+        let id = insertar_clip_prueba(&repo, "FiveM", &src, 1, Milliseconds(1_000))?;
+        let t_dir = dir.path().join("cache").join("thumbnails");
+        std::fs::create_dir_all(&t_dir).map_err(|e| MambaError::Io {
+            contexto: "crear thumbnails".to_owned(),
+            source: e,
+        })?;
+        let vigente = t_dir.join(format!("clip_{id}.svg"));
+        let huerfano = t_dir.join("clip_999999.svg");
+        std::fs::write(&vigente, "<svg/>").map_err(|e| MambaError::Io {
+            contexto: "escribir vigente".to_owned(),
+            source: e,
+        })?;
+        std::fs::write(&huerfano, "<svg/>").map_err(|e| MambaError::Io {
+            contexto: "escribir huerfano".to_owned(),
+            source: e,
+        })?;
+        assert_eq!(barrer_thumbnails_huerfanos(dir.path(), db.conexion())?, 1);
+        assert!(vigente.exists());
+        assert!(!huerfano.exists());
         Ok(())
     }
 }
