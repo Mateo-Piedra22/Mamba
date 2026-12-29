@@ -165,6 +165,32 @@ impl DaemonStateMachine {
             }),
         }
     }
+
+    /// Recupera la FSM tras un fallo de grabación, finalización o volcado de Replay.
+    ///
+    /// Restaura `ReplayArmed` si el Instant Replay estaba armado antes de iniciar, o `Idle`
+    /// en caso contrario, sin cambiar el contrato IPC [`DaemonMode`].
+    pub fn fallar_grabacion(&mut self) -> Result<DaemonMode, MambaError> {
+        match self.mode {
+            DaemonMode::Recording | DaemonMode::Finalizing | DaemonMode::Saving => {
+                self.mode = if self.replay_was_armed {
+                    DaemonMode::ReplayArmed
+                } else {
+                    DaemonMode::Idle
+                };
+                Ok(self.mode)
+            }
+            actual => Err(MambaError::TransicionEstadoInvalida {
+                desde: format!("{actual:?}"),
+                hacia: "Idle/ReplayArmed".to_owned(),
+            }),
+        }
+    }
+
+    /// Aborta la sesión activa y devuelve la FSM a un estado seguro para reintentar.
+    pub fn abortar_sesion(&mut self) -> Result<DaemonMode, MambaError> {
+        self.fallar_grabacion()
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +241,57 @@ mod tests {
             fsm.completar_guardado_replay().ok(),
             Some(DaemonMode::ReplayArmed)
         );
+    }
+
+    #[test]
+    fn transiciones_ilegales_son_rechazadas() {
+        let mut fsm = DaemonStateMachine::nuevo(false);
+
+        // Comenzar finalización sin haber iniciado grabación
+        assert!(fsm.comenzar_finalizacion().is_err());
+        // Completar finalización desde Recording
+        assert_eq!(fsm.iniciar_grabacion().ok(), Some(DaemonMode::Recording));
+        assert!(fsm.completar_finalizacion().is_err());
+        // Doble inicio de grabación
+        assert!(fsm.iniciar_grabacion().is_err());
+        // toggle_replay durante grabación (en ambos sentidos)
+        assert!(fsm.toggle_replay(true).is_err());
+        assert!(fsm.toggle_replay(false).is_err());
+        // Guardar Replay requiere estar armado, no grabando
+        assert!(fsm.comenzar_guardado_replay().is_err());
+    }
+
+    #[test]
+    fn fallar_grabacion_recupera_estado_segun_replay_armado() {
+        let mut fsm = DaemonStateMachine::nuevo(false);
+        assert!(fsm.fallar_grabacion().is_err());
+        assert_eq!(fsm.iniciar_grabacion().ok(), Some(DaemonMode::Recording));
+        assert_eq!(fsm.fallar_grabacion().ok(), Some(DaemonMode::Idle));
+        assert!(fsm.puede_aplicar_actualizacion());
+        assert_eq!(fsm.iniciar_grabacion().ok(), Some(DaemonMode::Recording));
+        assert_eq!(
+            fsm.comenzar_finalizacion().ok(),
+            Some(DaemonMode::Finalizing)
+        );
+        assert_eq!(fsm.fallar_grabacion().ok(), Some(DaemonMode::Idle));
+
+        // Con Replay armado recupera ReplayArmed también desde Saving
+        assert_eq!(fsm.toggle_replay(true).ok(), Some(DaemonMode::ReplayArmed));
+        assert_eq!(fsm.iniciar_grabacion().ok(), Some(DaemonMode::Recording));
+        assert_eq!(fsm.fallar_grabacion().ok(), Some(DaemonMode::ReplayArmed));
+        assert_eq!(
+            fsm.comenzar_guardado_replay().ok(),
+            Some(DaemonMode::Saving)
+        );
+        assert_eq!(fsm.fallar_grabacion().ok(), Some(DaemonMode::ReplayArmed));
+    }
+
+    #[test]
+    fn abortar_sesion_deja_fsm_lista_para_reintentar() {
+        let mut fsm = DaemonStateMachine::nuevo(false);
+        assert!(fsm.abortar_sesion().is_err());
+        assert_eq!(fsm.iniciar_grabacion().ok(), Some(DaemonMode::Recording));
+        assert_eq!(fsm.abortar_sesion().ok(), Some(DaemonMode::Idle));
+        assert_eq!(fsm.iniciar_grabacion().ok(), Some(DaemonMode::Recording));
     }
 }
