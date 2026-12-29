@@ -5,7 +5,7 @@
 //! deduplica árboles padre-hijo para jamás capturar doble, resuelve FiveM Unificado y
 //! Pro-Split, y garantiza la auto-exclusión permanente de `mamba-daemon` / `mamba-ui`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use mamba_common::audio::AudioCaptureMode;
@@ -14,6 +14,20 @@ use mamba_common::ipc::FivemAudioMode;
 use mamba_common::types::Pid;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+const MAX_PROCESS_DEPTH: usize = 64;
+
+struct ProcessIndex<'a> {
+    by_pid: HashMap<Pid, &'a ProcessSnapshot>,
+}
+
+impl<'a> ProcessIndex<'a> {
+    fn nuevo(processes: &'a [ProcessSnapshot]) -> Self {
+        Self {
+            by_pid: processes.iter().map(|p| (p.pid, p)).collect(),
+        }
+    }
+}
 
 /// Contenido SSOT embebido directamente desde `profiles/app_families.toml`.
 pub const DEFAULT_APP_FAMILIES_TOML: &str = include_str!("../../../profiles/app_families.toml");
@@ -56,6 +70,65 @@ pub struct FamilyRuleConfig {
     /// Volumen inicial sugerido en porcentaje (`0..=200`).
     #[serde(default = "default_volume_pct")]
     pub default_volume_pct: u16,
+}
+
+impl FamilyRuleConfig {
+    /// Valida el esquema declarativo con errores tipados antes de compilar la regla.
+    pub fn validar(&self) -> Result<(), MambaError> {
+        if self.id.trim().is_empty() || self.id.chars().any(char::is_whitespace) {
+            return Err(MambaError::Validacion {
+                campo: "family.id".to_owned(),
+                detalle: "el identificador no puede estar vacío ni contener espacios".to_owned(),
+            });
+        }
+        if self.display_name.trim().is_empty() {
+            return Err(MambaError::Validacion {
+                campo: format!("family.{}.display_name", self.id),
+                detalle: "el nombre visible no puede estar vacío".to_owned(),
+            });
+        }
+        if self.group.trim().is_empty() {
+            return Err(MambaError::Validacion {
+                campo: format!("family.{}.group", self.id),
+                detalle: "el grupo no puede estar vacío".to_owned(),
+            });
+        }
+        if self.exe_regex.trim().is_empty() {
+            return Err(MambaError::Validacion {
+                campo: format!("family.{}.exe_regex", self.id),
+                detalle: "la expresión regular no puede estar vacía".to_owned(),
+            });
+        }
+        if self
+            .path_contains
+            .as_ref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(MambaError::Validacion {
+                campo: format!("family.{}.path_contains", self.id),
+                detalle: "path_contains no puede ser una cadena vacía".to_owned(),
+            });
+        }
+        if !(2..=6).contains(&self.default_track) {
+            return Err(MambaError::Validacion {
+                campo: format!("family.{}.default_track", self.id),
+                detalle: format!(
+                    "default_track debe estar entre 2 y 6 (recibido {})",
+                    self.default_track
+                ),
+            });
+        }
+        if self.default_volume_pct > 200 {
+            return Err(MambaError::Validacion {
+                campo: format!("family.{}.default_volume_pct", self.id),
+                detalle: format!(
+                    "default_volume_pct debe estar entre 0 y 200 (recibido {})",
+                    self.default_volume_pct
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 const fn default_track_extra() -> u8 {
@@ -268,22 +341,37 @@ impl ProcessFamilyResolver {
     }
 
     fn desde_archivo_parseado(file: AppFamiliesFile) -> Result<Self, MambaError> {
-        let mut families = Vec::with_capacity(file.family.len());
-        for cfg in file.family {
-            let regex = Regex::new(&cfg.exe_regex).map_err(|e| MambaError::Validacion {
-                campo: format!("family.{}.exe_regex", cfg.id),
-                detalle: format!("expresión regular inválida '{}': {e}", cfg.exe_regex),
-            })?;
-            let path_contains_lower = cfg.path_contains.as_ref().map(|p| p.to_ascii_lowercase());
-            families.push(CompiledFamilyRule {
-                config: cfg,
-                regex,
-                path_contains_lower,
+        if file.version != 1 {
+            return Err(MambaError::Validacion {
+                campo: "version".to_owned(),
+                detalle: format!(
+                    "versión de esquema no soportada {} (esperada 1)",
+                    file.version
+                ),
             });
+        }
+
+        let mut families = Vec::with_capacity(file.family.len());
+        let mut ids_vistos = HashSet::new();
+        for cfg in file.family {
+            cfg.validar()?;
+            if !ids_vistos.insert(cfg.id.clone()) {
+                return Err(MambaError::Validacion {
+                    campo: format!("family.{}.id", cfg.id),
+                    detalle: "identificador de familia duplicado".to_owned(),
+                });
+            }
+            families.push(Self::compilar_familia(cfg)?);
         }
 
         let mut internal_excludes = Vec::with_capacity(file.internal_exclude.len());
         for exc in file.internal_exclude {
+            if exc.id.trim().is_empty() || exc.exe_regex.trim().is_empty() {
+                return Err(MambaError::Validacion {
+                    campo: "internal_exclude".to_owned(),
+                    detalle: "cada regla de exclusión requiere id y exe_regex".to_owned(),
+                });
+            }
             let regex = Regex::new(&exc.exe_regex).map_err(|e| MambaError::Validacion {
                 campo: format!("internal_exclude.{}.exe_regex", exc.id),
                 detalle: format!("expresión regular inválida '{}': {e}", exc.exe_regex),
@@ -297,21 +385,26 @@ impl ProcessFamilyResolver {
         })
     }
 
-    /// Agrega o reemplaza en caliente una familia personalizada del usuario.
-    pub fn registrar_familia_personalizada(
-        &mut self,
-        cfg: FamilyRuleConfig,
-    ) -> Result<(), MambaError> {
+    fn compilar_familia(cfg: FamilyRuleConfig) -> Result<CompiledFamilyRule, MambaError> {
+        cfg.validar()?;
         let regex = Regex::new(&cfg.exe_regex).map_err(|e| MambaError::Validacion {
             campo: format!("family.{}.exe_regex", cfg.id),
             detalle: format!("expresión regular inválida '{}': {e}", cfg.exe_regex),
         })?;
         let path_contains_lower = cfg.path_contains.as_ref().map(|p| p.to_ascii_lowercase());
-        let compiled = CompiledFamilyRule {
+        Ok(CompiledFamilyRule {
             config: cfg,
             regex,
             path_contains_lower,
-        };
+        })
+    }
+
+    /// Agrega o reemplaza en caliente una familia personalizada del usuario.
+    pub fn registrar_familia_personalizada(
+        &mut self,
+        cfg: FamilyRuleConfig,
+    ) -> Result<(), MambaError> {
+        let compiled = Self::compilar_familia(cfg)?;
         if let Some(slot) = self
             .families
             .iter_mut()
@@ -346,58 +439,80 @@ impl ProcessFamilyResolver {
         proc_info: &ProcessSnapshot,
         all_processes: &[ProcessSnapshot],
     ) -> Option<FamilyMatch> {
-        if self.es_exclusion_interna(&proc_info.exe_name) {
+        let index = ProcessIndex::nuevo(all_processes);
+        let mut cache = HashMap::new();
+        self.clasificar_en_indice(proc_info.pid, &index, &mut cache)
+    }
+
+    fn clasificar_en_indice(
+        &self,
+        pid: Pid,
+        index: &ProcessIndex<'_>,
+        cache: &mut HashMap<Pid, Option<FamilyMatch>>,
+    ) -> Option<FamilyMatch> {
+        if let Some(cached) = cache.get(&pid) {
+            return cached.clone();
+        }
+        let Some(proc_info) = index.by_pid.get(&pid).copied() else {
+            cache.insert(pid, None);
             return None;
-        }
-
-        if let Some(directo) = self.coincidencia_directa(proc_info) {
-            return Some(directo);
-        }
-
-        // Subprocesos CEF/Chromium de FiveM (ej. CefSharp.BrowserSubprocess.exe o helper CEF)
-        // ubicados dentro de la ruta de FiveM o descendientes de FiveM_*ChromeBrowser.exe.
-        if let Some(nui_rule) = self
+        };
+        let resultado = if self.es_exclusion_interna(&proc_info.exe_name) {
+            None
+        } else if let Some(directo) = self.coincidencia_directa(proc_info) {
+            Some(directo)
+        } else if let Some(nui_rule) = self
             .families
             .iter()
             .find(|f| f.config.id == FIVEM_NUI_FAMILY_ID)
         {
-            let es_cef_en_ruta_fivem = es_subproceso_cef_fivem(proc_info);
-            if es_cef_en_ruta_fivem
-                || self.tiene_ancestro_familia(proc_info, all_processes, FIVEM_NUI_FAMILY_ID)
+            // Subprocesos CEF/Chromium de FiveM (ej. CefSharp.BrowserSubprocess.exe)
+            // ubicados dentro de la ruta de FiveM o descendientes de ChromeBrowser.
+            if es_subproceso_cef_fivem(proc_info)
+                || self.tiene_ancestro_familia(proc_info, index, FIVEM_NUI_FAMILY_ID)
             {
-                return Some(Self::a_family_match(&nui_rule.config));
+                Some(Self::a_family_match(&nui_rule.config))
+            } else {
+                None
             }
-        }
-
-        None
+        } else {
+            None
+        };
+        cache.insert(pid, resultado.clone());
+        resultado
     }
 
     /// Resuelve todos los objetivos de captura WASAPI deduplicados por árbol padre-hijo
-    /// respetando el modo de FiveM (`Unified` o `ProSplit`).
+    /// respetando el modo de FiveM (`Unified` o `ProSplit`) y el modo efectivo de cada regla.
     #[must_use]
     pub fn resolver_objetivos(
         &self,
         processes: &[ProcessSnapshot],
         fivem_mode: FivemAudioMode,
     ) -> Vec<ResolvedCaptureTarget> {
-        let by_pid: HashMap<Pid, &ProcessSnapshot> = processes.iter().map(|p| (p.pid, p)).collect();
+        let index = ProcessIndex::nuevo(processes);
+        let mut cache = HashMap::with_capacity(processes.len());
 
-        // Agrupamos coincidencias por family_id
-        let mut por_familia: BTreeMap<String, Vec<(&ProcessSnapshot, FamilyMatch)>> =
-            BTreeMap::new();
+        // Agrupamos coincidencias por family_id una sola vez (clasificación memoizada).
+        let mut por_familia: HashMap<String, Vec<(Pid, FamilyMatch)>> = HashMap::new();
         for proc_info in processes {
-            if let Some(matched) = self.clasificar_proceso(proc_info, processes) {
+            if let Some(matched) = self.clasificar_en_indice(proc_info.pid, &index, &mut cache) {
                 por_familia
                     .entry(matched.family_id.clone())
                     .or_default()
-                    .push((proc_info, matched));
+                    .push((proc_info.pid, matched));
             }
         }
 
         let mut resultado = Vec::new();
         let mut pids_ya_cubiertos_por_arbol: HashSet<Pid> = HashSet::new();
 
-        for (family_id, items) in por_familia {
+        // Prioridad explícita: orden de declaración en las reglas cargadas.
+        for rule in &self.families {
+            let family_id = &rule.config.id;
+            let Some(items) = por_familia.get(family_id) else {
+                continue;
+            };
             let Some((_, first_match)) = items.first() else {
                 continue;
             };
@@ -406,20 +521,19 @@ impl ProcessFamilyResolver {
             let pids_candidatos: Vec<Pid> = match mode {
                 AudioCaptureMode::IncludeTreeRoot => {
                     let mut raices = BTreeSet::new();
-                    for (proc_info, _) in &items {
-                        let raiz = self.encontrar_raiz_de_familia(
-                            proc_info.pid,
-                            &family_id,
-                            &by_pid,
-                            processes,
-                        );
+                    for (pid, _) in items {
+                        let raiz =
+                            self.encontrar_raiz_de_familia(*pid, family_id, &index, &mut cache);
                         raices.insert(raiz);
                     }
-                    deduplicar_arbol_procesos(&raices.into_iter().collect::<Vec<_>>(), &by_pid)
+                    deduplicar_arbol_procesos(
+                        &raices.into_iter().collect::<Vec<_>>(),
+                        &index.by_pid,
+                    )
                 }
                 _ => {
-                    let crudos: Vec<Pid> = items.iter().map(|(p, _)| p.pid).collect();
-                    deduplicar_arbol_procesos(&crudos, &by_pid)
+                    let crudos: Vec<Pid> = items.iter().map(|(pid, _)| *pid).collect();
+                    deduplicar_arbol_procesos(&crudos, &index.by_pid)
                 }
             };
 
@@ -438,17 +552,31 @@ impl ProcessFamilyResolver {
                     )
                 };
 
+            let mode_efectivo = match mode {
+                AudioCaptureMode::IncludeTreeRoot => AudioCaptureMode::IncludeTree,
+                otro => otro,
+            };
+            let cubre_arbol = matches!(
+                mode,
+                AudioCaptureMode::IncludeTree | AudioCaptureMode::IncludeTreeRoot
+            );
+
             for target_pid in pids_candidatos {
-                // Evita duplicar si un ancestro de este PID ya fue capturado con IncludeTree
-                if tiene_ancestro_en_conjunto(target_pid, &pids_ya_cubiertos_por_arbol, &by_pid) {
+                if tiene_ancestro_en_conjunto(
+                    target_pid,
+                    &pids_ya_cubiertos_por_arbol,
+                    &index.by_pid,
+                ) {
                     continue;
                 }
-                pids_ya_cubiertos_por_arbol.insert(target_pid);
+                if cubre_arbol {
+                    pids_ya_cubiertos_por_arbol.insert(target_pid);
+                }
                 resultado.push(ResolvedCaptureTarget {
                     channel_id: channel_id.clone(),
                     display_name: display_name.clone(),
                     target_pid,
-                    loopback_mode: AudioCaptureMode::IncludeTree,
+                    loopback_mode: mode_efectivo,
                     default_track,
                     source_family_id: family_id.clone(),
                 });
@@ -468,7 +596,8 @@ impl ProcessFamilyResolver {
         familias_excluidas: &[String],
         pids_extra_excluidos: &[Pid],
     ) -> Vec<Pid> {
-        let by_pid: HashMap<Pid, &ProcessSnapshot> = processes.iter().map(|p| (p.pid, p)).collect();
+        let index = ProcessIndex::nuevo(processes);
+        let mut cache = HashMap::with_capacity(processes.len());
         let mut candidatos: BTreeSet<Pid> = pids_extra_excluidos.iter().copied().collect();
 
         for proc_info in processes {
@@ -476,7 +605,7 @@ impl ProcessFamilyResolver {
                 candidatos.insert(proc_info.pid);
                 continue;
             }
-            if let Some(matched) = self.clasificar_proceso(proc_info, processes)
+            if let Some(matched) = self.clasificar_en_indice(proc_info.pid, &index, &mut cache)
                 && familias_excluidas
                     .iter()
                     .any(|f| f == &matched.family_id || f == &matched.group)
@@ -485,8 +614,8 @@ impl ProcessFamilyResolver {
                     self.encontrar_raiz_de_familia(
                         proc_info.pid,
                         &matched.family_id,
-                        &by_pid,
-                        processes,
+                        &index,
+                        &mut cache,
                     )
                 } else {
                     proc_info.pid
@@ -495,7 +624,7 @@ impl ProcessFamilyResolver {
             }
         }
 
-        deduplicar_arbol_procesos(&candidatos.into_iter().collect::<Vec<_>>(), &by_pid)
+        deduplicar_arbol_procesos(&candidatos.into_iter().collect::<Vec<_>>(), &index.by_pid)
     }
 
     fn coincidencia_directa(&self, proc_info: &ProcessSnapshot) -> Option<FamilyMatch> {
@@ -523,20 +652,20 @@ impl ProcessFamilyResolver {
     fn tiene_ancestro_familia(
         &self,
         proc_info: &ProcessSnapshot,
-        all_processes: &[ProcessSnapshot],
+        index: &ProcessIndex<'_>,
         target_family_id: &str,
     ) -> bool {
-        let by_pid: HashMap<Pid, &ProcessSnapshot> =
-            all_processes.iter().map(|p| (p.pid, p)).collect();
         let mut cursor = proc_info.parent_pid;
         let mut visitados = HashSet::new();
         visitados.insert(proc_info.pid);
+        let mut saltos = 0usize;
 
         while let Some(ppid) = cursor {
-            if !visitados.insert(ppid) {
+            if saltos >= MAX_PROCESS_DEPTH || !visitados.insert(ppid) {
                 break;
             }
-            let Some(parent) = by_pid.get(&ppid) else {
+            saltos += 1;
+            let Some(parent) = index.by_pid.get(&ppid).copied() else {
                 break;
             };
             if let Some(m) = self.coincidencia_directa(parent)
@@ -553,25 +682,27 @@ impl ProcessFamilyResolver {
         &self,
         pid: Pid,
         family_id: &str,
-        by_pid: &HashMap<Pid, &ProcessSnapshot>,
-        all_processes: &[ProcessSnapshot],
+        index: &ProcessIndex<'_>,
+        cache: &mut HashMap<Pid, Option<FamilyMatch>>,
     ) -> Pid {
         let mut actual = pid;
         let mut visitados = HashSet::new();
         visitados.insert(actual);
+        let mut saltos = 0usize;
 
-        while let Some(info) = by_pid.get(&actual) {
+        while let Some(info) = index.by_pid.get(&actual).copied() {
             let Some(ppid) = info.parent_pid else {
                 break;
             };
-            if !visitados.insert(ppid) {
+            if saltos >= MAX_PROCESS_DEPTH || !visitados.insert(ppid) {
                 break;
             }
-            let Some(parent) = by_pid.get(&ppid) else {
+            saltos += 1;
+            let Some(parent) = index.by_pid.get(&ppid).copied() else {
                 break;
             };
             let mismo = self
-                .clasificar_proceso(parent, all_processes)
+                .clasificar_en_indice(parent.pid, index, cache)
                 .is_some_and(|m| m.family_id == family_id);
             if mismo {
                 actual = ppid;
@@ -621,11 +752,13 @@ fn tiene_ancestro_en_conjunto(
     let mut visitados = HashSet::new();
     visitados.insert(pid);
     let mut cursor = by_pid.get(&pid).and_then(|p| p.parent_pid);
+    let mut saltos = 0usize;
 
     while let Some(ppid) = cursor {
-        if !visitados.insert(ppid) {
+        if saltos >= MAX_PROCESS_DEPTH || !visitados.insert(ppid) {
             break;
         }
+        saltos += 1;
         if conjunto.contains(&ppid) {
             return true;
         }
@@ -864,6 +997,80 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].channel_id, "soundpad");
         assert_eq!(targets[0].default_track, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn valida_esquema_de_familias_y_respeta_modo_de_captura() -> Result<(), MambaError> {
+        let mut cfg = FamilyRuleConfig {
+            id: "excluida".to_owned(),
+            display_name: "App Excluida".to_owned(),
+            group: "custom".to_owned(),
+            role: String::new(),
+            exe_regex: r"(?i)^Excluida\.exe$".to_owned(),
+            path_contains: None,
+            mode: AudioCaptureMode::ExcludeTree,
+            default_track: 6,
+            default_volume_pct: 100,
+        };
+        assert!(cfg.validar().is_ok());
+        cfg.default_track = 1;
+        assert!(cfg.validar().is_err());
+        cfg.default_track = 6;
+        cfg.default_volume_pct = 201;
+        assert!(cfg.validar().is_err());
+        cfg.default_volume_pct = 100;
+        cfg.exe_regex = "[".to_owned();
+
+        let mut resolver = ProcessFamilyResolver::desde_ssot_embebido()?;
+        assert!(resolver.registrar_familia_personalizada(cfg).is_err());
+
+        let toml_invalido = r#"
+version = 1
+[[family]]
+id = "mala"
+display_name = "Mala"
+group = "custom"
+exe_regex = "(?i)^Mala\\.exe$"
+default_track = 1
+"#;
+        assert!(ProcessFamilyResolver::desde_toml_str(toml_invalido).is_err());
+
+        resolver.registrar_familia_personalizada(FamilyRuleConfig {
+            id: "excluida".to_owned(),
+            display_name: "App Excluida".to_owned(),
+            group: "custom".to_owned(),
+            role: String::new(),
+            exe_regex: r"(?i)^Excluida\.exe$".to_owned(),
+            path_contains: None,
+            mode: AudioCaptureMode::ExcludeTree,
+            default_track: 6,
+            default_volume_pct: 100,
+        })?;
+        let snaps = vec![proc_snap(555, None, "Excluida.exe", None)];
+        let targets = resolver.resolver_objetivos(&snaps, FivemAudioMode::ProSplit);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].loopback_mode, AudioCaptureMode::ExcludeTree);
+        Ok(())
+    }
+
+    #[test]
+    fn resuelve_1000_procesos_sin_regresion_cuadratica() -> Result<(), MambaError> {
+        let resolver = ProcessFamilyResolver::desde_ssot_embebido()?;
+        let mut snaps = Vec::with_capacity(1000);
+        snaps.push(proc_snap(1, None, "explorer.exe", None));
+        for i in 2..=1000u32 {
+            snaps.push(proc_snap(
+                i,
+                Some(1),
+                &format!("Inocuo{i}.exe"),
+                Some(r"C:\Apps\Inocuo.exe"),
+            ));
+        }
+        let inicio = std::time::Instant::now();
+        let targets = resolver.resolver_objetivos(&snaps, FivemAudioMode::ProSplit);
+        assert!(targets.is_empty());
+        assert!(inicio.elapsed() < std::time::Duration::from_millis(500));
         Ok(())
     }
 }
