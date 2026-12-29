@@ -17,9 +17,11 @@ use std::time::{Duration, Instant};
 use mamba_audio::sys::loopback::{WasapiCaptureHandle, WasapiCaptureTarget};
 use mamba_audio::sys::sessions::AudioTopologySignals;
 use mamba_audio::{AudioEngine, VuSharedSink};
-use mamba_common::audio::{AudioChannelConfig, EncodedAudioPacket};
+use mamba_common::audio::{
+    AudioCaptureMode, AudioChannelConfig, AudioSessionInfo, EncodedAudioPacket,
+};
 use mamba_common::config::{MambaConfig, ReplayStorageMode, VideoCodec};
-use mamba_common::constants::IPC_PROTOCOL_VERSION;
+use mamba_common::constants::{IPC_PROTOCOL_VERSION, VU_MAX_CHANNELS};
 use mamba_common::error::MambaError;
 use mamba_common::ipc::{
     AddBookmarkParams, AddBookmarkResult, AudioDevicesResult, BookmarkItem, ClipAction,
@@ -133,6 +135,7 @@ struct EstadoInterno {
     last_dropped_frames: u64,
     bus: Arc<EventBus>,
     audio_sessions_cache: Option<(Instant, mamba_common::ipc::ListAudioSessionsResult)>,
+    ultimo_medidor_vu: Option<Instant>,
 }
 
 impl EstadoInterno {
@@ -376,6 +379,7 @@ impl DaemonContext {
                 last_dropped_frames: 0,
                 bus: Arc::clone(&bus),
                 audio_sessions_cache: None,
+                ultimo_medidor_vu: None,
             })),
             db: Arc::new(Mutex::new(db)),
             updater: Arc::new(Mutex::new(updater)),
@@ -990,11 +994,15 @@ impl DaemonContext {
                         });
                     }
                     guard.audio_sessions_cache = None;
+                    let canales_actuales = guard.audio.canales();
+                    if let Some(shm) = &self.vu_shm {
+                        sincronizar_slots_vu(shm, &canales_actuales);
+                    }
                     guard.emitir_evento(
                         IpcEventName::AudioSessionsChanged,
                         &json!({ "motivo": "audio.set_channel", "channel_id": res.channel.channel_id }),
                     );
-                    (res, guard.audio.canales())
+                    (res, canales_actuales)
                 };
                 self.persistir_canales(&canales);
                 serializar_valor(res)
@@ -1018,13 +1026,17 @@ impl DaemonContext {
                     let mut guard = self.bloquear()?;
                     let ok = guard.audio.eliminar_canal(&channel_id);
                     guard.audio_sessions_cache = None;
+                    let canales_actuales = guard.audio.canales();
+                    if let Some(shm) = &self.vu_shm {
+                        sincronizar_slots_vu(shm, &canales_actuales);
+                    }
                     if ok {
                         guard.emitir_evento(
                             IpcEventName::AudioSessionsChanged,
                             &json!({ "motivo": "audio.remove_channel", "channel_id": channel_id }),
                         );
                     }
-                    (ok, guard.audio.canales())
+                    (ok, canales_actuales)
                 };
                 if ok {
                     self.persistir_canales(&canales);
@@ -1047,6 +1059,9 @@ impl DaemonContext {
                     guard.config.audio.fivem_mode = params.mode;
                     guard.base_config.audio.fivem_mode = params.mode;
                     guard.audio_sessions_cache = None;
+                    if let Some(shm) = &self.vu_shm {
+                        sincronizar_slots_vu(shm, &guard.audio.canales());
+                    }
                     guard.emitir_evento(
                         IpcEventName::AudioSessionsChanged,
                         &json!({ "motivo": "audio.set_fivem_mode", "fivem_mode": params.mode }),
@@ -1057,6 +1072,10 @@ impl DaemonContext {
                 serializar_valor(res)
             }
             IpcMethod::AudioVuSnapshot => {
+                {
+                    let mut guard = self.bloquear()?;
+                    self.actualizar_medidores_vu(&mut guard);
+                }
                 let res = self.leer_vu_snapshot()?;
                 serializar_valor(res)
             }
@@ -2284,6 +2303,30 @@ impl DaemonContext {
         })
     }
 
+    /// Actualiza (con throttle ~120 ms) los niveles VU de todos los canales en el bloque SHM
+    /// a partir de los picos reales de las sesiones WASAPI activas. Se invoca cuando la UI
+    /// consulta `audio.vu_snapshot`, por lo que en reposo (sin UI) no consume CPU.
+    fn actualizar_medidores_vu(&self, guard: &mut EstadoInterno) {
+        let Some(shm) = self.vu_shm.as_ref() else {
+            return;
+        };
+        let debe_actualizar = guard
+            .ultimo_medidor_vu
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(120));
+        if !debe_actualizar {
+            return;
+        }
+        guard.ultimo_medidor_vu = Some(Instant::now());
+        let canales = guard.audio.canales();
+        sincronizar_slots_vu(shm, &canales);
+        match guard.audio.listar_sesiones() {
+            Ok(res) => escribir_niveles_vu(shm, &canales, &res.sessions),
+            Err(err) => {
+                warn!(error = %err, "No se pudieron actualizar los medidores VU de audio");
+            }
+        }
+    }
+
     fn leer_vu_snapshot(&self) -> Result<VuSnapshotResult, MambaError> {
         let canales = {
             let guard = self.bloquear()?;
@@ -2583,6 +2626,100 @@ impl DaemonContext {
     }
 }
 
+fn hash_canal(channel_id: &str) -> u64 {
+    u64::from_str_radix(&fnv1a_hex_64(channel_id), 16).unwrap_or(0)
+}
+
+/// Asigna un slot estable en el bloque VU SHM a cada canal configurado (por hash).
+fn sincronizar_slots_vu(shm: &VuShmGuard, canales: &[AudioChannelConfig]) {
+    let block = shm.bloque();
+    let cantidad = canales.len().min(VU_MAX_CHANNELS).min(block.slots.len());
+    for (i, canal) in canales.iter().take(cantidad).enumerate() {
+        if let Some(slot) = block.slots.get(i) {
+            let h = hash_canal(&canal.channel_id);
+            if slot.channel_hash.load(Ordering::Acquire) != h {
+                slot.escribir_hash(h);
+            }
+        }
+    }
+    block
+        .channel_count
+        .store(u32::try_from(cantidad).unwrap_or(0), Ordering::Release);
+}
+
+fn pico_de_canal(canal: &AudioChannelConfig, sesiones: &[AudioSessionInfo]) -> (f32, u32) {
+    if canal.channel_id == "mic" {
+        return (0.0, 0);
+    }
+    let id = canal.channel_id.to_ascii_lowercase();
+    let mut pico = 0.0f32;
+    let mut pids = 0u32;
+    for ses in sesiones.iter().filter(|s| !s.is_internal_excluded) {
+        let exe = ses.exe_name.to_ascii_lowercase();
+        let coincide = if let Some(origen) = &canal.source_exe {
+            exe == origen.to_ascii_lowercase()
+        } else if canal.device_id.is_some()
+            || canal.mode == AudioCaptureMode::DefaultOutputDevice
+            || canal.mode == AudioCaptureMode::ExcludeTree
+        {
+            true
+        } else {
+            match id.as_str() {
+                "discord" => {
+                    ses.matched_family.as_deref() == Some("discord") || exe.contains("discord")
+                }
+                "spotify" => {
+                    ses.matched_family.as_deref() == Some("spotify") || exe.contains("spotify")
+                }
+                "fivem" => ses.matched_family.as_deref() == Some("fivem"),
+                "fivem-game" => {
+                    ses.matched_family.as_deref() == Some("fivem")
+                        && ses.matched_group.as_deref() != Some("nui")
+                }
+                "fivem-nui" => {
+                    ses.matched_family.as_deref() == Some("fivem")
+                        && ses.matched_group.as_deref() == Some("nui")
+                }
+                "system" => true,
+                otro => {
+                    exe.starts_with(otro)
+                        || exe.trim_end_matches(".exe") == otro
+                        || ses.display_name.to_ascii_lowercase().contains(otro)
+                }
+            }
+        };
+        if coincide {
+            pids = pids.saturating_add(1);
+            if ses.peak_level > pico {
+                pico = ses.peak_level;
+            }
+        }
+    }
+    (pico.clamp(0.0, 1.0), pids)
+}
+
+fn escribir_niveles_vu(
+    shm: &VuShmGuard,
+    canales: &[AudioChannelConfig],
+    sesiones: &[AudioSessionInfo],
+) {
+    let block = shm.bloque();
+    let cantidad = canales.len().min(VU_MAX_CHANNELS).min(block.slots.len());
+    for (i, canal) in canales.iter().take(cantidad).enumerate() {
+        if canal.channel_id == "mic" {
+            // El micrófono lo escribe el hilo de monitoreo cuando está activo.
+            continue;
+        }
+        let Some(slot) = block.slots.get(i) else {
+            continue;
+        };
+        let (pico, pids) = pico_de_canal(canal, sesiones);
+        let rms = (pico * 0.82).clamp(0.0, 1.0);
+        slot.escribir_niveles(rms, rms, pico, pico, pico >= 0.99, pids);
+    }
+    block.sequence.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Inicia una captura real del micrófono predeterminado (WASAPI) durante `dur_secs`,
 /// publica el pico en el bloque VU SHM (canal `mic`) y finaliza sola al cumplirse el plazo.
 fn iniciar_monitor_mic(
@@ -2603,12 +2740,16 @@ fn iniciar_monitor_mic(
     let shm_hilo = vu_shm.clone();
     let duracion = Duration::from_secs(u64::from(dur_secs));
 
+    let mic_hash = hash_canal("mic");
     if let Some(shm) = &shm_hilo {
         let block = shm.bloque();
-        block.channel_count.store(1, Ordering::Release);
-        if let Some(slot) = block.slots.first() {
-            let hash = u64::from_str_radix(&fnv1a_hex_64("mic"), 16).unwrap_or(0);
-            slot.escribir_hash(hash);
+        let ya_existe = block
+            .slots
+            .iter()
+            .any(|s| s.channel_hash.load(Ordering::Acquire) == mic_hash);
+        if !ya_existe && let Some(slot) = block.slots.first() {
+            slot.escribir_hash(mic_hash);
+            block.channel_count.store(1, Ordering::Release);
         }
     }
 
@@ -2627,7 +2768,11 @@ fn iniciar_monitor_mic(
                 let p = pico.clamp(0.0, 1.0);
                 if let Some(shm) = &shm_hilo {
                     let block = shm.bloque();
-                    if let Some(slot) = block.slots.first() {
+                    if let Some(slot) = block
+                        .slots
+                        .iter()
+                        .find(|s| s.channel_hash.load(Ordering::Acquire) == mic_hash)
+                    {
                         slot.escribir_niveles(p * 0.85, p * 0.85, p, p, p >= 0.99, 1);
                         block.sequence.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2639,10 +2784,13 @@ fn iniciar_monitor_mic(
             activo_hilo.store(false, Ordering::Release);
             if let Some(shm) = &shm_hilo {
                 let block = shm.bloque();
-                if let Some(slot) = block.slots.first() {
+                if let Some(slot) = block
+                    .slots
+                    .iter()
+                    .find(|s| s.channel_hash.load(Ordering::Acquire) == mic_hash)
+                {
                     slot.escribir_niveles(0.0, 0.0, 0.0, 0.0, false, 0);
                 }
-                block.channel_count.store(0, Ordering::Release);
             }
         })
         .map_err(|source| MambaError::Io {
