@@ -8,6 +8,14 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 
 ## [Unreleased]
 
+### Fase F01 — Remediación: pipeline de grabación, Studio y SQLite
+- **Estudio sin duplicación de RAM**: `library.get_clip_detail`, `studio.export_clip` y `studio.stitch_clips` leen el `fMP4` en streaming (`LectorFmp4Streaming`, `ftyp`/`moov` + un fragmento `moof`+`mdat` a la vez) y escriben a un temporal atómico con topes explícitos (256 MB detalle, 512 MB export/stitch, 16 clips). Exportar un clip de 56,4 MB añadió **0,6 MB** de RAM al proceso (antes duplicaba el archivo completo bajo mutex). Se agregó `waveforms_available` al contrato IPC para distinguir waveforms reales de archivos ausentes/corruptos, sin picos sintéticos.
+- **Compresor Discord sin truncado silencioso**: si el stream-copy no alcanza el objetivo (`8/10/25/50/100 MB`), `studio.export_clip` devuelve un error de validación explícito en vez de cortar la duración del clip.
+- **Auto-Prune sobre disco real y transaccional**: reconcilia `size_bytes` con `metadata().len()`, solo elimina la fila SQLite si el borrado físico tuvo éxito o el archivo ya faltaba, conserva la fila ante fallos de permisos, calcula `protected_skipped` únicamente sobre favoritos candidatos y reporta `freed_bytes` real. Los exports se indexan con `capture_kind = export/stitch` y `parent_clip_id` para trazabilidad.
+- **Pipeline de grabación crash-safe**: `GrabacionGuard` RAII detiene audio, drena encoder y finaliza el muxer incluso ante `?` o error inyectado; `.part` queda recuperable con prefijo `fMP4` válido (o se elimina si falló antes de la cabecera). Nombres únicos con milisegundos + PID + secuencia, publicación sin borrar destino existente, handshake antes de Prepend, sesión única atómica, `Drop` con timeout acotado, audio coherente con las pistas declaradas en `moov`, keyframes nunca descartados y validación anti-OneDrive para `recordings_dir` configurado.
+- **SQLite blindado**: migración `003_integridad_indices.sql` con `PRAGMA user_version`, checksum SHA-256 por migración, idempotencia, `synchronous = FULL`, `journal_size_limit = 16 MiB`, checkpoint `TRUNCATE` al cerrar, índices compuestos y `COLLATE NOCASE` para rutas, búsqueda `LIKE` escapada con normalización Unicode (`norm_busqueda`), `UnitOfWork` y tests de migración desde `001` con datos reales.
+- **Verificación (F01)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --workspace --locked` (**158 tests aprobados, 0 fallos, 2 ignorados por requerir GPU hardware**), `cargo audit --file Cargo.lock` (0 vulnerabilidades nuevas), `node scripts/verificar-{ipc,ui,docs}.mjs`, `pnpm --dir apps/mamba-ui typecheck` y `vitest` (13/13), más benchmarks reales en `--release` (`examples/benchmarks_m5.rs`: 7200 frames sin descartes, 60 min DSP/drift 0,07 ms, recuperación de fragmento truncado y rechazo Discord sin truncar).
+
 ### Fase F00 — Release, arranque y daemon core (tray + IPC)
 - **Release reproducible con frontend embebido**: feature explícita `mamba-ui/custom-protocol` (ya no es `default`, `tauri dev`/HMR intactos), `scripts/verificar-release.mjs` extrae con `7z` el `mamba-ui.exe` del instalador y del Portable y exige los marcadores del bundle Vite, `release.yml` valida tag vs `Cargo.toml`/`tauri.conf.json`, elimina interpolaciones `${{ }}` en `run:` y el instalador sanitiza `VIProductVersion` a 4 componentes numéricos.
 - **Arranque y cierre confiables**: `mamba.lock` se publica recién cuando el Named Pipe escucha; el cliente UI reintenta `ERROR_FILE_NOT_FOUND`/`ERROR_PIPE_BUSY` (5×100 ms) y autoinicia el daemon si falta el lock; mutex de instancia única global con sufijo de SID; `LockFileGuard` sólo borra su propio lock; `--shutdown` ordenado desde el instalador; panic hook + `MessageBoxW` visible en release; modo `--headless` aislado en carpeta temporal; cierre ordenado finaliza la grabación activa antes de salir.
@@ -49,7 +57,7 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 - **Consumo en reposo en System Tray (Test 1)**: medición histórica no reproducible; ver medición reproducible de F00 en `[Unreleased]` (`3.2 MB Working Set / 9.8 MB Private / 0.08–0.13 % CPU`)
 - **Cero crecimiento de memoria tras 20 ciclos UI (Test 5)**: abrir y cerrar `mamba-ui.exe` 20 veces deja `0` procesos WebView2 residuales y `0.00 MB` de crecimiento en el daemon [0.00 MB RAM]
 - **Sincronización de audio 60 min (Test 3)**: resampler Hermite+PI con RNNoise y 5 pistas `fMP4` mantiene deriva mínima con 0 underruns [0.07 ms drift]
-- **Compresor 1-Click Discord 10 MB (Test 6)**: recorte y remix multipista de clip de 90 s listo con `CF_HDROP` en milisegundos [8 ms]
+- **Compresor 1-Click Discord 10 MB (Test 6)**: cifra histórica no reproducible; ver medición real de F01 en `[Unreleased]` (rechazo explícito sin truncar cuando el stream-copy no comprime hasta el objetivo)
 
 ### Correcciones
 - **Higiene de procesos y rollback ante fallo de actualización**: el instalador NSIS cierra instancias previas limpiamente antes de reemplazar binarios y `mamba-updater` verifica SHA-256 de respaldos antes de ejecutar rollback sin tocar archivos vivos si el backup está dañado.
@@ -82,7 +90,7 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 - **Suite E2E Playwright (`apps/mamba-ui/e2e/studio.spec.ts`)**: valida Onboarding 3 pasos, navegación completa de las 5 vistas, grilla virtualizada, atajos de Trimmer, Remix + Compresor Discord 10 MB `CF_HDROP`, accesibilidad/teclado y destrucción limpia de `mamba-ui.exe`.
 
 ### Verificación (Fase M4)
-- Rust: `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --workspace --locked` (**85 tests en 23 suites**, 0 fallos) y `cargo audit --file Cargo.lock` (**0 vulnerabilidades**).
+- Rust (cifra histórica de cierre M4; conteo vigente en F01): `cargo fmt`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (0 warnings), `cargo test --workspace --locked` (**85 tests en 23 suites al cierre de M4**, 0 fallos) y `cargo audit --file Cargo.lock` (**0 vulnerabilidades**).
 - Frontend & SSOT: `typecheck` (0 errores), `eslint` (0 warnings), `vitest` (**10 tests**, paridad `vectores_paridad.json`), `vite build` (`31.45 kB` JS gzip), `pnpm audit --audit-level=high` (0 vulnerabilidades), `verificar-ui.mjs` (0 violaciones), `verificar-ipc.mjs` (26 métodos + 6 eventos al 100 %), `verificar-docs.mjs` y Playwright E2E (**2/2 suites en Chromium**).
 
 ### Nuevo (Fase M3)

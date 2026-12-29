@@ -1911,7 +1911,18 @@ mod tests {
             assert!(tras_crash.has_ftyp && tras_crash.has_moov);
             assert_eq!(tras_crash.complete_fragments.len(), 1);
             assert!(tras_crash.timestamps_monotonicos());
+            assert!(file.exists() && file.metadata().map(|m| m.len() > 0).unwrap_or(false));
         }
+        // Grabación headless completa: sin `.mamba.part` huérfanos al terminar.
+        let partes = std::fs::read_dir(&dir)
+            .map_err(|source| MambaError::Io {
+                contexto: "verificar ausencia de .mamba.part".to_owned(),
+                source,
+            })?
+            .flatten()
+            .filter(|e| e.path().to_string_lossy().ends_with(".mamba.part"))
+            .count();
+        assert_eq!(partes, 0, "quedaron archivos .mamba.part huérfanos");
         limpiar_dir(&dir);
         Ok(())
     }

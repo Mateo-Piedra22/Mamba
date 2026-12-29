@@ -201,7 +201,7 @@ Ningún dato, contrato, cálculo, regla de negocio ni token visual puede definir
 | **Configuración Persistente** | `config.toml` versionado (`schema_version`), propiedad exclusiva de `mamba-daemon` | `mamba-ui` jamás escribe `config.toml` ni `mamba.db` directo a disco; toda mutación pasa por IPC (`config.update`). |
 | **Estado Vivo de Captura / Replay** | Máquina de Estados (`DaemonStateMachine`) en `mamba-daemon` | La UI proyecta el estado recibido por IPC; prohibido deducir si está grabando con flags locales desincronizados. |
 | **Reglas de Familias de Audio (FiveM / Discord)** | `profiles/app_families.toml` (+ overrides del usuario en `%LOCALAPPDATA%\Mamba\`) | Prohibido hardcodear regex o nombres `FiveM_b*_GTAProcess.exe` en otros crates o en la UI. |
-| **Esquema SQLite** | Migraciones versionadas secuenciales (`crates/mamba-daemon/migrations/001_*.sql`) | Prohibido ejecutar DDL (`CREATE TABLE`/`ALTER TABLE`) disperso fuera del migrador. |
+| **Esquema SQLite** | Migraciones versionadas secuenciales (`crates/mamba-daemon/migrations/001_*.sql` … `003_*.sql`), `PRAGMA user_version` y checksum SHA-256 en `schema_migrations` | Prohibido ejecutar DDL (`CREATE TABLE`/`ALTER TABLE`) disperso fuera del migrador; toda migración es transaccional, idempotente y rechaza versiones futuras o SQL alterado. |
 | **Sistema Visual y Tokens** | `styles/tokens.css` | Prohibido cualquier color literal (`#...`, `rgb(...)`, `hsl(...)`) o duración mágica fuera de `tokens.css` (bloqueado por `scripts/verificar-ui.mjs`). |
 | **Changelogs y Notas de Release** | `CHANGELOG.md` (Keep a Changelog) | Fuente única desde la cual CI genera `latest.json` y el historial offline in-app. |
 
@@ -236,6 +236,11 @@ Ningún dato, contrato, cálculo, regla de negocio ni token visual puede definir
 | **Ref-Driven Canvas Rendering (60 Hz)** | Medidores VU estéreo, waveforms y playhead del Trimmer | 0 re-renders de React a 60 Hz; CPU mínima mientras la UI está abierta. |
 | **Compound Components + Primitives** | `Panel`, `Fader`, `Badge`, `Modal`, `Kbd`, `Toast` basados en `tokens.css` | Consistencia visual absoluta en todas las vistas y accesibilidad WCAG 2.2 AA+ centralizada. |
 | **Explicit Error Boundary + Fallback UI** | Raíz de la app y por vista crítica (Trimmer / Biblioteca) | Un error puntual de renderizado nunca deja una pantalla en blanco ni afecta al daemon. |
+
+### D. Durabilidad SQLite y Límites de Memoria en Studio (remediación F01)
+- **WAL + `synchronous = FULL` + `journal_size_limit = 16 MiB`**: garantiza durabilidad de metadatos confirmados ante corte de energía y acota el crecimiento del `-wal`; al apagar el daemon se ejecuta `PRAGMA wal_checkpoint(TRUNCATE)` y se re-verifica `foreign_keys = ON` tras cada migración.
+- **Estudio en streaming**: ni `library.get_clip_detail`, ni `studio.export_clip`, ni `studio.stitch_clips` cargan clips completos en RAM. Un lector ISO-BMFF incremental procesa `ftyp`/`moov` y un fragmento `moof`+`mdat` a la vez hacia un archivo temporal con topes explícitos (`256 MB` detalle, `512 MB` export/stitch, `16` clips), publicado de forma atómica sin sobrescribir destinos existentes.
+- **Auto-Prune transaccional sobre tamaño real**: consulta `metadata().len()` en disco y solo elimina la fila SQLite si el borrado físico tuvo éxito o el archivo ya no existía; ante fallo de permisos conserva la fila y reporta el error.
 
 ---
 

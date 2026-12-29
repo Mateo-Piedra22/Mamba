@@ -1736,4 +1736,52 @@ mod tests {
         assert!(!huerfano.exists());
         Ok(())
     }
+
+    #[test]
+    fn exportar_clip_de_60s_no_duplica_el_contenido_en_ram() -> Result<(), MambaError> {
+        use crate::sys::metrics::ProcessMetricsSampler;
+
+        let dir = tempdir().map_err(|e| MambaError::Io {
+            contexto: "crear tempdir".to_owned(),
+            source: e,
+        })?;
+        let db = Database::abrir_en_memoria()?;
+        let repo = ClipRepository::new(db.conexion());
+        // 60 s a ~8 Mbps -> ~60 MB en disco, muy por encima del presupuesto de 45 MB del daemon.
+        let src = dir.path().join("c60.mp4");
+        let (size_in, dur) = crear_fmp4_en_disco(&src, 60, 32 * 1024)?;
+        assert!(size_in > 55_000_000);
+        let id = insertar_clip_prueba(&repo, "FiveM", &src, size_in, dur)?;
+        let cfg = cfg_prueba(dir.path());
+
+        let sampler = ProcessMetricsSampler::nuevo();
+        let ram_antes_mb = sampler.ram_mb();
+        let (res, _) = exportar_clip_estudio(
+            db.conexion(),
+            &cfg,
+            dir.path(),
+            &ExportClipParams {
+                clip_id: id,
+                in_ms: Milliseconds(0),
+                out_ms: Milliseconds(60_000),
+                mode: ExportMode::Lossless,
+                target_mb: None,
+                track_gains: Vec::new(),
+                copy_clipboard: false,
+            },
+        )?;
+        let ram_despues_mb = sampler.ram_mb();
+        let delta_mb = (ram_despues_mb - ram_antes_mb).max(0.0);
+        let clip_mb = size_in as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[MEDICIÓN EXPORT 60 s] clip={clip_mb:.1} MB | RAM antes={ram_antes_mb:.1} MB | RAM después={ram_despues_mb:.1} MB | delta={delta_mb:.1} MB"
+        );
+        assert_eq!(res.duration_ms.raw(), 60_000);
+        // Con fs::read del origen + copia de salida el pico superaría 2× el clip (>110 MB).
+        assert!(
+            delta_mb < clip_mb,
+            "la exportación duplicó el clip en RAM: delta={delta_mb:.1} MB vs clip={clip_mb:.1} MB"
+        );
+        Ok(())
+    }
 }
