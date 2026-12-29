@@ -8,6 +8,14 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 
 ## [Unreleased]
 
+### Fase F00 — Release, arranque y daemon core (tray + IPC)
+- **Release reproducible con frontend embebido**: feature explícita `mamba-ui/custom-protocol` (ya no es `default`, `tauri dev`/HMR intactos), `scripts/verificar-release.mjs` extrae con `7z` el `mamba-ui.exe` del instalador y del Portable y exige los marcadores del bundle Vite, `release.yml` valida tag vs `Cargo.toml`/`tauri.conf.json`, elimina interpolaciones `${{ }}` en `run:` y el instalador sanitiza `VIProductVersion` a 4 componentes numéricos.
+- **Arranque y cierre confiables**: `mamba.lock` se publica recién cuando el Named Pipe escucha; el cliente UI reintenta `ERROR_FILE_NOT_FOUND`/`ERROR_PIPE_BUSY` (5×100 ms) y autoinicia el daemon si falta el lock; mutex de instancia única global con sufijo de SID; `LockFileGuard` sólo borra su propio lock; `--shutdown` ordenado desde el instalador; panic hook + `MessageBoxW` visible en release; modo `--headless` aislado en carpeta temporal; cierre ordenado finaliza la grabación activa antes de salir.
+- **System Tray resistente**: `agregar_icono_tray` devuelve éxito real, reintentos con timer y verificación de `Shell_TrayWnd`, manejo de `TaskbarCreated`, `NIM_SETVERSION` v4 + `NIF_SHOWTIP`, menú con Grabación/Guardar Replay/Captura/Salir, `PostMessage(WM_NULL)`, log de `GetLastError` y salud `tray_ok` en `daemon.status`.
+- **IPC concurrente y eventos push reales**: bus `EventBus` con backlog acotado entregado como `ServerFrame::Event` antes de cada respuesta (`suscribirEventosPush()` en la UI vía `mamba://event`), pool de Named Pipe con un hilo por cliente, tope de conexiones, timeouts de 10 s, `PIPE_REJECT_REMOTE_CLIENTS` y DACL por SID; locks separados para DB y updater; `config.update` transaccional (valida sobre copia, persiste atómico y no toca `config.toml` si falla); validación estricta de parámetros IPC; contención de rutas de biblioteca; `library.run_prune` exige `dry_run` explícito.
+- **Diagnóstico y telemetría reales**: sanitización por patrones (tokens, credenciales, URLs, e-mails, hostname, rutas de otros usuarios), lectura de logs por cola (512 KiB) filtrada a `mamba-daemon.log*`, versión real de Windows desde registro, `ram_mb` = Working Set (tasklist) + `private_mb`, CPU sin ceros falsos, disco de la carpeta de grabaciones; HUD perezoso y compactación de Working Set en reposo.
+- **Medición reproducible (F00)**: `mamba-daemon.exe` idle = **3.2 MB Working Set / 9.8 MB Private / 0.08–0.13 % CPU** con `tasklist` + `daemon.status`. Las cifras históricas de 1.19 MB / 0.069 % de la sección `[1.0.0]` no eran reproducibles y quedan corregidas por esta medición.
+
 - Preparación para Fase M6 (ecosistema modular de Add-ons opt-in).
 
 ---
@@ -38,7 +46,7 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 ### Rendimiento
 - **Instalador NSIS ultra-compacto**: `Mamba-Setup-1.0.0-x64.exe` compilado con LTO fat + `/SOLID lzma` casi 4x por debajo del límite de 15 MB [3.96 MiB]
 - **Paquete Portable ligero**: `Mamba-Portable-1.0.0-x64.zip` listo para pendrive sin instalación [5.37 MiB]
-- **Consumo en reposo en System Tray (Test 1)**: `mamba-daemon.exe` verificado en Windows 11 x64 con `0.069 %` CPU y cero fugas de handles [1.19 MB RAM]
+- **Consumo en reposo en System Tray (Test 1)**: medición histórica no reproducible; ver medición reproducible de F00 en `[Unreleased]` (`3.2 MB Working Set / 9.8 MB Private / 0.08–0.13 % CPU`)
 - **Cero crecimiento de memoria tras 20 ciclos UI (Test 5)**: abrir y cerrar `mamba-ui.exe` 20 veces deja `0` procesos WebView2 residuales y `0.00 MB` de crecimiento en el daemon [0.00 MB RAM]
 - **Sincronización de audio 60 min (Test 3)**: resampler Hermite+PI con RNNoise y 5 pistas `fMP4` mantiene deriva mínima con 0 underruns [0.07 ms drift]
 - **Compresor 1-Click Discord 10 MB (Test 6)**: recorte y remix multipista de clip de 90 s listo con `CF_HDROP` en milisegundos [8 ms]
