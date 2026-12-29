@@ -27,7 +27,7 @@ pub mod sys;
 #[cfg(any(test, feature = "fake-encoder"))]
 pub use audio_encoder::FakeAudioEncoder;
 pub use audio_encoder::{AudioTrackEncoder, duracion_frame_aac_48k_hns};
-pub use dsp::{DSP_FRAME_SIZE, MicDspChain, TruePeakLimiter};
+pub use dsp::{DSP_FRAME_SIZE, MicDspChain, SamplePeakLimiter, TruePeakLimiter};
 pub use engine::{
     AudioEngine, AudioPacketCallback, AudioSessionEnumerator, DEFAULT_TRACK_NAMES,
     FakeAudioSessionEnumerator, VuSharedSink,
@@ -40,7 +40,11 @@ pub use families::{
 };
 pub use mixer::{
     AtomicChannelControl, AudioMatrixMixer, DEFAULT_SPSC_RING_SAMPLES, MIXER_BLOCK_FRAMES,
-    MIXER_SAMPLE_RATE_HZ, MIXER_TRACK_COUNT, MixedAudioBlock, fnv1a_u64,
+    MIXER_MAX_SOURCES, MIXER_SAMPLE_RATE_HZ, MIXER_TRACK_COUNT, MixedAudioBlock, SourceId,
+    VU_RATE_HZ, fnv1a_u64,
 };
-pub use resampler::{AntiDriftResampler, DEFAULT_TARGET_FILL_FRAMES, RESAMPLER_BLOCK_FRAMES};
+pub use resampler::{
+    AntiDriftResampler, DEFAULT_TARGET_FILL_FRAMES, DEFAULT_TARGET_FILL_MS, MAX_SOURCE_RATE_HZ,
+    MIN_SOURCE_RATE_HZ, RESAMPLER_BLOCK_FRAMES, target_fill_frames_for,
+};
 pub use session::{ActiveAudioRecording, AudioSessionStats, crear_codificador_pista};

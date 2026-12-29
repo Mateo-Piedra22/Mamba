@@ -7,12 +7,28 @@
 
 use mamba_common::audio::AUDIO_BLOCK_FRAMES_10MS;
 use mamba_common::constants::AUDIO_SAMPLE_RATE_HZ;
+use mamba_common::error::MambaError;
 use rtrb::Consumer;
 
 /// Bloque estéreo de salida del resampler (480 frames = 10 ms @ 48 kHz).
 pub const RESAMPLER_BLOCK_FRAMES: usize = AUDIO_BLOCK_FRAMES_10MS;
 
-/// Nivel objetivo de relleno en el ring buffer SPSC (3 bloques = 30 ms de colchón anti-jitter).
+/// Duración objetivo del colchón anti-jitter en milisegundos (independiente de la tasa).
+pub const DEFAULT_TARGET_FILL_MS: u32 = 30;
+
+/// Rango soportado de frecuencia de muestreo de entrada (Hz).
+pub const MIN_SOURCE_RATE_HZ: u32 = 8_000;
+/// Rango máximo soportado de frecuencia de muestreo de entrada (Hz).
+pub const MAX_SOURCE_RATE_HZ: u32 = 192_000;
+
+/// Nivel objetivo de relleno en frames de fuente para una tasa dada (`DEFAULT_TARGET_FILL_MS`).
+#[must_use]
+pub fn target_fill_frames_for(source_rate_hz: u32) -> usize {
+    let frames = (u64::from(source_rate_hz) * u64::from(DEFAULT_TARGET_FILL_MS) / 1_000) as usize;
+    frames.max(RESAMPLER_BLOCK_FRAMES)
+}
+
+/// Objetivo de relleno expresado en frames de fuente a 48 kHz (compatibilidad con benchmarks).
 pub const DEFAULT_TARGET_FILL_FRAMES: usize = RESAMPLER_BLOCK_FRAMES * 3;
 
 /// Resampler Hermite cúbico de 4 puntos con lazo PI anti-drift (cero alocaciones en hot path).
@@ -34,18 +50,34 @@ pub struct AntiDriftResampler {
 }
 
 impl AntiDriftResampler {
-    /// Crea un resampler desde `source_rate_hz` hacia `48_000 Hz` con lazo PI acotado a `±0.2 %`.
-    #[must_use]
-    pub fn nuevo(source_rate_hz: u32, target_fill_frames: usize) -> Self {
-        let src = f64::from(source_rate_hz.max(8_000));
+    /// Crea un resampler desde `source_rate_hz` hacia `48_000 Hz` con objetivo de 30 ms
+    /// convertido a frames de fuente y lazo PI acotado a `±0.2 %`.
+    pub fn nuevo(source_rate_hz: u32) -> Result<Self, MambaError> {
+        Self::nuevo_con_objetivo(source_rate_hz, target_fill_frames_for(source_rate_hz))
+    }
+
+    /// Crea un resampler con objetivo de relleno explícito en frames de fuente.
+    pub fn nuevo_con_objetivo(
+        source_rate_hz: u32,
+        target_fill_frames: usize,
+    ) -> Result<Self, MambaError> {
+        if !(MIN_SOURCE_RATE_HZ..=MAX_SOURCE_RATE_HZ).contains(&source_rate_hz) {
+            return Err(MambaError::Validacion {
+                campo: "source_rate_hz".to_owned(),
+                detalle: format!(
+                    "tasa de entrada fuera de rango {MIN_SOURCE_RATE_HZ}..={MAX_SOURCE_RATE_HZ} Hz: {source_rate_hz}"
+                ),
+            });
+        }
+        let src = f64::from(source_rate_hz);
         let dst = f64::from(AUDIO_SAMPLE_RATE_HZ);
         let base_ratio = src / dst;
-        Self {
+        Ok(Self {
             base_ratio,
             effective_ratio: base_ratio,
             max_deviation: base_ratio * 0.002, // ±2000 ppm (absorbe cualquier cristal USB/PCIe)
             phase: 0.0,
-            target_fill_frames: target_fill_frames.max(RESAMPLER_BLOCK_FRAMES) as f64,
+            target_fill_frames: target_fill_frames.max(1) as f64,
             integral_err: 0.0,
             kp: 2.0e-6,
             ki: 5.0e-8,
@@ -54,7 +86,26 @@ impl AntiDriftResampler {
             primed: false,
             silence_blocks_injected: 0,
             underrun_samples: 0,
+        })
+    }
+
+    /// Objetivo de relleno efectivo en frames de fuente.
+    #[must_use]
+    pub fn target_fill_frames(&self) -> usize {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            self.target_fill_frames as usize
         }
+    }
+
+    /// Reinicia fase, historia, priming e integrador tras silencio prolongado o reconexión.
+    fn reiniciar_estado(&mut self) {
+        self.phase = 0.0;
+        self.hist_l = [0.0; 4];
+        self.hist_r = [0.0; 4];
+        self.primed = false;
+        self.integral_err = 0.0;
+        self.effective_ratio = self.base_ratio;
     }
 
     /// Devuelve la razón actual de remuestreo ajustada por el controlador PI.
@@ -80,7 +131,9 @@ impl AntiDriftResampler {
         let error = (current_fill_frames as f64) - self.target_fill_frames;
         // Zona muerta fina de ±8 frames (< 0.17 ms) para mantener estabilidad de fase
         let err_efectivo = if error.abs() < 8.0 { 0.0 } else { error };
-        self.integral_err = (self.integral_err + err_efectivo).clamp(-100_000.0, 100_000.0);
+        // Anti-windup: el integrador nunca puede pedir más que el ajuste máximo permitido.
+        let max_integral = self.max_deviation / self.ki;
+        self.integral_err = (self.integral_err + err_efectivo).clamp(-max_integral, max_integral);
         let ajuste = (self.kp * err_efectivo + self.ki * self.integral_err)
             .clamp(-self.max_deviation, self.max_deviation);
         self.effective_ratio = self.base_ratio + ajuste;
@@ -124,10 +177,12 @@ impl AntiDriftResampler {
     ) {
         let available_frames = consumer.slots() / 2;
 
-        // Si la fuente no entregó audio todavía, inyectamos silencio digital sin ensuciar el lazo PI
+        // Si la fuente no entregó audio, inyectamos silencio digital y reiniciamos el estado
+        // (fase, historia, priming e integrador) para no reanudar con samples viejos.
         if available_frames == 0 {
             out_left.fill(0.0);
             out_right.fill(0.0);
+            self.reiniciar_estado();
             self.silence_blocks_injected = self.silence_blocks_injected.saturating_add(1);
             return;
         }
@@ -209,10 +264,17 @@ mod tests {
         // Simulamos un micrófono USB a 44_100 Hz nominales con deriva real de +150 ppm
         // durante 60 minutos exactos (360_000 bloques de 10 ms = 172_800_000 muestras a 48 kHz).
         let (mut producer, mut consumer) = RingBuffer::<f32>::new(48_000 * 2);
-        let mut resampler = AntiDriftResampler::nuevo(44_100, DEFAULT_TARGET_FILL_FRAMES);
+        let objetivo_frames = target_fill_frames_for(44_100);
+        let mut resampler = match AntiDriftResampler::nuevo(44_100) {
+            Ok(r) => r,
+            Err(e) => {
+                assert!(false, "no se pudo crear resampler: {e}");
+                return;
+            }
+        };
 
-        // Pre-llenado inicial al objetivo (30 ms @ 44.1 kHz ≈ 1323 frames)
-        for _ in 0..DEFAULT_TARGET_FILL_FRAMES {
+        // Pre-llenado inicial al objetivo (30 ms @ 44.1 kHz = 1323 frames)
+        for _ in 0..objetivo_frames {
             let _ = producer.push(0.0);
             let _ = producer.push(0.0);
         }
@@ -240,7 +302,7 @@ mod tests {
             // Medimos el desvío en régimen estacionario (después de los primeros 5 segundos)
             if bloque >= 500 {
                 let fill_actual = consumer.slots() / 2;
-                let desvio = (fill_actual as f64 - DEFAULT_TARGET_FILL_FRAMES as f64).abs();
+                let desvio = (fill_actual as f64 - objetivo_frames as f64).abs();
                 if desvio > max_desvio_frames {
                     max_desvio_frames = desvio;
                 }
@@ -258,7 +320,9 @@ mod tests {
     #[test]
     fn inyecta_silencio_digital_cuando_la_app_esta_muda() {
         let (_producer, mut consumer) = RingBuffer::<f32>::new(4096);
-        let mut resampler = AntiDriftResampler::nuevo(48_000, DEFAULT_TARGET_FILL_FRAMES);
+        let Ok(mut resampler) = AntiDriftResampler::nuevo(48_000) else {
+            return;
+        };
         let mut out_l = [1.0f32; RESAMPLER_BLOCK_FRAMES];
         let mut out_r = [1.0f32; RESAMPLER_BLOCK_FRAMES];
 
@@ -266,5 +330,17 @@ mod tests {
         assert!(out_l.iter().all(|&x| x == 0.0));
         assert!(out_r.iter().all(|&x| x == 0.0));
         assert_eq!(resampler.silence_blocks_injected(), 1);
+    }
+
+    #[test]
+    fn objetivo_en_ms_escalado_por_tasa_y_rango_validado() {
+        assert_eq!(target_fill_frames_for(44_100), 1_323);
+        assert_eq!(target_fill_frames_for(48_000), 1_440);
+        assert_eq!(target_fill_frames_for(96_000), 2_880);
+        assert_eq!(target_fill_frames_for(8_000), 480);
+
+        assert!(AntiDriftResampler::nuevo(7_999).is_err());
+        assert!(AntiDriftResampler::nuevo(192_001).is_err());
+        assert!(AntiDriftResampler::nuevo(192_000).is_ok());
     }
 }

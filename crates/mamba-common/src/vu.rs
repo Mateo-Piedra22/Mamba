@@ -1,6 +1,7 @@
-//! Layout binario `#[repr(C)]` del bloque de memoria compartida VU (60 Hz lock-free).
+//! Layout binario `#[repr(C)]` del bloque de memoria compartida VU (publicación real 50 Hz lock-free).
 //!
-//! El hilo de audio escribe niveles con `Ordering::Relaxed` sin mutex ni asignaciones.
+//! El hilo de audio publica cada 2 bloques de 10 ms (20 ms = 50 Hz) usando un protocolo
+//! seqlock (secuencia impar durante escritura, par al finalizar) sin mutex ni asignaciones.
 //! La UI mapea este bloque solo mientras la ventana está abierta.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -102,6 +103,38 @@ impl VuSharedBlock {
     #[must_use]
     pub const fn cabecera_valida(&self) -> bool {
         self.magic == VU_SHM_MAGIC && self.version == VU_SHM_VERSION
+    }
+
+    /// Inicia una sección de escritura seqlock (secuencia impar con Release).
+    pub fn iniciar_escritura(&self) -> u64 {
+        let actual = self.sequence.load(Ordering::Relaxed);
+        let impar = (actual & !1).wrapping_add(1);
+        self.sequence.store(impar, Ordering::Release);
+        impar
+    }
+
+    /// Cierra la sección de escritura seqlock marcando la secuencia como par.
+    pub fn finalizar_escritura(&self, seq_impar: u64) {
+        self.sequence
+            .store(seq_impar.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Lee una secuencia consistente (par) para el protocolo seqlock del lector.
+    #[must_use]
+    pub fn inicio_lectura(&self) -> u64 {
+        loop {
+            let seq = self.sequence.load(Ordering::Acquire);
+            if seq & 1 == 0 {
+                return seq;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Verifica que la secuencia no cambió desde `inicio_lectura` (lectura consistente).
+    #[must_use]
+    pub fn lectura_valida(&self, seq_inicial: u64) -> bool {
+        self.sequence.load(Ordering::Acquire) == seq_inicial
     }
 }
 

@@ -6,10 +6,14 @@
 //! [`FakeAudioEncoder`] queda aislado exclusivamente para pruebas (`cfg(test)` / feature
 //! `fake-encoder`) y nunca se instancia en builds de producción.
 
-use mamba_common::audio::{AudioCodec, AudioTrackConfig, EncodedAudioPacket};
+#[cfg(any(test, feature = "fake-encoder"))]
+use mamba_common::audio::AudioCodec;
+use mamba_common::audio::{AudioTrackConfig, EncodedAudioPacket};
 use mamba_common::constants::AUDIO_SAMPLE_RATE_HZ;
 use mamba_common::error::MambaError;
-use mamba_common::types::{BitrateKbps, Hns, Samples, TrackIndex};
+#[cfg(any(test, feature = "fake-encoder"))]
+use mamba_common::types::{BitrateKbps, TrackIndex};
+use mamba_common::types::{Hns, Samples};
 
 /// Puerto hexagonal para codificar bloques PCM Float32 estéreo 48 kHz de una pista en paquetes comprimidos.
 pub trait AudioTrackEncoder {

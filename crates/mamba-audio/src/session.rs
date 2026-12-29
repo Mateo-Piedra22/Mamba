@@ -282,12 +282,13 @@ fn inicializar_capturadores_windows(
             });
         ctrl.set_active_pids(1);
         let dsp = mic_cfg.dsp.clone().map(MicDspChain::nuevo);
-        let prod = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, ctrl, dsp);
-        if let Ok(cap) = WasapiCaptureHandle::iniciar(
-            WasapiCaptureTarget::DefaultMicrophone,
-            prod,
-            Arc::clone(topology_signals),
-        ) {
+        if let Ok((_, prod)) = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, ctrl, dsp)
+            && let Ok(cap) = WasapiCaptureHandle::iniciar(
+                WasapiCaptureTarget::DefaultMicrophone,
+                prod,
+                Arc::clone(topology_signals),
+            )
+        {
             active_captures.push(cap);
         }
     }
@@ -308,15 +309,16 @@ fn inicializar_capturadores_windows(
                     ))
                 });
             ctrl.set_active_pids(1);
-            let prod = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, ctrl, None);
-            if let Ok(cap) = WasapiCaptureHandle::iniciar(
-                WasapiCaptureTarget::ProcessLoopback {
-                    pid: obj.target_pid,
-                    mode: obj.loopback_mode,
-                },
-                prod,
-                Arc::clone(topology_signals),
-            ) {
+            if let Ok((_, prod)) = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, ctrl, None)
+                && let Ok(cap) = WasapiCaptureHandle::iniciar(
+                    WasapiCaptureTarget::ProcessLoopback {
+                        pid: obj.target_pid,
+                        mode: obj.loopback_mode,
+                    },
+                    prod,
+                    Arc::clone(topology_signals),
+                )
+            {
                 active_captures.push(cap);
                 attached_pids.push((obj.channel_id.clone(), obj.target_pid));
             }
@@ -331,7 +333,6 @@ fn inicializar_capturadores_windows(
             0b0000_0011,
             1,
         ));
-        let prod = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, desktop_ctrl, None);
         let target = if loopback_ok {
             WasapiCaptureTarget::ProcessLoopback {
                 pid: Pid(std::process::id()),
@@ -340,7 +341,10 @@ fn inicializar_capturadores_windows(
         } else {
             WasapiCaptureTarget::DefaultRenderLoopback
         };
-        if let Ok(cap) = WasapiCaptureHandle::iniciar(target, prod, Arc::clone(topology_signals)) {
+        if let Ok((_, prod)) = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, desktop_ctrl, None)
+            && let Ok(cap) =
+                WasapiCaptureHandle::iniciar(target, prod, Arc::clone(topology_signals))
+        {
             active_captures.push(cap);
         }
     }
@@ -382,15 +386,16 @@ fn reenganchar_procesos_nuevos(
                 1,
             ))
         });
-        let prod = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, ctrl, None);
-        if let Ok(cap) = WasapiCaptureHandle::iniciar(
-            WasapiCaptureTarget::ProcessLoopback {
-                pid: new_pid,
-                mode: AudioCaptureMode::IncludeTree,
-            },
-            prod,
-            Arc::clone(topology_signals),
-        ) {
+        if let Ok((_, prod)) = mixer.agregar_fuente(MIXER_SAMPLE_RATE_HZ, ctrl, None)
+            && let Ok(cap) = WasapiCaptureHandle::iniciar(
+                WasapiCaptureTarget::ProcessLoopback {
+                    pid: new_pid,
+                    mode: AudioCaptureMode::IncludeTree,
+                },
+                prod,
+                Arc::clone(topology_signals),
+            )
+        {
             active_captures.push(cap);
             attached_pids.push((ch_id, new_pid));
             stats.rebinds_performed = stats.rebinds_performed.saturating_add(1);

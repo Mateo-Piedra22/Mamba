@@ -272,18 +272,53 @@ impl AudioDspConfig {
         }
         if !self.gate_open_db.raw().is_finite()
             || !self.gate_close_db.raw().is_finite()
+            || !(-96.0..=0.0).contains(&self.gate_open_db.raw())
+            || !(-96.0..=0.0).contains(&self.gate_close_db.raw())
             || self.gate_close_db.raw() > self.gate_open_db.raw()
         {
             return Err(MambaError::Validacion {
                 campo: "dsp.gate".to_owned(),
-                detalle: "el umbral de cierre del Noise Gate debe ser <= al umbral de apertura"
+                detalle: "umbrales del Noise Gate deben estar en -96..=0 dBFS y cierre <= apertura"
                     .to_owned(),
+            });
+        }
+        if !self.gate_attack_ms.is_finite()
+            || !(0.1..=200.0).contains(&self.gate_attack_ms)
+            || !self.gate_hold_ms.is_finite()
+            || !(0.0..=2_000.0).contains(&self.gate_hold_ms)
+            || !self.gate_release_ms.is_finite()
+            || !(1.0..=5_000.0).contains(&self.gate_release_ms)
+        {
+            return Err(MambaError::Validacion {
+                campo: "dsp.gate_tiempos".to_owned(),
+                detalle: "tiempos del Noise Gate fuera de rango (attack 0.1..200, hold 0..2000, release 1..5000 ms)"
+                    .to_owned(),
+            });
+        }
+        if !self.compressor_threshold_db.raw().is_finite()
+            || !(-96.0..=0.0).contains(&self.compressor_threshold_db.raw())
+        {
+            return Err(MambaError::Validacion {
+                campo: "dsp.compressor_threshold_db".to_owned(),
+                detalle: "el umbral del compresor debe estar entre -96.0 y 0.0 dBFS".to_owned(),
             });
         }
         if !self.compressor_ratio.is_finite() || !(1.0..=20.0).contains(&self.compressor_ratio) {
             return Err(MambaError::Validacion {
                 campo: "dsp.compressor_ratio".to_owned(),
                 detalle: "el ratio del compresor debe estar entre 1.0 y 20.0".to_owned(),
+            });
+        }
+        if !self.compressor_attack_ms.is_finite()
+            || !(0.1..=200.0).contains(&self.compressor_attack_ms)
+            || !self.compressor_release_ms.is_finite()
+            || !(5.0..=2_000.0).contains(&self.compressor_release_ms)
+        {
+            return Err(MambaError::Validacion {
+                campo: "dsp.compressor_tiempos".to_owned(),
+                detalle:
+                    "tiempos del compresor fuera de rango (attack 0.1..200, release 5..2000 ms)"
+                        .to_owned(),
             });
         }
         if !self.limiter_ceiling_db.raw().is_finite()
@@ -298,6 +333,15 @@ impl AudioDspConfig {
             return Err(MambaError::Validacion {
                 campo: "dsp.ptt_release_tail_ms".to_owned(),
                 detalle: "la cola de liberación Push-to-Talk no puede superar 2000 ms".to_owned(),
+            });
+        }
+        if let Some(label) = &self.ptt_key_label
+            && (label.trim().is_empty() || label.chars().count() > 64)
+        {
+            return Err(MambaError::Validacion {
+                campo: "dsp.ptt_key_label".to_owned(),
+                detalle: "la etiqueta de tecla PTT debe ser no vacía y de hasta 64 caracteres"
+                    .to_owned(),
             });
         }
         Ok(())

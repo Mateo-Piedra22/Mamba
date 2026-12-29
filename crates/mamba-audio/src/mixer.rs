@@ -1,24 +1,25 @@
-//! Mezclador Lock-Free Float32 Stereo 48 kHz con matriz de 6 pistas y telemetría VU 60 Hz.
+//! Mezclador Lock-Free Float32 Stereo 48 kHz con matriz de 6 pistas y telemetría VU 50 Hz.
 //!
 //! Diseñado para ejecutarse dentro de un hilo MMCSS `"Pro Audio"`:
 //! - **Cero alocaciones** y **cero mutex bloqueantes** en [`AudioMatrixMixer::mezclar_bloque_10ms`].
 //! - Reloj exacto basado en [`Samples`] → [`Hns`] (sin acumulación de flotantes, cero drift).
-//! - **Track 1 siempre es Master Mix** con limitador True-Peak `-0.5 dBFS`.
-//! - **Tracks 2..6** generan stems aislados (Juego, NUI, Mic, Discord, Extra).
-//! - Escritura atómica cada ~16 ms (60 Hz) en [`VuSharedBlock`] (`Ordering::Relaxed`).
+//! - **Track 1 siempre es Master Mix** y **Tracks 2..6** stems aislados (Juego, NUI, Mic,
+//!   Discord, Extra); **todas las pistas** pasan por su limitador de pico de muestra `-0.5 dBFS`.
+//! - Publicación VU con protocolo seqlock cada 2 bloques de 10 ms (`50 Hz`) en [`VuSharedBlock`].
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use mamba_common::audio::AUDIO_BLOCK_FRAMES_10MS;
 use mamba_common::constants::{AUDIO_SAMPLE_RATE_HZ, MAX_AUDIO_TRACK, VU_MAX_CHANNELS};
+use mamba_common::error::MambaError;
 use mamba_common::ipc::fnv1a_hex_64;
 use mamba_common::types::{Decibels, Hns, Samples};
 use mamba_common::vu::VuSharedBlock;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::dsp::{MicDspChain, TruePeakLimiter};
-use crate::resampler::{AntiDriftResampler, DEFAULT_TARGET_FILL_FRAMES};
+use crate::dsp::{MicDspChain, SamplePeakLimiter};
+use crate::resampler::AntiDriftResampler;
 
 /// Frecuencia de muestreo universal del mezclador (`48_000 Hz`).
 pub const MIXER_SAMPLE_RATE_HZ: u32 = AUDIO_SAMPLE_RATE_HZ;
@@ -32,8 +33,16 @@ pub const MIXER_TRACK_COUNT: usize = MAX_AUDIO_TRACK as usize;
 /// Capacidad por defecto de cada ring buffer SPSC de fuente (~250 ms estéreo @ 48 kHz).
 pub const DEFAULT_SPSC_RING_SAMPLES: usize = (MIXER_SAMPLE_RATE_HZ as usize / 4) * 2;
 
-/// Umbral de muestras acumuladas antes de publicar a `VuSharedBlock` (~60 Hz = 768 muestras ≈ 16 ms).
-const VU_PUBLISH_INTERVAL_SAMPLES: u32 = 768;
+/// Cadencia real de publicación VU: cada 2 bloques de 10 ms (20 ms = 50 Hz).
+pub const VU_RATE_HZ: u32 = 50;
+const VU_PUBLISH_INTERVAL_BLOCKS: u32 = 2;
+
+/// Identificador estable de una fuente registrada en el mezclador.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceId(u64);
+
+/// Tope duro de fuentes simultáneas (coincide con las ranuras VU disponibles: 31).
+pub const MIXER_MAX_SOURCES: usize = VU_MAX_CHANNELS.saturating_sub(1);
 
 /// Controles atómicos lock-free de un canal de audio manipulables desde IPC en vivo.
 #[derive(Debug)]
@@ -73,8 +82,15 @@ impl AtomicChannelControl {
             muted: AtomicBool::new(muted),
             track_mask: AtomicU8::new(track_mask),
             active_pids_count: AtomicU32::new(active_pids_count),
-            ptt_pressed: AtomicBool::new(true),
+            // PTT arranca liberado (false): sin tecla presionada el micrófono queda gateado.
+            ptt_pressed: AtomicBool::new(false),
         }
+    }
+
+    /// Estado actual de la tecla Push-to-Talk (lectura atómica para el mezclador).
+    #[must_use]
+    pub fn ptt_pressed(&self) -> bool {
+        self.ptt_pressed.load(Ordering::Relaxed)
     }
 
     /// Identificador textual del canal.
@@ -126,11 +142,6 @@ impl AtomicChannelControl {
     fn active_pids(&self) -> u32 {
         self.active_pids_count.load(Ordering::Relaxed)
     }
-
-    #[inline]
-    fn ptt_pressed(&self) -> bool {
-        self.ptt_pressed.load(Ordering::Relaxed)
-    }
 }
 
 /// Acumulador de estadísticas VU por canal entre publicaciones de 60 Hz.
@@ -179,19 +190,26 @@ impl VuAccumulator {
         let peak_r = self.peak_r;
         let clipped = self.clipped;
 
+        self.reiniciar();
+
+        (rms_l, rms_r, peak_l, peak_r, clipped)
+    }
+
+    /// Descarta la ventana acumulada sin publicar (evita acumulación indefinida sin sink VU).
+    #[inline]
+    fn reiniciar(&mut self) {
         self.sum_sq_l = 0.0;
         self.sum_sq_r = 0.0;
         self.peak_l = 0.0;
         self.peak_r = 0.0;
         self.clipped = false;
         self.samples_acc = 0;
-
-        (rms_l, rms_r, peak_l, peak_r, clipped)
     }
 }
 
 /// Fuente de entrada registrada en el mezclador lock-free.
 struct MixerSourceSlot {
+    id: SourceId,
     consumer: Consumer<f32>,
     resampler: AntiDriftResampler,
     dsp: Option<MicDspChain>,
@@ -213,16 +231,18 @@ pub struct MixedAudioBlock<'a> {
 
 /// Mezclador lock-free Float32 Stereo 48 kHz de 6 pistas simultáneas.
 pub struct AudioMatrixMixer {
-    sources: Vec<MixerSourceSlot>,
+    slots: Vec<Option<MixerSourceSlot>>,
+    next_source_id: u64,
+    fuentes_rechazadas: u64,
     scratch_left: [f32; MIXER_BLOCK_FRAMES],
     scratch_right: [f32; MIXER_BLOCK_FRAMES],
     track_buffers: [[[f32; MIXER_BLOCK_FRAMES]; 2]; MIXER_TRACK_COUNT],
-    master_limiter: TruePeakLimiter,
+    limiters: [SamplePeakLimiter; MIXER_TRACK_COUNT],
     master_vu: VuAccumulator,
     master_hash: u64,
     samples_produced: Samples,
     base_pts_hns: Hns,
-    vu_samples_since_publish: u32,
+    vu_blocks_since_publish: u32,
 }
 
 impl AudioMatrixMixer {
@@ -230,39 +250,75 @@ impl AudioMatrixMixer {
     #[must_use]
     pub fn nuevo(base_pts_hns: Hns) -> Self {
         Self {
-            sources: Vec::with_capacity(VU_MAX_CHANNELS.saturating_sub(1)),
+            slots: Vec::with_capacity(MIXER_MAX_SOURCES),
+            next_source_id: 1,
+            fuentes_rechazadas: 0,
             scratch_left: [0.0; MIXER_BLOCK_FRAMES],
             scratch_right: [0.0; MIXER_BLOCK_FRAMES],
             track_buffers: [[[0.0; MIXER_BLOCK_FRAMES]; 2]; MIXER_TRACK_COUNT],
-            master_limiter: TruePeakLimiter::master_default(),
+            limiters: [SamplePeakLimiter::master_default(); MIXER_TRACK_COUNT],
             master_vu: VuAccumulator::default(),
             master_hash: fnv1a_u64("master"),
             samples_produced: Samples::ZERO,
             base_pts_hns,
-            vu_samples_since_publish: 0,
+            vu_blocks_since_publish: 0,
         }
     }
 
-    /// Registra una nueva fuente de audio antes de iniciar el ciclo real-time y devuelve
-    /// el productor SPSC lock-free (`rtrb::Producer<f32>`) para el hilo capturador WASAPI.
-    #[must_use]
+    /// Registra una nueva fuente de audio antes del ciclo real-time y devuelve su
+    /// identificador y el productor SPSC lock-free (`rtrb::Producer<f32>`).
+    ///
+    /// Reutiliza slots libres y rechaza con error tipado si se alcanza [`MIXER_MAX_SOURCES`]
+    /// o si la tasa de muestreo de entrada es inválida.
     pub fn agregar_fuente(
         &mut self,
         source_sample_rate_hz: u32,
         control: Arc<AtomicChannelControl>,
         dsp: Option<MicDspChain>,
-    ) -> Producer<f32> {
+    ) -> Result<(SourceId, Producer<f32>), MambaError> {
+        let resampler = AntiDriftResampler::nuevo(source_sample_rate_hz)?;
+        let libres = self.slots.iter().position(Option::is_none);
+        if libres.is_none() && self.slots.len() >= MIXER_MAX_SOURCES {
+            self.fuentes_rechazadas = self.fuentes_rechazadas.saturating_add(1);
+            return Err(MambaError::Audio {
+                detalle: format!(
+                    "límite de fuentes del mezclador alcanzado ({MIXER_MAX_SOURCES}); retire una fuente antes de agregar otra"
+                ),
+            });
+        }
         let (producer, consumer) = RingBuffer::<f32>::new(DEFAULT_SPSC_RING_SAMPLES);
-        let resampler =
-            AntiDriftResampler::nuevo(source_sample_rate_hz, DEFAULT_TARGET_FILL_FRAMES);
-        self.sources.push(MixerSourceSlot {
+        let id = SourceId(self.next_source_id);
+        self.next_source_id = self.next_source_id.saturating_add(1);
+        let slot = Some(MixerSourceSlot {
+            id,
             consumer,
             resampler,
             dsp,
             control,
             vu: VuAccumulator::default(),
         });
-        producer
+        if let Some(idx) = libres {
+            self.slots[idx] = slot;
+        } else {
+            self.slots.push(slot);
+        }
+        Ok((id, producer))
+    }
+
+    /// Retira una fuente del mezclador y libera su slot para reutilización.
+    ///
+    /// Devuelve `true` si la fuente existía; el `Producer` del capturador debe descartarse
+    /// para que el consumidor spsc detecte el cierre.
+    pub fn quitar_fuente(&mut self, id: SourceId) -> bool {
+        let Some(pos) = self
+            .slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|s| s.id == id))
+        else {
+            return false;
+        };
+        let _ = self.slots[pos].take();
+        true
     }
 
     /// Cantidad total de muestras por canal producidas hasta el momento.
@@ -271,10 +327,16 @@ impl AudioMatrixMixer {
         self.samples_produced
     }
 
-    /// Cantidad de fuentes registradas en el mezclador.
+    /// Cantidad de fuentes registradas actualmente en el mezclador.
     #[must_use]
     pub fn cantidad_fuentes(&self) -> usize {
-        self.sources.len()
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Fuentes rechazadas por límite de capacidad (diagnóstico).
+    #[must_use]
+    pub const fn fuentes_rechazadas(&self) -> u64 {
+        self.fuentes_rechazadas
     }
 
     /// Ejecuta un ciclo exacto de `10 ms` (`480` frames estéreo @ `48 kHz`) sobre las 6 pistas.
@@ -287,8 +349,8 @@ impl AudioMatrixMixer {
             track[1].fill(0.0);
         }
 
-        // 2. Mezclamos cada fuente desde su SPSC lock-free
-        for src in &mut self.sources {
+        // 2. Mezclamos cada fuente activa desde su SPSC lock-free
+        for src in self.slots.iter_mut().flatten() {
             src.resampler.leer_bloque_10ms(
                 &mut src.consumer,
                 &mut self.scratch_left,
@@ -335,27 +397,30 @@ impl AudioMatrixMixer {
             }
         }
 
-        // 3. Track 1 (Master Mix) siempre pasa por el limitador master -0.5 dBFS
-        {
-            let (master_l, master_r) = self.track_buffers[0].split_at_mut(1);
-            self.master_limiter
-                .procesar_bloque_stereo(&mut master_l[0], &mut master_r[0]);
-            self.master_vu.acumular(&master_l[0], &master_r[0]);
+        // 3. VU del Master se mide ANTES del limitador para detectar clipping real de la suma.
+        let [master_left, master_right] = &mut self.track_buffers[0];
+        self.master_vu.acumular(master_left, master_right);
+
+        // 4. Todas las pistas (Master y stems 2..6) pasan por su limitador de pico de muestra.
+        for track_idx in 0..MIXER_TRACK_COUNT {
+            let [left, right] = &mut self.track_buffers[track_idx];
+            self.limiters[track_idx].procesar_bloque_stereo(left, right);
         }
 
-        // 4. Publicación atómica 60 Hz en SharedMemory VU (Ordering::Relaxed, cero mutex)
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            self.vu_samples_since_publish = self
-                .vu_samples_since_publish
-                .saturating_add(MIXER_BLOCK_FRAMES as u32);
-        }
+        // 5. Publicación VU cada 2 bloques (50 Hz) con seqlock; sin sink VU igual se resetean
+        //    los acumuladores para evitar ventanas acumuladas indefinidamente.
+        self.vu_blocks_since_publish = self
+            .vu_blocks_since_publish
+            .saturating_add(1)
+            .min(VU_PUBLISH_INTERVAL_BLOCKS);
         let mut vu_published = false;
-        if self.vu_samples_since_publish >= VU_PUBLISH_INTERVAL_SAMPLES {
-            self.vu_samples_since_publish = 0;
+        if self.vu_blocks_since_publish >= VU_PUBLISH_INTERVAL_BLOCKS {
+            self.vu_blocks_since_publish = 0;
             if let Some(shm) = vu_block {
                 self.publicar_vu_lock_free(shm);
                 vu_published = true;
+            } else {
+                self.reiniciar_acumuladores_vu();
             }
         }
 
@@ -381,16 +446,30 @@ impl AudioMatrixMixer {
         }
     }
 
+    fn reiniciar_acumuladores_vu(&mut self) {
+        self.master_vu.reiniciar();
+        for src in self.slots.iter_mut().flatten() {
+            src.vu.reiniciar();
+        }
+    }
+
     fn publicar_vu_lock_free(&mut self, shm: &VuSharedBlock) {
+        // Protocolo seqlock: secuencia impar durante toda la escritura, par al finalizar.
+        let seq = shm.iniciar_escritura();
+
         // Slot 0 reservado para Master Mix
         let (m_rl, m_rr, m_pl, m_pr, m_clip) = self.master_vu.extraer_y_reiniciar();
-        let active_sources = u32::try_from(self.sources.len()).unwrap_or(0);
+        let active_sources = u32::try_from(self.cantidad_fuentes()).unwrap_or(0);
         shm.slots[0].escribir_hash(self.master_hash);
         shm.slots[0].escribir_niveles(m_rl, m_rr, m_pl, m_pr, m_clip, active_sources);
 
         let max_sources = VU_MAX_CHANNELS.saturating_sub(1);
         let mut count = 1u32;
-        for (idx, src) in self.sources.iter_mut().take(max_sources).enumerate() {
+        for (idx, src) in self.slots.iter_mut().flatten().enumerate() {
+            if idx >= max_sources {
+                src.vu.reiniciar();
+                continue;
+            }
             let (rl, rr, pl, pr, clip) = src.vu.extraer_y_reiniciar();
             let pids = src.control.active_pids();
             let hash = src.control.channel_hash();
@@ -399,8 +478,15 @@ impl AudioMatrixMixer {
             count = count.saturating_add(1);
         }
 
+        // Limpiar slots sobrantes para que la UI no muestre fuentes retiradas.
+        let count_usize = usize::try_from(count).unwrap_or(VU_MAX_CHANNELS);
+        for slot in shm.slots.iter().skip(count_usize).take(VU_MAX_CHANNELS) {
+            slot.escribir_hash(0);
+            slot.escribir_niveles(0.0, 0.0, 0.0, 0.0, false, 0);
+        }
+
         shm.channel_count.store(count, Ordering::Relaxed);
-        shm.sequence.fetch_add(1, Ordering::Release);
+        shm.finalizar_escritura(seq);
     }
 }
 
@@ -458,9 +544,13 @@ mod tests {
             1,
         ));
 
-        let mut p_game = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_game), None);
-        let mut p_nui = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_nui), None);
-        let mut p_mic = mixer.agregar_fuente(
+        let Ok((_, mut p_game)) = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_game), None) else {
+            return;
+        };
+        let Ok((_, mut p_nui)) = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_nui), None) else {
+            return;
+        };
+        let Ok((_, mut p_mic)) = mixer.agregar_fuente(
             48_000,
             Arc::clone(&ctrl_mic),
             Some(MicDspChain::nuevo(AudioDspConfig {
@@ -471,9 +561,17 @@ mod tests {
                 ptt_enabled: false,
                 ..AudioDspConfig::default()
             })),
-        );
-        let mut p_discord = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_discord), None);
-        let mut p_extra = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_extra), None);
+        ) else {
+            return;
+        };
+        let Ok((_, mut p_discord)) = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_discord), None)
+        else {
+            return;
+        };
+        let Ok((_, mut p_extra)) = mixer.agregar_fuente(48_000, Arc::clone(&ctrl_extra), None)
+        else {
+            return;
+        };
 
         // Inyectamos niveles distintos en cada canal (suma > 1.0 para probar limitador -0.5 dBFS en Track 1)
         for _ in 0..(MIXER_BLOCK_FRAMES * 4) {

@@ -2,16 +2,17 @@
 //!
 //! Orden fijo de procesamiento en tiempo real a 48 kHz (`480 muestras = 10 ms`):
 //! 1. **High-Pass 80 Hz** (Butterworth 2º orden opcional — elimina golpes de escritorio y DC).
-//! 2. **RNNoise (`nnnoiseless`)** con mezcla *Dry/Wet* (`0.0..=1.0`).
+//! 2. **RNNoise (`nnnoiseless`)** con mezcla *Dry/Wet* (`0.0..=1.0`) sobre downmix mono explícito.
 //! 3. **Noise Gate con histéresis** (`open_db`, `close_db`, attack, hold, release).
 //! 4. **Compresor vocal suave** (`threshold`, `ratio`, attack, release, auto makeup gain).
-//! 5. **Limitador True-Peak (`-1.0 dBFS`)** que garantiza cero clipping.
-//! 6. **Push-to-Talk sync** con *release tail* configurable y fade-out libre de clicks.
+//! 5. **Limitador de pico de muestra (`-1.0 dBFS`)** que garantiza cero clipping por muestra.
+//! 6. **Push-to-Talk sync** después del limitador, con *release tail* configurable y fade-out
+//!    mínimo de 10 ms libre de clicks.
 //!
 //! Todo estado se pre-asigna en [`MicDspChain::nuevo`]; [`MicDspChain::procesar_bloque_stereo`]
 //! jamás realiza alocaciones heap ni toma mutex bloqueantes.
 
-use core::f32::consts::{PI, SQRT_2};
+use core::f32::consts::SQRT_2;
 
 use mamba_common::audio::{AUDIO_BLOCK_FRAMES_10MS, AudioDspConfig};
 use mamba_common::constants::AUDIO_SAMPLE_RATE_HZ;
@@ -21,18 +22,17 @@ use nnnoiseless::DenoiseState;
 /// Tamaño exacto del bloque DSP en muestras por canal (`480 = 10 ms @ 48 kHz`, igual a RNNoise).
 pub const DSP_FRAME_SIZE: usize = AUDIO_BLOCK_FRAMES_10MS;
 
-/// Filtro Biquad Butterworth paso alto de 2º orden (sin alocaciones).
+/// Filtro Biquad Butterworth paso alto de 2º orden en `f64` Direct Form II Transposed
+/// (estable cerca del círculo unitario, con sanitización de NaN y flush de denormales).
 #[derive(Debug, Clone, Copy)]
 struct BiquadHighPass {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    x1: f32,
-    x2: f32,
-    y1: f32,
-    y2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
 }
 
 impl BiquadHighPass {
@@ -43,21 +43,20 @@ impl BiquadHighPass {
             b2: 0.0,
             a1: 0.0,
             a2: 0.0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
         };
         s.actualizar_corte(cutoff_hz, sample_rate_hz);
         s
     }
 
     fn actualizar_corte(&mut self, cutoff_hz: f32, sample_rate_hz: f32) {
-        let fc = cutoff_hz.clamp(20.0, sample_rate_hz * 0.4);
-        let w0 = 2.0 * PI * fc / sample_rate_hz;
+        let sr = f64::from(sample_rate_hz);
+        let fc = f64::from(cutoff_hz).clamp(20.0, sr * 0.4);
+        let w0 = 2.0 * core::f64::consts::PI * fc / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = sin_w0 / SQRT_2; // Q = 0.7071 (Butterworth)
+        let alpha = sin_w0 / f64::from(SQRT_2); // Q = 0.7071 (Butterworth)
         let a0 = 1.0 + alpha;
 
         self.b0 = ((1.0 + cos_w0) * 0.5) / a0;
@@ -65,18 +64,33 @@ impl BiquadHighPass {
         self.b2 = ((1.0 + cos_w0) * 0.5) / a0;
         self.a1 = (-2.0 * cos_w0) / a0;
         self.a2 = (1.0 - alpha) / a0;
+        self.reset_state();
+    }
+
+    fn reset_state(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
     }
 
     #[inline]
     fn procesar_muestra(&mut self, x0: f32) -> f32 {
-        let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
-            - self.a1 * self.y1
-            - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x0;
-        self.y2 = self.y1;
-        self.y1 = if y0.is_finite() { y0 } else { 0.0 };
-        self.y1
+        let x = if x0.is_finite() { f64::from(x0) } else { 0.0 };
+        // Direct Form II Transposed en f64.
+        let y0 = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y0 + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y0;
+        if !y0.is_finite() || !self.z1.is_finite() || !self.z2.is_finite() {
+            self.reset_state();
+            return 0.0;
+        }
+        if self.z1.abs() < 1e-30 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-30 {
+            self.z2 = 0.0;
+        }
+        let y = y0 as f32;
+        if y.is_finite() { y } else { 0.0 }
     }
 }
 
@@ -87,6 +101,8 @@ struct NoiseGateState {
     close_lin: f32,
     attack_step: f32,
     release_step: f32,
+    env_attack_coeff: f32,
+    env_release_coeff: f32,
     hold_samples: u32,
     is_open: bool,
     hold_remaining: u32,
@@ -101,6 +117,8 @@ impl NoiseGateState {
             close_lin: 0.0,
             attack_step: 1.0,
             release_step: 1.0,
+            env_attack_coeff: 0.2,
+            env_release_coeff: 0.005,
             hold_samples: 0,
             is_open: false,
             hold_remaining: 0,
@@ -111,6 +129,14 @@ impl NoiseGateState {
         s
     }
 
+    /// Reinicia estado dinámico tras reconfiguración en vivo (sin clicks acumulados).
+    fn reiniciar(&mut self) {
+        self.is_open = false;
+        self.hold_remaining = 0;
+        self.gain = 0.0;
+        self.env = 0.0;
+    }
+
     fn actualizar(&mut self, cfg: &AudioDspConfig, sample_rate_hz: f32) {
         self.open_lin = cfg.gate_open_db.to_linear();
         self.close_lin = cfg.gate_close_db.to_linear().min(self.open_lin);
@@ -118,17 +144,31 @@ impl NoiseGateState {
         let release_samples = (cfg.gate_release_ms.max(1.0) * sample_rate_hz / 1_000.0).max(1.0);
         self.attack_step = 1.0 / attack_samples;
         self.release_step = 1.0 / release_samples;
-        let hold_f = (cfg.gate_hold_ms.max(0.0) * sample_rate_hz / 1_000.0).clamp(0.0, 480_000.0);
+        // Coeficientes de envolvente derivados de la tasa (tau ataque 0.1 ms, release 4 ms).
+        let sr = sample_rate_hz.max(1.0);
+        self.env_attack_coeff = 1.0 - (-1_000.0 / (0.1 * sr)).exp();
+        self.env_release_coeff = 1.0 - (-1_000.0 / (4.0 * sr)).exp();
+        let hold_f = (cfg.gate_hold_ms.max(0.0) * sr / 1_000.0).clamp(0.0, 480_000.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         {
             self.hold_samples = hold_f as u32;
         }
+        self.reiniciar();
     }
 
     #[inline]
     fn procesar_ganancia(&mut self, abs_sample: f32) -> f32 {
+        let abs_sample = if abs_sample.is_finite() {
+            abs_sample.abs()
+        } else {
+            0.0
+        };
         // Seguidor rápido de envolvente para evitar disparos falsos por 1 sola muestra
-        let env_coeff = if abs_sample > self.env { 0.25 } else { 0.005 };
+        let env_coeff = if abs_sample > self.env {
+            self.env_attack_coeff
+        } else {
+            self.env_release_coeff
+        };
         self.env += env_coeff * (abs_sample - self.env);
 
         if self.is_open {
@@ -178,11 +218,36 @@ impl VocalCompressorState {
         s
     }
 
+    /// Reinicia la envolvente y el estado del compresor.
+    fn reiniciar(&mut self) {
+        self.env_db = -96.0;
+    }
+
     fn actualizar(&mut self, cfg: &AudioDspConfig, sample_rate_hz: f32) {
-        self.threshold_db = cfg.compressor_threshold_db.raw();
-        self.ratio = cfg.compressor_ratio.clamp(1.0, 20.0);
-        let att_s = (cfg.compressor_attack_ms.max(0.5) / 1_000.0) * sample_rate_hz;
-        let rel_s = (cfg.compressor_release_ms.max(5.0) / 1_000.0) * sample_rate_hz;
+        let threshold = cfg.compressor_threshold_db.raw();
+        self.threshold_db = if threshold.is_finite() {
+            threshold.clamp(-96.0, 0.0)
+        } else {
+            -18.0
+        };
+        self.ratio = if cfg.compressor_ratio.is_finite() {
+            cfg.compressor_ratio.clamp(1.0, 20.0)
+        } else {
+            1.0
+        };
+        let sr = sample_rate_hz.max(1.0);
+        let att_ms = if cfg.compressor_attack_ms.is_finite() {
+            cfg.compressor_attack_ms.max(0.5)
+        } else {
+            10.0
+        };
+        let rel_ms = if cfg.compressor_release_ms.is_finite() {
+            cfg.compressor_release_ms.max(5.0)
+        } else {
+            100.0
+        };
+        let att_s = (att_ms / 1_000.0) * sr;
+        let rel_s = (rel_ms / 1_000.0) * sr;
         self.attack_coeff = (-1.0 / att_s).exp();
         self.release_coeff = (-1.0 / rel_s).exp();
         let makeup_db = if cfg.compressor_auto_makeup {
@@ -190,15 +255,21 @@ impl VocalCompressorState {
         } else {
             0.0
         };
-        self.makeup_linear = Decibels(makeup_db).to_linear();
+        let make_up = Decibels(makeup_db).to_linear();
+        self.makeup_linear = if make_up.is_finite() && make_up > 0.0 {
+            make_up
+        } else {
+            1.0 // fallback seguro ante NaN/infinito
+        };
+        self.reiniciar();
     }
 
     #[inline]
     fn procesar_ganancia(&mut self, abs_sample: f32) -> f32 {
-        let level_db = if abs_sample <= 1e-5 {
+        let level_db = if !abs_sample.is_finite() || abs_sample <= 1e-5 {
             -96.0
         } else {
-            20.0 * abs_sample.log10()
+            6.020_6 * log2_rapido(abs_sample)
         };
         let coeff = if level_db > self.env_db {
             self.attack_coeff
@@ -213,21 +284,51 @@ impl VocalCompressorState {
         } else {
             0.0
         };
-        Decibels(-reduction_db).to_linear() * self.makeup_linear
+        // Aproximación rápida de 10^(-reduction_db/20) = 2^(-reduction_db*log2(10)/20).
+        let gain = exp2_rapido(-reduction_db * 0.166_096_4) * self.makeup_linear;
+        if gain.is_finite() { gain } else { 0.0 }
     }
 }
 
-/// Limitador True-Peak estéreo de ataque instantáneo y release suave (cero clipping garantizado).
+/// Aproximación rápida de `log2(x)` por extracción de exponente + polinomio (sin `libm`).
+#[inline]
+fn log2_rapido(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    // Polinomio de minimax para log2(m) en m ∈ [1, 2).
+    let poly = -1.741_793_9
+        + (2.821_202_6 + (-1.469_956_8 + (0.447_179_55 - 0.056_570_351 * m) * m) * m) * m;
+    exp as f32 + poly
+}
+
+/// Aproximación rápida de `2^x` mediante polinomio de grado 4 y reconstrucción de exponente.
+#[inline]
+fn exp2_rapido(x: f32) -> f32 {
+    let x = x.clamp(-126.0, 126.0);
+    let entero = x.floor();
+    let f = x - entero;
+    let poly = 1.0 + f * (0.693_147 + f * (0.240_226 + f * (0.055_504 + f * 0.009_618)));
+    let exp = (entero as i32 + 127).clamp(1, 254);
+    poly * f32::from_bits((exp as u32) << 23)
+}
+
+/// Limitador de **pico de muestra** estéreo de ataque instantáneo y release suave.
 ///
-/// Utilizado tanto en la salida del micrófono (`-1.0 dBFS`) como en **Track 1 Master Mix** (`-0.5 dBFS`).
+/// Garantiza `|L|, |R| <= ceiling_linear` en cada muestra (`-1.0 dBFS` en micrófono y
+/// `-0.5 dBFS` en **Track 1 Master Mix**). No implementa sobremuestreo ni detección
+/// inter-muestra (se renombró desde `TruePeakLimiter` para no prometer true-peak real).
 #[derive(Debug, Clone, Copy)]
-pub struct TruePeakLimiter {
+pub struct SamplePeakLimiter {
     ceiling_linear: f32,
     release_coeff: f32,
     gain: f32,
 }
 
-impl TruePeakLimiter {
+/// Alias de compatibilidad con el nombre histórico `TruePeakLimiter`.
+pub type TruePeakLimiter = SamplePeakLimiter;
+
+impl SamplePeakLimiter {
     /// Crea un limitador con techo en dBFS y tiempo de release en milisegundos.
     #[must_use]
     pub fn nuevo(ceiling_db: Decibels, release_ms: f32, sample_rate_hz: f32) -> Self {
@@ -289,11 +390,11 @@ impl TruePeakLimiter {
 }
 
 /// Compuerta Push-to-Talk con *release tail* configurable y fade-out de 10 ms libre de clicks.
-#[derive(Debug, Clone, Copy)]
 struct PushToTalkState {
     release_tail_samples: u32,
     remaining_tail: u32,
     fade_len: u32,
+    was_pressed: bool,
 }
 
 impl PushToTalkState {
@@ -304,21 +405,27 @@ impl PushToTalkState {
             release_tail_samples: tail_u32,
             remaining_tail: 0,
             fade_len: (sample_rate_hz / 100).max(1), // 10 ms fade-out suave
+            was_pressed: false,
         }
     }
 
     fn actualizar(&mut self, release_tail_ms: u32, sample_rate_hz: u32) {
         let tail = (u64::from(release_tail_ms) * u64::from(sample_rate_hz)) / 1_000;
         self.release_tail_samples = u32::try_from(tail).unwrap_or(u32::MAX);
+        self.remaining_tail = 0;
+        self.was_pressed = false;
     }
 
     #[inline]
     fn siguiente_ganancia(&mut self, ptt_pressed: bool) -> f32 {
         if ptt_pressed {
-            self.remaining_tail = self.release_tail_samples;
+            // La cola efectiva siempre incluye al menos el fade mínimo de 10 ms.
+            self.remaining_tail = self.release_tail_samples.max(self.fade_len);
+            self.was_pressed = true;
             return 1.0;
         }
-        if self.remaining_tail == 0 {
+        if !self.was_pressed || self.remaining_tail == 0 {
+            self.was_pressed = false;
             return 0.0;
         }
         let g = if self.remaining_tail <= self.fade_len {
@@ -341,15 +448,23 @@ pub struct MicDspChain {
     rnn_out: [f32; DSP_FRAME_SIZE],
     gate: NoiseGateState,
     compressor: VocalCompressorState,
-    limiter: TruePeakLimiter,
+    limiter: SamplePeakLimiter,
     ptt: PushToTalkState,
     last_vad_prob: f32,
 }
 
 impl MicDspChain {
     /// Construye la cadena DSP pre-asignando el estado RNNoise y todos los buffers fijos.
+    ///
+    /// Si `config` no pasa [`AudioDspConfig::validar`] se usa [`AudioDspConfig::default`]
+    /// como fallback seguro en lugar de propagar NaN/infinitos al audio.
     #[must_use]
     pub fn nuevo(config: AudioDspConfig) -> Self {
+        let config = if config.validar().is_ok() {
+            config
+        } else {
+            AudioDspConfig::default()
+        };
         let sr = AUDIO_SAMPLE_RATE_HZ as f32;
         Self {
             hpf_l: BiquadHighPass::nuevo(config.high_pass_hz, sr),
@@ -359,16 +474,25 @@ impl MicDspChain {
             rnn_out: [0.0; DSP_FRAME_SIZE],
             gate: NoiseGateState::desde_config(&config, sr),
             compressor: VocalCompressorState::desde_config(&config, sr),
-            limiter: TruePeakLimiter::nuevo(config.limiter_ceiling_db, 50.0, sr),
+            limiter: SamplePeakLimiter::nuevo(config.limiter_ceiling_db, 50.0, sr),
             ptt: PushToTalkState::nuevo(config.ptt_release_tail_ms, AUDIO_SAMPLE_RATE_HZ),
             config,
             last_vad_prob: 0.0,
         }
     }
 
-    /// Reconfigura parámetros DSP sin re-asignar buffers ni el estado neuronal RNNoise.
+    /// Reconfigura parámetros DSP en vivo sin re-asignar buffers fijos.
+    ///
+    /// Reinicia estados dinámicos (gate, compresor, PTT, RNNoise y VAD) para evitar
+    /// transitorios/clicks al alternar etapas. Si la configuración es inválida se ignora
+    /// y se conserva la última configuración válida.
     pub fn actualizar_config(&mut self, config: AudioDspConfig) {
+        if config.validar().is_err() {
+            return;
+        }
         let sr = AUDIO_SAMPLE_RATE_HZ as f32;
+        let rnnoise_cambio = config.rnnoise_enabled != self.config.rnnoise_enabled
+            || (config.rnnoise_wet - self.config.rnnoise_wet).abs() > f32::EPSILON;
         self.hpf_l.actualizar_corte(config.high_pass_hz, sr);
         self.hpf_r.actualizar_corte(config.high_pass_hz, sr);
         self.gate.actualizar(&config, sr);
@@ -376,6 +500,10 @@ impl MicDspChain {
         self.limiter.actualizar_techo(config.limiter_ceiling_db);
         self.ptt
             .actualizar(config.ptt_release_tail_ms, AUDIO_SAMPLE_RATE_HZ);
+        if rnnoise_cambio {
+            self.rnnoise = DenoiseState::new();
+        }
+        self.last_vad_prob = 0.0;
         self.config = config;
     }
 
@@ -402,30 +530,41 @@ impl MicDspChain {
             }
         }
 
-        // 2. RNNoise (nnnoiseless) con mezcla Dry/Wet
+        // 2. RNNoise (nnnoiseless) con mezcla Dry/Wet.
+        // El micrófono se procesa explícitamente como fuente mono: se downmixea L/R a mono,
+        // RNNoise denoisa una sola vez y el resultado se mezcla en ambos canales.
         if self.config.rnnoise_enabled && self.config.rnnoise_wet > 0.0 {
             for i in 0..DSP_FRAME_SIZE {
-                let mono = 0.5 * (left[i] + right[i]);
+                let l = if left[i].is_finite() { left[i] } else { 0.0 };
+                let r = if right[i].is_finite() { right[i] } else { 0.0 };
+                let mono = 0.5 * (l + r);
                 self.rnn_in[i] = (mono * 32_768.0).clamp(-32_768.0, 32_767.0);
             }
             self.last_vad_prob = self.rnnoise.process_frame(&mut self.rnn_out, &self.rnn_in);
             let wet = self.config.rnnoise_wet.clamp(0.0, 1.0);
             let dry = 1.0 - wet;
             for i in 0..DSP_FRAME_SIZE {
-                let denoised = self.rnn_out[i] / 32_768.0;
+                let denoised = if self.rnn_out[i].is_finite() {
+                    self.rnn_out[i] / 32_768.0
+                } else {
+                    0.0
+                };
                 left[i] = left[i] * dry + denoised * wet;
                 right[i] = right[i] * dry + denoised * wet;
             }
+        } else {
+            // VAD debe reflejar 0 cuando RNNoise no está procesando.
+            self.last_vad_prob = 0.0;
         }
 
-        // 3. Noise Gate con histéresis + 4. Compresor vocal + 6. PTT (por muestra para suavidad)
+        // 3. Noise Gate con histéresis + 4. Compresor vocal (por muestra para suavidad)
         let gate_on = self.config.gate_enabled;
         let comp_on = self.config.compressor_enabled;
         let ptt_on = self.config.ptt_enabled;
 
         for i in 0..DSP_FRAME_SIZE {
-            let mut l = left[i];
-            let mut r = right[i];
+            let mut l = if left[i].is_finite() { left[i] } else { 0.0 };
+            let mut r = if right[i].is_finite() { right[i] } else { 0.0 };
             let abs_peak = l.abs().max(r.abs());
 
             if gate_on {
@@ -441,18 +580,21 @@ impl MicDspChain {
                 r *= cg;
             }
 
-            if ptt_on {
-                let pg = self.ptt.siguiente_ganancia(ptt_pressed);
-                l *= pg;
-                r *= pg;
-            }
-
             left[i] = l;
             right[i] = r;
         }
 
-        // 5. Limitador True-Peak (-1.0 dBFS por defecto) al final para blindar contra clipping
+        // 5. Limitador de pico de muestra (-1.0 dBFS por defecto) antes del PTT.
         self.limiter.procesar_bloque_stereo(left, right);
+
+        // 6. Push-to-Talk después del limitador: el fade/cola solo atenúa, nunca excede el techo.
+        if ptt_on {
+            for i in 0..DSP_FRAME_SIZE {
+                let pg = self.ptt.siguiente_ganancia(ptt_pressed);
+                left[i] *= pg;
+                right[i] *= pg;
+            }
+        }
     }
 }
 
@@ -467,6 +609,7 @@ mod tests {
 
     #[test]
     fn high_pass_80hz_atenua_subgraves_y_preserva_voz_1khz() {
+        use core::f32::consts::PI;
         let mut hpf_low = BiquadHighPass::nuevo(80.0, 48_000.0);
         let mut hpf_mid = BiquadHighPass::nuevo(80.0, 48_000.0);
 
