@@ -50,6 +50,7 @@ function resolverMakensis() {
     process.env.MAKENSIS_EXE,
     "C:\\Program Files (x86)\\NSIS\\makensis.exe",
     "C:\\Program Files\\NSIS\\makensis.exe",
+    "C:\\ProgramData\\chocolatey\\bin\\makensis.exe",
     "makensis.exe",
   ].filter(Boolean);
 

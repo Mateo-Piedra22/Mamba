@@ -97,6 +97,13 @@ jobs:
       - name: Verificar pruebas del workspace antes de empaquetar
         run: cargo test --workspace --locked
 
+      - name: Instalar NSIS (makensis) si no está disponible
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and -not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+
       - name: Empaquetar instalador NSIS (<= 15 MB), Portable ZIP y SHA256SUMS.txt
         shell: pwsh
         run: |
