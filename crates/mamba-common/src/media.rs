@@ -261,6 +261,17 @@ pub struct EncodedVideoPacket {
     pub codec_private_data: Option<Vec<u8>>,
 }
 
+/// Capítulo o marcador temporal incrustable en metadatos del clip (`chpl` ISO-BMFF) y SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterBookmark {
+    /// Instante exacto relativo al inicio del archivo (`Hns(0)`) en unidades de 100 ns.
+    pub timestamp_hns: Hns,
+    /// Instante en milisegundos para sincronización directa con SQLite y la UI.
+    pub timestamp_ms: Milliseconds,
+    /// Etiqueta descriptiva en español (ej. `"Marcador #1"`).
+    pub label: String,
+}
+
 /// Métricas consolidadas de una sesión de grabación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RecordingStats {

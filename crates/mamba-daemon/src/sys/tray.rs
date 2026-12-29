@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use mamba_common::error::MambaError;
 use mamba_common::ipc::TrayState;
+use mamba_watcher::hotkeys::{HotkeyAction, HotkeyBindings};
+use mamba_watcher::sys::raw_input::{WindowsHotkeysAndRawInputGuard, decodificar_wm_input};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -25,11 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HICON, HMENU, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    WM_INPUT, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
-use crate::sys::hotkeys::{HotkeyId, HotkeysGuard};
 use crate::sys::to_wide_null;
 
 const TRAY_ICON_SIZE: i32 = 32;
@@ -52,8 +53,8 @@ pub enum TrayAction {
     AbrirStudio,
     /// Alternar el estado de Instant Replay.
     AlternarReplay,
-    /// Atajo global recibido.
-    Hotkey(HotkeyId),
+    /// Atajo global recibido (teclado `RegisterHotKey` o mouse/PTT `Raw Input`).
+    Hotkey(HotkeyAction),
     /// Cerrar completamente `mamba-daemon`.
     Salir,
 }
@@ -126,12 +127,15 @@ struct TrayWindowState {
     icon_replay: IconGuard,
     icon_recording: IconGuard,
     current_state: TrayState,
+    hotkey_bindings: HotkeyBindings,
     on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
 }
 
-/// Ejecuta el bucle de mensajes Win32 del System Tray y Hotkeys hasta que el usuario salga.
+/// Ejecuta el bucle de mensajes Win32 del System Tray y Hotkeys (`RegisterHotKey` + `Raw Input`)
+/// hasta que el usuario salga.
 pub fn ejecutar_tray_y_hotkeys(
     estado_inicial: TrayState,
+    hotkey_bindings: HotkeyBindings,
     al_iniciar: impl FnOnce(TrayController),
     on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
 ) -> Result<(), MambaError> {
@@ -180,11 +184,13 @@ pub fn ejecutar_tray_y_hotkeys(
         detalle: format!("no se pudo crear ventana oculta de System Tray: {e}"),
     })?;
 
+    let bindings_for_reg = hotkey_bindings.clone();
     let state = Box::new(TrayWindowState {
         icon_idle,
         icon_replay,
         icon_recording,
         current_state: estado_inicial,
+        hotkey_bindings,
         on_action,
     });
     let state_ptr = Box::into_raw(state);
@@ -198,7 +204,7 @@ pub fn ejecutar_tray_y_hotkeys(
     let initial_icon = unsafe { seleccionar_icono(&*state_ptr, estado_inicial) };
     agregar_icono_tray(hwnd, initial_icon, estado_inicial);
 
-    let _hotkeys = HotkeysGuard::registrar_predeterminados(hwnd);
+    let _hotkeys = WindowsHotkeysAndRawInputGuard::registrar(hwnd, &bindings_for_reg);
     al_iniciar(TrayController::desde_hwnd(hwnd));
     info!("System Tray de Mamba inicializado (3 estados SVG activos)");
 
@@ -409,9 +415,15 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_HOTKEY => {
                 if let Ok(raw_id) = i32::try_from(wparam.0)
-                    && let Some(hk) = HotkeyId::desde_raw(raw_id)
+                    && let Some(accion) = state.hotkey_bindings.accion_por_register_id(raw_id)
                 {
-                    (state.on_action)(TrayAction::Hotkey(hk));
+                    (state.on_action)(TrayAction::Hotkey(accion));
+                }
+                return LRESULT(0);
+            }
+            WM_INPUT => {
+                if let Some(accion) = decodificar_wm_input(lparam.0, &state.hotkey_bindings) {
+                    (state.on_action)(TrayAction::Hotkey(accion));
                 }
                 return LRESULT(0);
             }

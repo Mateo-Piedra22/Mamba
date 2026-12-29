@@ -22,10 +22,10 @@ La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales esp
 | `capture.list_targets` | `{}` | `{ monitors: CaptureTarget[], windows: CaptureTarget[], encoders: EncoderInfo[] }` |
 | `capture.start_recording` | `{ profile_id?, prepend_replay?: bool, target_id?, game_name?, backend?, stretch_4_3_to_16_9?, hdr_to_sdr?, capture_cursor?, codec?, fps? }` | `{ session_id, file_path, backend, encoder, width, height, fps }` |
 | `capture.stop_recording` | `{}` | `{ clip_id, file_path, duration_ms, bytes, frames_encoded, dropped_frames, fragments_written }` |
-| `capture.save_replay` | `{ duration_sec? }` | `{ clip_id, file_path, duration_ms }` |
-| `capture.toggle_replay` | `{ enabled: bool }` | `{ enabled: bool }` |
-| `capture.add_bookmark` | `{ label?: string }` | `{ bookmark_id, timestamp_ms }` |
-| `capture.screenshot` | `{ format: "png" \| "webp" }` | `{ file_path }` |
+| `capture.save_replay` | `{ duration_sec?, game_name? }` | `{ clip_id, file_path, duration_ms, bytes, dump_elapsed_ms, bookmarks_attached }` |
+| `capture.toggle_replay` | `{ enabled: bool }` | `{ enabled: bool, mode, tray_state }` |
+| `capture.add_bookmark` | `{ label?: string }` | `{ bookmark_id, timestamp_ms, label, clip_id? }` |
+| `capture.screenshot` | `{ format: "png" \| "webp" }` | `{ file_path, format, width, height, bytes }` |
 | `audio.list_sessions` | `{}` | `{ sessions: AudioSessionInfo[], fivem_mode, process_loopback_supported, channels: AudioChannelConfig[], warnings }` |
 | `audio.set_channel` | `{ channel_id, display_name?, volume_db, muted, tracks: u8[], mode?, dsp? }` | `{ ok: true, channel: AudioChannelConfig }` |
 | `audio.set_fivem_mode` | `{ mode: "unified" \| "pro_split" }` | `{ ok: true, mode, channels: AudioChannelConfig[] }` |

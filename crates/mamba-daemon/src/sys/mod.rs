@@ -7,6 +7,7 @@
 pub mod hotkeys;
 pub mod metrics;
 pub mod named_pipe;
+pub mod screenshot_gdi;
 pub mod sid;
 pub mod single_instance;
 pub mod thread_prio;

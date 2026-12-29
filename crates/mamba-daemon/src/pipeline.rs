@@ -5,12 +5,14 @@
 //! para mantener **0 bytes de video sin comprimir copiados al CPU**.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mamba_audio::{ActiveAudioRecording, AtomicChannelControl, VuSharedSink};
 use mamba_capture::sys::WindowsCaptureSource;
@@ -30,7 +32,9 @@ use mamba_common::paths::validar_fuera_de_onedrive;
 use mamba_common::types::{Hns, Milliseconds};
 use mamba_encode::sys::{MfHardwareEncoder, WindowsEncoderDetector};
 use mamba_encode::{EncoderDetector, VideoEncoder};
-use mamba_mux::{AsyncFmp4Muxer, Fmp4MuxerConfig};
+use mamba_mux::{AsyncFmp4Muxer, Fmp4Muxer, Fmp4MuxerConfig, MuxStats, inspeccionar_fmp4};
+use mamba_replay::{PrependPlan, PrependStreamRebaser, ReplaySnapshot};
+use mamba_watcher::recovery::{Fmp4PrefixValidator, ValidFmp4Prefix, ruta_temporal_grabacion};
 use tracing::{error, info, warn};
 
 use crate::sys::thread_prio::{elevar_hilo_captura, marca_temporal_local_compacta};
@@ -92,9 +96,35 @@ pub struct AudioRecordingPlan {
     pub vu_sink: Option<Arc<dyn VuSharedSink>>,
 }
 
-/// Sesión de grabación de video Zero-Copy (con audio multi-pista opcional) en ejecución.
+/// Validador estructural `fMP4` que conecta `mamba-watcher::recovery` con `mamba-mux::inspeccionar_fmp4`
+/// desde el Composition Root (`mamba-daemon`) preservando el DAG acíclico.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MuxFmp4Validator;
+
+impl Fmp4PrefixValidator for MuxFmp4Validator {
+    fn validate(&self, data: &[u8]) -> Result<ValidFmp4Prefix, MambaError> {
+        let insp = inspeccionar_fmp4(data)?;
+        if !insp.has_ftyp || !insp.has_moov || insp.complete_fragments.is_empty() {
+            return Ok(ValidFmp4Prefix {
+                playable_prefix_bytes: 0,
+                complete_fragments: 0,
+                playable_duration_ms: Milliseconds::ZERO,
+            });
+        }
+        Ok(ValidFmp4Prefix {
+            playable_prefix_bytes: insp.playable_prefix_bytes,
+            complete_fragments: u32::try_from(insp.complete_fragments.len()).unwrap_or(u32::MAX),
+            playable_duration_ms: Milliseconds(insp.playable_duration_ms()),
+        })
+    }
+}
+
+/// Sesión de grabación de video Zero-Copy (con audio multi-pista, Prepend y privacidad Alt-Tab).
 pub struct ActiveRecordingSession {
     info: RecordingStartupInfo,
+    part_path: PathBuf,
+    started_at: Instant,
+    prepended_ms: Milliseconds,
     stop_flag: Arc<AtomicBool>,
     telemetry: Arc<LivePipelineTelemetry>,
     worker: Option<JoinHandle<Result<RecordingStats, MambaError>>>,
@@ -110,13 +140,32 @@ impl ActiveRecordingSession {
         Self::iniciar_con_audio(config, data_dir, params, None)
     }
 
-    /// Inicia captura/codificación GPU Zero-Copy y, si `audio_plan` está presente, el motor de
-    /// audio multi-pista MMCSS `"Pro Audio"` multiplexando en el mismo archivo `fMP4`.
+    /// Inicia captura/codificación GPU Zero-Copy y audio multi-pista (retrocompatible M2).
     pub fn iniciar_con_audio(
         config: &MambaConfig,
         data_dir: &Path,
         params: &StartRecordingParams,
         audio_plan: Option<AudioRecordingPlan>,
+    ) -> Result<Self, MambaError> {
+        Self::iniciar_con_audio_y_prepend(
+            config,
+            data_dir,
+            params,
+            audio_plan,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Inicia captura/codificación GPU Zero-Copy con audio multi-pista, anteposición opcional
+    /// del Replay Buffer (`PrependPlan`) y bandera lock-free de privacidad en Alt-Tab.
+    pub fn iniciar_con_audio_y_prepend(
+        config: &MambaConfig,
+        data_dir: &Path,
+        params: &StartRecordingParams,
+        audio_plan: Option<AudioRecordingPlan>,
+        prepend_plan: Option<PrependPlan>,
+        privacy_paused: Arc<AtomicBool>,
     ) -> Result<Self, MambaError> {
         let enumerator = WindowsTargetEnumerator;
         let (monitors, windows) = enumerator.listar_objetivos()?;
@@ -176,6 +225,10 @@ impl ActiveRecordingSession {
         let out_dir = resolver_carpeta_grabaciones(config, data_dir);
         let file_name = format!("Mamba_{}_{stamp}.mp4", sanitizar_nombre(&game_name));
         let file_path = out_dir.join(file_name);
+        let part_path = ruta_temporal_grabacion(&file_path);
+        let prepended_ms = prepend_plan
+            .as_ref()
+            .map_or(Milliseconds::ZERO, PrependPlan::prepended_duration_ms);
 
         let audio_tracks_for_mux = audio_plan
             .as_ref()
@@ -204,7 +257,7 @@ impl ActiveRecordingSession {
 
         let stop_worker = Arc::clone(&stop_flag);
         let tel_worker = Arc::clone(&telemetry);
-        let path_worker = file_path.clone();
+        let path_worker = part_path.clone();
 
         let worker = thread::Builder::new()
             .name("mamba-capture-enc".to_owned())
@@ -215,6 +268,8 @@ impl ActiveRecordingSession {
                     encode_cfg,
                     mux_cfg,
                     audio_plan,
+                    prepend_plan,
+                    privacy_paused,
                     &path_worker,
                     &stop_worker,
                     &tel_worker,
@@ -267,6 +322,9 @@ impl ActiveRecordingSession {
 
         Ok(Self {
             info,
+            part_path,
+            started_at: Instant::now(),
+            prepended_ms,
             stop_flag,
             telemetry,
             worker: Some(worker),
@@ -279,13 +337,21 @@ impl ActiveRecordingSession {
         &self.info
     }
 
+    /// Devuelve el tiempo transcurrido exacto de la grabación (incluyendo duración antepuesta).
+    #[must_use]
+    pub fn current_elapsed_ms(&self) -> Milliseconds {
+        let live_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Milliseconds(self.prepended_ms.raw().saturating_add(live_ms))
+    }
+
     /// Devuelve la cantidad de cuadros perdidos medida lock-free hasta este instante.
     #[must_use]
     pub fn dropped_frames(&self) -> u64 {
         self.telemetry.dropped_frames.load(Ordering::Relaxed)
     }
 
-    /// Solicita detención limpia, drena el encoder hardware y cierra el contenedor `fMP4`.
+    /// Solicita detención limpia, drena el encoder hardware, cierra el `fMP4` y renombra
+    /// atómicamente `*.mamba.part` → `.mp4`.
     pub fn detener(mut self) -> Result<FinishedRecording, MambaError> {
         self.stop_flag.store(true, Ordering::Release);
         let handle = self.worker.take().ok_or_else(|| MambaError::Captura {
@@ -294,6 +360,22 @@ impl ActiveRecordingSession {
         let mut stats = handle.join().map_err(|_| MambaError::Captura {
             detalle: "el hilo de captura/encoding GPU finalizó inesperadamente".to_owned(),
         })??;
+
+        if self.part_path.exists() {
+            if self.info.file_path.exists() {
+                let _ = std::fs::remove_file(&self.info.file_path);
+            }
+            std::fs::rename(&self.part_path, &self.info.file_path).map_err(|source| {
+                MambaError::Io {
+                    contexto: format!(
+                        "publicar grabación final {} -> {}",
+                        self.part_path.display(),
+                        self.info.file_path.display()
+                    ),
+                    source,
+                }
+            })?;
+        }
 
         if let Ok(meta) = std::fs::metadata(&self.info.file_path) {
             stats.bytes_written = meta.len();
@@ -364,6 +446,8 @@ fn ejecutar_hilo_grabacion_gpu(
     encode_cfg: VideoEncodingConfig,
     mux_cfg: Fmp4MuxerConfig,
     audio_plan: Option<AudioRecordingPlan>,
+    prepend_plan: Option<PrependPlan>,
+    privacy_paused: Arc<AtomicBool>,
     file_path: &Path,
     stop_flag: &AtomicBool,
     telemetry: &LivePipelineTelemetry,
@@ -409,14 +493,48 @@ fn ejecutar_hilo_grabacion_gpu(
         }
     };
 
+    // Si hay Prepend Plan activo, volcamos primero los GOPs del Replay re-basados a Hns(0)
+    let mut prepend_rebaser: Option<PrependStreamRebaser> = None;
+    let audio_rebaser_shared: Option<Arc<std::sync::Mutex<PrependStreamRebaser>>> =
+        if let Some(plan) = prepend_plan {
+            let (pre_video, pre_audio, _chapters, rebaser) = plan.crear_rebaser();
+            for pkt in pre_video {
+                telemetry.frames_encoded.fetch_add(1, Ordering::Relaxed);
+                muxer.enviar_bloqueante(pkt)?;
+            }
+            if let Ok(audio_tx) = muxer.clon_emisor_audio() {
+                for apkt in pre_audio {
+                    let _ = audio_tx.intentar_enviar(apkt);
+                }
+            }
+            let shared = Arc::new(std::sync::Mutex::new(rebaser.clone()));
+            prepend_rebaser = Some(rebaser);
+            Some(shared)
+        } else {
+            None
+        };
+
     // Si hay plan de audio multi-pista, arrancamos el mezclador MMCSS Pro Audio en paralelo
     let audio_session = if let Some(plan) = audio_plan
         && !plan.tracks.is_empty()
     {
         match muxer.clon_emisor_audio() {
             Ok(audio_tx) => {
+                let privacy_audio = Arc::clone(&privacy_paused);
                 let on_packet = Box::new(move |pkt| {
-                    let _ = audio_tx.intentar_enviar(pkt)?;
+                    if privacy_audio.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let final_pkt = if let Some(reb) = &audio_rebaser_shared {
+                        if let Ok(mut guard) = reb.lock() {
+                            guard.rebase_live_audio(pkt)
+                        } else {
+                            pkt
+                        }
+                    } else {
+                        pkt
+                    };
+                    let _ = audio_tx.intentar_enviar(final_pkt)?;
                     Ok(())
                 });
                 match ActiveAudioRecording::iniciar(
@@ -453,6 +571,11 @@ fn ejecutar_hilo_grabacion_gpu(
 
     // Hot loop de captura + codificación Zero-Copy GPU (sin copias VRAM->CPU ni locks bloqueantes)
     while !stop_flag.load(Ordering::Acquire) {
+        if privacy_paused.load(Ordering::Acquire) {
+            // Protección de privacidad en Alt-Tab: congelamos envío de cuadros sin bloquear ni perder la sesión
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
         match source.next_frame(timeout_ms) {
             Ok(Some(frame)) => {
                 telemetry.frames_captured.fetch_add(1, Ordering::Relaxed);
@@ -467,7 +590,12 @@ fn ejecutar_hilo_grabacion_gpu(
                     Ok(packets) => {
                         // Liberamos el slot de textura VRAM antes de enviar al canal de disco
                         drop(frame);
-                        for pkt in packets {
+                        for raw_pkt in packets {
+                            let pkt = if let Some(rebaser) = &mut prepend_rebaser {
+                                rebaser.rebase_live_video(raw_pkt)
+                            } else {
+                                raw_pkt
+                            };
                             telemetry.frames_encoded.fetch_add(1, Ordering::Relaxed);
                             match muxer.intentar_enviar(pkt) {
                                 Ok(true) => {}
@@ -505,7 +633,12 @@ fn ejecutar_hilo_grabacion_gpu(
     }
 
     if let Ok(remaining) = encoder.drain() {
-        for pkt in remaining {
+        for raw_pkt in remaining {
+            let pkt = if let Some(rebaser) = &mut prepend_rebaser {
+                rebaser.rebase_live_video(raw_pkt)
+            } else {
+                raw_pkt
+            };
             telemetry.frames_encoded.fetch_add(1, Ordering::Relaxed);
             if let Err(err) = muxer.enviar_bloqueante(pkt) {
                 warn!(error = %err, "No se pudo volcar paquete final drenado al muxer");
@@ -550,7 +683,87 @@ fn resolver_objetivo(
         })
 }
 
-fn resolver_carpeta_grabaciones(config: &MambaConfig, data_dir: &Path) -> PathBuf {
+/// Vuelca un [`ReplaySnapshot`] ya comprimido (video + 0..=6 pistas de audio + capítulos `chpl`)
+/// directamente a un archivo `.mp4` (`fMP4` crash-safe) sin recodificar (`< 100 ms`).
+pub fn volcar_replay_snapshot_a_fmp4(
+    final_mp4_path: &Path,
+    config: &MambaConfig,
+    audio_tracks: Vec<AudioTrackConfig>,
+    snapshot: &ReplaySnapshot,
+) -> Result<MuxStats, MambaError> {
+    if let Some(parent) = final_mp4_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| MambaError::Io {
+            contexto: format!("crear carpeta para clip Replay {}", parent.display()),
+            source,
+        })?;
+    }
+
+    let part_path = ruta_temporal_grabacion(final_mp4_path);
+    let file = File::create(&part_path).map_err(|source| MambaError::Io {
+        contexto: format!("crear archivo temporal Replay {}", part_path.display()),
+        source,
+    })?;
+    let writer = BufWriter::with_capacity(256 * 1024, file);
+
+    // Filtramos las pistas de audio realmente presentes en el snapshot (preservando Track 1 Master)
+    let tracks_presentes: Vec<AudioTrackConfig> = if snapshot.audio.is_empty() {
+        Vec::new()
+    } else {
+        audio_tracks
+    };
+
+    let mux_cfg = Fmp4MuxerConfig {
+        width: normalizar_dimension_par(config.video.width),
+        height: normalizar_dimension_par(config.video.height),
+        fps: config.video.fps,
+        codec: snapshot
+            .video
+            .first()
+            .map_or(config.video.codec, |v| v.codec),
+        max_fragment_duration: Hns(i64::from(config.video.gop_secs.max(1)) * HNS_PER_SECOND),
+        is_hdr: !config.video.hdr_to_sdr,
+        io_queue_capacity: 32,
+        audio_tracks: tracks_presentes,
+    };
+
+    let mut muxer = Fmp4Muxer::nuevo(writer, mux_cfg)?;
+    if !snapshot.bookmarks.is_empty() {
+        muxer.establecer_capitulos(snapshot.bookmarks.clone());
+    }
+
+    // Intercalado cronológico exacto de video + audio por PTS para fragmentos alineados a IDR
+    let mut audio_idx = 0usize;
+    for v in &snapshot.video {
+        while audio_idx < snapshot.audio.len() && snapshot.audio[audio_idx].pts <= v.pts {
+            muxer.escribir_paquete_audio(&snapshot.audio[audio_idx])?;
+            audio_idx += 1;
+        }
+        muxer.escribir_paquete(v)?;
+    }
+    while audio_idx < snapshot.audio.len() {
+        muxer.escribir_paquete_audio(&snapshot.audio[audio_idx])?;
+        audio_idx += 1;
+    }
+
+    let (_writer, stats) = muxer.finalizar()?;
+    if final_mp4_path.exists() {
+        let _ = std::fs::remove_file(final_mp4_path);
+    }
+    std::fs::rename(&part_path, final_mp4_path).map_err(|source| MambaError::Io {
+        contexto: format!(
+            "publicar archivo Replay {} -> {}",
+            part_path.display(),
+            final_mp4_path.display()
+        ),
+        source,
+    })?;
+
+    Ok(stats)
+}
+
+/// Resuelve la carpeta de salida para grabaciones, clips de Replay y capturas de pantalla.
+#[must_use]
+pub fn resolver_carpeta_grabaciones(config: &MambaConfig, data_dir: &Path) -> PathBuf {
     if let Some(dir) = &config.storage.recordings_dir
         && !dir.trim().is_empty()
     {
@@ -567,7 +780,9 @@ fn resolver_carpeta_grabaciones(config: &MambaConfig, data_dir: &Path) -> PathBu
     data_dir.join("recordings")
 }
 
-fn sanitizar_nombre(nombre: &str) -> String {
+/// Sanitiza un nombre de juego/ventana para uso seguro como segmento de nombre de archivo Windows.
+#[must_use]
+pub fn sanitizar_nombre(nombre: &str) -> String {
     let limpio: String = nombre
         .chars()
         .map(|c| {

@@ -54,6 +54,25 @@ pub struct BookmarkMeta {
     pub label: String,
 }
 
+/// Registro completo de perfil por juego leído desde SQLite (`game_profiles`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameProfileRow {
+    /// Identificador único en SQLite.
+    pub id: i64,
+    /// Nombre visible del perfil.
+    pub name: String,
+    /// Patrón de ejecutable (`FiveM_*GTAProcess.exe`, etc.).
+    pub exe_pattern: String,
+    /// Codec preferido (`h264`, `hevc`, `av1`).
+    pub video_codec: String,
+    /// Nivel CQP objetivo.
+    pub cqp_level: u8,
+    /// Modo de audio FiveM (`unified` o `pro_split`).
+    pub fivem_mode: String,
+    /// Duración de Instant Replay en segundos.
+    pub replay_duration_secs: u32,
+}
+
 /// Repositorio de perfiles por juego (`game_profiles`).
 pub struct ProfileRepository<'a> {
     conn: &'a Connection,
@@ -86,6 +105,67 @@ impl<'a> ProfileRepository<'a> {
                 detalle: format!("error insertando perfil '{}': {e}", perfil.name),
             })?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Garantiza que exista el perfil prioritario de FiveM en SQLite si la tabla está vacía.
+    pub fn asegurar_perfil_fivem_predeterminado(&self) -> Result<(), MambaError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(1) FROM game_profiles", [], |row| row.get(0))
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("error consultando cantidad de perfiles: {e}"),
+            })?;
+        if count == 0 {
+            let _ = self.crear(&NuevoPerfilJuego {
+                name: "FiveM",
+                exe_pattern: "FiveM_*GTAProcess.exe",
+                video_codec: "h264",
+                cqp_level: 20,
+                fivem_mode: "pro_split",
+                replay_duration_secs: 120,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Lista todos los perfiles de juego persistidos en SQLite.
+    pub fn listar_todos(&self) -> Result<Vec<GameProfileRow>, MambaError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, exe_pattern, video_codec, cqp_level, fivem_mode, replay_duration_secs
+                 FROM game_profiles
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("error preparando consulta de perfiles: {e}"),
+            })?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let cqp: i64 = row.get(4)?;
+                let replay_secs: i64 = row.get(6)?;
+                Ok(GameProfileRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    exe_pattern: row.get(2)?,
+                    video_codec: row.get(3)?,
+                    cqp_level: u8::try_from(cqp.clamp(14, 32)).unwrap_or(20),
+                    fivem_mode: row.get(5)?,
+                    replay_duration_secs: u32::try_from(replay_secs.clamp(15, 900)).unwrap_or(120),
+                })
+            })
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("error ejecutando consulta de perfiles: {e}"),
+            })?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("error leyendo fila de perfil: {e}"),
+            })?);
+        }
+        Ok(list)
     }
 }
 
@@ -186,6 +266,65 @@ impl<'a> ClipRepository<'a> {
 
         let total = u32::try_from(total_i64).unwrap_or(u32::MAX);
         Ok((items, total))
+    }
+
+    /// Consulta un clip por su identificador único.
+    pub fn obtener_por_id(&self, clip_id: i64) -> Result<Option<ClipMeta>, MambaError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, profile_id, game_name, file_path, capture_kind,
+                        duration_ms, size_bytes, is_favorite, created_at
+                 FROM clips
+                 WHERE id = ?1",
+            )
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("error preparando búsqueda de clip {clip_id}: {e}"),
+            })?;
+
+        let mut rows = stmt
+            .query_map([clip_id], |row| {
+                let dur: i64 = row.get(5)?;
+                let size: i64 = row.get(6)?;
+                let fav: i64 = row.get(7)?;
+                Ok(ClipMeta {
+                    id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    game_name: row.get(2)?,
+                    file_path: row.get(3)?,
+                    capture_kind: row.get(4)?,
+                    duration_ms: Milliseconds(u64::try_from(dur).unwrap_or(0)),
+                    size_bytes: u64::try_from(size).unwrap_or(0),
+                    is_favorite: fav == 1,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("error ejecutando búsqueda de clip {clip_id}: {e}"),
+            })?;
+
+        match rows.next() {
+            Some(Ok(clip)) => Ok(Some(clip)),
+            Some(Err(e)) => Err(MambaError::BaseDeDatos {
+                detalle: format!("error leyendo clip {clip_id}: {e}"),
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// Comprueba si una ruta de archivo ya se encuentra indexada en la tabla `clips`.
+    pub fn existe_por_ruta(&self, file_path: &str) -> Result<bool, MambaError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(1) FROM clips WHERE file_path = ?1",
+                [file_path],
+                |row| row.get(0),
+            )
+            .map_err(|e| MambaError::BaseDeDatos {
+                detalle: format!("error verificando duplicado de clip '{file_path}': {e}"),
+            })?;
+        Ok(count > 0)
     }
 }
 

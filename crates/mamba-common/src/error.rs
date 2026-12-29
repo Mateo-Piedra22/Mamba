@@ -105,6 +105,27 @@ pub enum MambaError {
         detalle: String,
     },
 
+    /// Error en el motor de Instant Replay, Prepend Buffer o capturas de pantalla.
+    #[error("Error de Instant Replay: {detalle}")]
+    Replay {
+        /// Descripción técnica en español del fallo en el ring buffer o volcado.
+        detalle: String,
+    },
+
+    /// Error en el watcher de juegos, perfiles automáticos, hotkeys o recuperación.
+    #[error("Error del watcher de juegos: {detalle}")]
+    Watcher {
+        /// Descripción técnica en español del fallo del watcher.
+        detalle: String,
+    },
+
+    /// Error en la cápsula HUD DirectComposition o feedback sonoro.
+    #[error("Error del HUD: {detalle}")]
+    Hud {
+        /// Descripción técnica en español del fallo del HUD.
+        detalle: String,
+    },
+
     /// Error de sistema operativo o entrada/salida.
     #[error("Error de entrada/salida ({contexto}): {source}")]
     Io {
@@ -141,6 +162,9 @@ impl MambaError {
             Self::Encoder { .. } => "MAMBA_ENCODER_ERROR",
             Self::Muxer { .. } => "MAMBA_MUXER_ERROR",
             Self::Audio { .. } => "MAMBA_AUDIO_ERROR",
+            Self::Replay { .. } => "MAMBA_REPLAY_ERROR",
+            Self::Watcher { .. } => "MAMBA_WATCHER_ERROR",
+            Self::Hud { .. } => "MAMBA_HUD_ERROR",
             Self::Io { .. } => "MAMBA_IO_ERROR",
             Self::Serializacion { .. } => "MAMBA_SERIALIZACION",
         }

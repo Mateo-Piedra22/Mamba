@@ -416,6 +416,156 @@ pub struct ToggleReplayResult {
     pub tray_state: TrayState,
 }
 
+/// Parámetros del comando `capture.save_replay`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveReplayParams {
+    /// Ventana opcional a guardar en segundos (si se omite usa `config.replay.duration_secs`).
+    #[serde(default)]
+    pub duration_sec: Option<u32>,
+    /// Etiqueta opcional del juego para el archivo y SQLite.
+    #[serde(default)]
+    pub game_name: Option<String>,
+}
+
+/// Respuesta del comando `capture.save_replay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveReplayResult {
+    /// Identificador del clip indexado en SQLite.
+    pub clip_id: i64,
+    /// Ruta absoluta del archivo `.mp4` volcado sin recodificar.
+    pub file_path: String,
+    /// Duración exacta del clip en milisegundos.
+    pub duration_ms: Milliseconds,
+    /// Tamaño final en bytes del archivo `.mp4`.
+    pub bytes: u64,
+    /// Tiempo real de volcado a disco en milisegundos.
+    pub dump_elapsed_ms: u64,
+    /// Cantidad de marcadores (Bookmarks) adjuntados al clip.
+    pub bookmarks_attached: u32,
+}
+
+/// Parámetros del comando `capture.add_bookmark`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddBookmarkParams {
+    /// Etiqueta descriptiva opcional (por defecto `"Marcador #N"`).
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Respuesta del comando `capture.add_bookmark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddBookmarkResult {
+    /// Identificador secuencial del marcador (o ID en SQLite si ya fue persistido).
+    pub bookmark_id: i64,
+    /// Marca temporal exacta relativa al inicio de la sesión/ventana en milisegundos.
+    pub timestamp_ms: Milliseconds,
+    /// Etiqueta final asignada al marcador.
+    pub label: String,
+    /// Identificador del clip en SQLite cuando el marcador ya quedó vinculado a un clip guardado.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<i64>,
+}
+
+/// Formato de salida soportado para capturas de pantalla instantáneas (`F11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotFormat {
+    /// PNG lossless (por defecto).
+    #[default]
+    Png,
+    /// WebP lossless (`VP8L`).
+    Webp,
+}
+
+impl ScreenshotFormat {
+    /// Extensión de archivo sin punto (`"png"` o `"webp"`).
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+/// Parámetros del comando `capture.screenshot`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotParams {
+    /// Formato deseado (`"png"` o `"webp"`).
+    #[serde(default)]
+    pub format: ScreenshotFormat,
+}
+
+/// Respuesta del comando `capture.screenshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotResult {
+    /// Ruta absoluta de la imagen guardada en disco.
+    pub file_path: String,
+    /// Formato efectivamente codificado.
+    pub format: ScreenshotFormat,
+    /// Ancho de la imagen en píxeles.
+    pub width: u32,
+    /// Alto de la imagen en píxeles.
+    pub height: u32,
+    /// Tamaño del archivo generado en bytes.
+    pub bytes: u64,
+}
+
+/// PIDs de la familia FiveM reportados en el evento `event.game_detected`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FivemDetectedPids {
+    /// PID principal de `FiveM_*GTAProcess.exe` si está activo.
+    pub game_pid: Option<Pid>,
+    /// PIDs activos de `FiveM_*ChromeBrowser.exe` / NUI asociados.
+    #[serde(default)]
+    pub nui_pids: Vec<Pid>,
+}
+
+/// Payload del evento push `event.game_detected`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameDetectedEvent {
+    /// Nombre del ejecutable detectado (ej. `FiveM_b3095_GTAProcess.exe`).
+    pub exe: String,
+    /// Título visible de la ventana o del juego.
+    pub title: String,
+    /// Nombre del perfil automático aplicado (si coincidió alguna regla).
+    pub matched_profile: Option<String>,
+    /// PIDs enlazados de FiveM (`GTAProcess` + `ChromeBrowser`).
+    pub fivem_pids: FivemDetectedPids,
+    /// Indica si la protección de privacidad en Alt-Tab tiene pausada la captura.
+    #[serde(default)]
+    pub privacy_paused: bool,
+}
+
+/// Payload del evento push `event.clip_saved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipSavedEvent {
+    /// Metadatos completos del clip indexado en SQLite.
+    pub clip_meta: ClipMeta,
+}
+
+/// Payload del evento push `event.state_changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateChangedEvent {
+    /// Estado actual de la FSM del daemon.
+    pub mode: DaemonMode,
+    /// Estado visual proyectado en System Tray.
+    pub tray_state: TrayState,
+    /// Juego activo detectado (si hay alguno).
+    pub active_game: Option<String>,
+    /// Segundos cargados actualmente en el buffer de Instant Replay.
+    pub replay_fill_sec: u32,
+}
+
+/// Payload del evento push `event.warning`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarningEvent {
+    /// Código estable de la advertencia (ej. `"RECORDING_RECOVERED"`, `"PRIVACY_PAUSED"`).
+    pub code: String,
+    /// Mensaje legible en español rioplatense (`es-AR`).
+    pub message: String,
+}
+
 /// Respuesta del comando `audio.list_sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListAudioSessionsResult {

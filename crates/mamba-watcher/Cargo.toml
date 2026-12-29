@@ -1,0 +1,29 @@
+[package]
+name = "mamba-watcher"
+description = "Watcher de juegos/apps (FiveM prioritario), perfiles automáticos, privacidad en Alt-Tab, hotkeys RegisterHotKey/Raw Input y recuperador de grabaciones .mamba.part"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mamba-common.workspace = true
+regex.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

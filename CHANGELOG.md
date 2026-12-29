@@ -6,7 +6,29 @@ Este archivo también es la fuente oficial que utiliza el pipeline de GitHub Rel
 
 ---
 
-## [Unreleased] — Fase M2 Completada (Motor de Audio WASAPI Multi-Proceso, FiveM Smart Group, 6 Pistas y DSP RNNoise)
+## [Unreleased] — Fase M3 Completada (Instant Replay, Prepend Buffer, Game Watcher y HUD DirectComposition)
+
+### Nuevo (Fase M3)
+- **Crate `mamba-replay` (`#![forbid(unsafe_code)]`, Strategy Pattern + aritmética exacta `Hns(i64)`)**:
+  - **GOP Circular Ring Buffer (`gop.rs`, `storage.rs`, `ring.rs`)**: retiene paquetes comprimidos de video (`H.264`/`HEVC`/`AV1`) + audio multi-pista (`Tracks 1..=6`) alineados a Keyframes IDR con ventana configurable `15 s..=15 min`, propagando siempre `codec_private_data` (SPS/PPS/VPS/AV1C) tras rotaciones prolongadas.
+  - **Dos estrategias de almacenamiento (`ReplayRingStorage`)**:
+    - **`RamRingStorage`**: `0` escrituras en SSD mientras jugás y volcado a `.mp4` (`fMP4` crash-safe) sin recodificar en `< 100 ms`.
+    - **`DiskRingStorage`**: segmentos binarios rotativos `.mgop` con integridad CRC-32 en `%LOCALAPPDATA%\Mamba\cache\replay\` (con bloqueo anti-OneDrive), índice mínimo en RAM (`< 1 MB` → daemon `<= 30 MB` RAM) y limpieza determinista al rotar y en `Drop` (`0` fugas de archivos).
+  - **Motor Prepend Buffer (`prepend.rs`)**: al escalar de Instant Replay a grabación completa (`Alt+F9`), antepone sin cortes los últimos `X` segundos re-basados exactamente a `Hns(0)` y sincroniza el empalme al flujo en vivo de video y audio sin saltos ni retrocesos.
+  - **Bookmarks (`F7`) y Capturas Instantáneas (`F11`) (`screenshot.rs`)**: retención/expiración de marcadores en ventana persistidos en SQLite (`bookmarks`) e incrustados como capítulos estándar `udta`/`chpl` en `mamba-mux`, más codificadores puros Rust **PNG lossless** y **WebP lossless (`VP8L`)** con guardado atómico.
+- **Crate `mamba-watcher` (`unsafe` aislado en `sys/` con `// SAFETY:`, 100 % Anti-Cheat Safe)**:
+  - **Game Watcher & Perfiles Automáticos (`profiles.rs`, `watcher.rs`)**: detecta juegos vía `CreateToolhelp32Snapshot` + `GetForegroundWindow` leyendo patrones FiveM SSOT de `profiles/app_families.toml` (`GTAProcess` + `ChromeBrowser`), aplica perfiles automáticos desde SQLite (`game_profiles`) y restaura la configuración base al salir.
+  - **Protección de Privacidad en Alt-Tab**: pausa/congela la captura mediante bandera atómica lock-free cuando el juego objetivo pierde foco y reanuda al volver.
+  - **Hotkeys Globales + Raw Input (`hotkeys.rs`, `sys/raw_input.rs`)**: combina `RegisterHotKey` (teclado) con `RegisterRawInputDevices` (`RIDEV_INPUTSINK` / `WM_INPUT`, cero hooks sobre juegos) para soportar botones laterales de mouse (`Mouse4`/`Mouse5`/`MouseMiddle`) y Push-to-Talk sin conflictos.
+  - **Recuperador al Iniciar Daemon (`recovery.rs`)**: escanea grabaciones interrumpidas (`*.mamba.part`), repara truncando fragmentos finales incompletos usando `mamba_mux::inspeccionar_fmp4`, renombra atómicamente a `.mp4`, indexa en SQLite y notifica vía `event.clip_saved`, `event.warning` y HUD.
+- **Crate `mamba-hud` (`unsafe` aislado en `sys/` con `// SAFETY:`)**:
+  - **Cápsula Direct2D + DirectComposition (`sys/dcomp_window.rs`, `model.rs`, `renderer.rs`)**: ventana click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`) con verificación obligatoria de `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (100 % invisible en la grabación), estética "Obsidian & Venom", estados (`Replay armado`, `REC` + cronómetro, `Privacidad`, `Mic muteado`, alerta `"Mic silenciado mientras hablás"`) y toasts efímeros (`"✓ Clip guardado"`, `"⚑ Marcador #N"`, `"✓ Captura guardada"`).
+  - **Feedback Sonoro Auto-Excluido (`sound.rs`, `sys/audio_cue.rs`)**: cues sintetizados en PCM 48 kHz estéreo con volumen independiente reproducidos vía WASAPI desde `mamba-daemon.exe` (auto-excluido por `[[internal_exclude]]`).
+- **Orquestación Completa en `mamba-daemon` y Contratos SSOT (`mamba-common` / `apps/mamba-ui/src/lib/ipc.ts`)**:
+  - Conectados `capture.toggle_replay`, `capture.save_replay`, `capture.add_bookmark`, `capture.screenshot`, `config.update`, eventos push (`event.state_changed`, `event.game_detected`, `event.clip_saved`, `event.warning`), escritura `*.mamba.part` → `.mp4`, Game Watcher, Raw Input y HUD DirectComposition.
+
+### Verificación (Fase M3)
+- Suite completa del workspace: **80 tests en 23 suites (0 fallos, 0 warnings de `clippy --locked -D warnings`)**, incluyendo estrés de rotación larga (RAM Ring 0 escrituras SSD + volcado `< 100 ms`; Disk Ring 10 min con `< 1 MB` RAM y 0 fugas `.mgop`), Prepend `fMP4` sin saltos de timestamp, Game Watcher + privacidad Alt-Tab, recuperación íntegra de `*.mamba.part`, screenshots PNG/WebP y HUD DirectComposition con `WDA_EXCLUDEFROMCAPTURE`.
 
 ### Nuevo (Fase M2)
 - **Crate `mamba-audio` (Arquitectura Hexagonal + `unsafe` aislado en `sys/` con `// SAFETY:` y Guardas RAII)**:

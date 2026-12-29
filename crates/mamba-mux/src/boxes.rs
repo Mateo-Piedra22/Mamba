@@ -13,6 +13,7 @@ use mamba_common::audio::{
 use mamba_common::config::VideoCodec;
 use mamba_common::constants::{AUDIO_SAMPLE_RATE_HZ, HNS_PER_SECOND};
 use mamba_common::error::MambaError;
+use mamba_common::media::ChapterBookmark;
 use mamba_common::types::{Hns, TrackIndex};
 
 use crate::nal::{CodecInitData, construir_av1c, construir_avcc, construir_hvcc};
@@ -117,10 +118,35 @@ pub fn construir_segmento_inicial_multipista(
     is_hdr: bool,
     audio_tracks: &[AudioTrackConfig],
 ) -> Result<Vec<u8>, MambaError> {
+    construir_segmento_inicial_completo(
+        width,
+        height,
+        fps,
+        codec,
+        init_data,
+        is_hdr,
+        audio_tracks,
+        &[],
+    )
+}
+
+/// Construye el segmento de inicialización completo (`ftyp` + `moov`) con video, 0..=6 pistas de
+/// audio y capítulos opcionales (`udta`/`chpl`) generados a partir de los Bookmarks (`F7`).
+#[allow(clippy::too_many_arguments)]
+pub fn construir_segmento_inicial_completo(
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: VideoCodec,
+    init_data: &CodecInitData,
+    is_hdr: bool,
+    audio_tracks: &[AudioTrackConfig],
+    chapters: &[ChapterBookmark],
+) -> Result<Vec<u8>, MambaError> {
     for track in audio_tracks {
         track.validar()?;
     }
-    let mut out = Vec::with_capacity(1024 + audio_tracks.len() * 512);
+    let mut out = Vec::with_capacity(1024 + audio_tracks.len() * 512 + chapters.len() * 64);
     escribir_ftyp(&mut out, codec);
     escribir_moov(
         &mut out,
@@ -130,6 +156,7 @@ pub fn construir_segmento_inicial_multipista(
         init_data,
         is_hdr,
         audio_tracks,
+        chapters,
     )?;
     Ok(out)
 }
@@ -231,6 +258,7 @@ fn escribir_ftyp(dst: &mut Vec<u8>, codec: VideoCodec) {
     escribir_box(dst, b"ftyp", &body);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn escribir_moov(
     dst: &mut Vec<u8>,
     width: u32,
@@ -239,6 +267,7 @@ fn escribir_moov(
     init_data: &CodecInitData,
     is_hdr: bool,
     audio_tracks: &[AudioTrackConfig],
+    chapters: &[ChapterBookmark],
 ) -> Result<(), MambaError> {
     let max_track_id = audio_tracks
         .iter()
@@ -246,15 +275,42 @@ fn escribir_moov(
         .max()
         .unwrap_or(VIDEO_TRACK_ID);
 
-    let mut moov_body = Vec::with_capacity(768 + audio_tracks.len() * 448);
+    let mut moov_body = Vec::with_capacity(768 + audio_tracks.len() * 448 + chapters.len() * 64);
     escribir_mvhd(&mut moov_body, max_track_id + 1);
     escribir_trak_video(&mut moov_body, width, height, init_data, is_hdr)?;
     for audio in audio_tracks {
         escribir_trak_audio(&mut moov_body, audio)?;
     }
     escribir_mvex(&mut moov_body, fps, audio_tracks);
+    if !chapters.is_empty() {
+        escribir_udta_capitulos(&mut moov_body, chapters);
+    }
     escribir_box(dst, b"moov", &moov_body);
     Ok(())
+}
+
+/// Escribe un box `udta` con sub-box estándar `chpl` (capítulos en unidades de 100 ns,
+/// reconocido por VLC, mpv, FFmpeg y editores NLE).
+fn escribir_udta_capitulos(dst: &mut Vec<u8>, chapters: &[ChapterBookmark]) {
+    let cantidad = chapters.len().min(255);
+    let mut chpl = Vec::with_capacity(9 + cantidad * 40);
+    chpl.push(1); // version = 1 (soporta count de 32 bits)
+    chpl.extend_from_slice(&[0, 0, 0]); // flags
+    chpl.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    chpl.push(u8::try_from(cantidad).unwrap_or(u8::MAX));
+
+    for cap in chapters.iter().take(cantidad) {
+        let start_hns = u64::try_from(cap.timestamp_hns.raw().max(0)).unwrap_or(0);
+        chpl.extend_from_slice(&start_hns.to_be_bytes());
+        let label_bytes = cap.label.as_bytes();
+        let len_u8 = u8::try_from(label_bytes.len().min(255)).unwrap_or(255);
+        chpl.push(len_u8);
+        chpl.extend_from_slice(&label_bytes[..usize::from(len_u8)]);
+    }
+
+    let mut udta_body = Vec::with_capacity(chpl.len() + 8);
+    escribir_box(&mut udta_body, b"chpl", &chpl);
+    escribir_box(dst, b"udta", &udta_body);
 }
 
 fn escribir_mvhd(dst: &mut Vec<u8>, next_track_id: u32) {

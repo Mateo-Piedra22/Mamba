@@ -73,7 +73,7 @@ Todo el diseño, arquitectura, protocolos, reglas y roadmap está especificado a
 - [x] **M0**: Esqueleto Cargo Workspace (`mamba-common` + `mamba-daemon`) + `mamba-ui` (Tauri v2) + IPC Named Pipe + SQLite WAL + CI (**Completada y verificada**).
 - [x] **M1**: Captura Zero-Copy WGC/DXGI + `ID3D11VideoProcessor`/HLSL + NVENC/AMF/QSV + Fragmented MP4 crash-safe (**Completada y verificada**).
 - [x] **M2**: Motor de Audio WASAPI Multi-Proceso + FiveM Smart Group (Unificado / Pro-Split) + 6 Pistas + DSP RNNoise (**Completada y verificada**).
-- [ ] **M3**: Instant Replay Ring Buffer + Prepend + Bookmarks + HUD Pill.
+- [x] **M3**: Instant Replay Ring Buffer (RAM/Disk) + Prepend Buffer + Bookmarks/Screenshots + Game Watcher + HUD DirectComposition Cero-Hook (**Completada y verificada**).
 - [ ] **M4**: Studio UI, Biblioteca SQLite, Trimmer Multi-Pista y Discord 1-Click Compress.
 - [ ] **M5**: Instalador `.exe`, Auto-Updater Ed25519 y Visor de Changelogs (`v1.0.0`).
 

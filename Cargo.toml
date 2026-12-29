@@ -6,6 +6,9 @@ members = [
     "crates/mamba-audio",
     "crates/mamba-encode",
     "crates/mamba-mux",
+    "crates/mamba-replay",
+    "crates/mamba-watcher",
+    "crates/mamba-hud",
     "crates/mamba-daemon",
     "apps/mamba-ui/src-tauri",
 ]
@@ -35,6 +38,9 @@ mamba-capture = { path = "crates/mamba-capture" }
 mamba-audio = { path = "crates/mamba-audio" }
 mamba-encode = { path = "crates/mamba-encode" }
 mamba-mux = { path = "crates/mamba-mux" }
+mamba-replay = { path = "crates/mamba-replay" }
+mamba-watcher = { path = "crates/mamba-watcher" }
+mamba-hud = { path = "crates/mamba-hud" }
 nnnoiseless = { version = "0.5.2", default-features = false }
 regex = { version = "1.11.1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 rtrb = "0.4.1"

@@ -15,13 +15,13 @@ use mamba_common::audio::{AudioTrackConfig, EncodedAudioPacket};
 use mamba_common::config::VideoCodec;
 use mamba_common::constants::HNS_PER_SECOND;
 use mamba_common::error::MambaError;
-use mamba_common::media::EncodedVideoPacket;
+use mamba_common::media::{ChapterBookmark, EncodedVideoPacket};
 use mamba_common::types::{Hns, Milliseconds, TrackIndex};
 use tracing::{debug, error};
 
 use crate::boxes::{
     FragmentSample, TrackFragmentData, VIDEO_TIMESCALE, VIDEO_TRACK_ID,
-    construir_fragmento_multipista, construir_segmento_inicial_multipista, hns_a_ticks,
+    construir_fragmento_multipista, construir_segmento_inicial_completo, hns_a_ticks,
     hns_a_ticks_con_escala, hns_duracion_a_ticks_u32, mp4_track_id_para_audio,
 };
 use crate::nal::{CodecInitData, ParameterSetCollector, normalizar_paquete};
@@ -144,6 +144,7 @@ pub struct Fmp4Muxer<W: Write> {
     next_sequence_number: u32,
     pending_samples: Vec<FragmentSample>,
     audio_tracks: Vec<PendingAudioTrack>,
+    chapters: Vec<ChapterBookmark>,
     stats: MuxStats,
 }
 
@@ -199,8 +200,14 @@ impl<W: Write> Fmp4Muxer<W> {
             next_sequence_number: 1,
             pending_samples: Vec::with_capacity(128),
             audio_tracks,
+            chapters: Vec::new(),
             stats: MuxStats::default(),
         })
+    }
+
+    /// Adjunta capítulos/marcadores (`udta`/`chpl`) que se incrustarán en `moov` al abrir el archivo.
+    pub fn establecer_capitulos(&mut self, chapters: Vec<ChapterBookmark>) {
+        self.chapters = chapters;
     }
 
     /// Ingiere un paquete de video comprimido respetando orden monotónico en [`Hns`] y flush por IDR `<= 2 s`.
@@ -386,7 +393,7 @@ impl<W: Write> Fmp4Muxer<W> {
                 detalle: "no se recibieron cabeceras de secuencia (SPS/PPS/VPS o AV1 SeqHdr) antes de escribir el primer fragmento fMP4".to_owned(),
             })?;
 
-        let init_bytes = construir_segmento_inicial_multipista(
+        let init_bytes = construir_segmento_inicial_completo(
             self.cfg.width,
             self.cfg.height,
             self.cfg.fps,
@@ -394,6 +401,7 @@ impl<W: Write> Fmp4Muxer<W> {
             init_data,
             self.cfg.is_hdr,
             &self.cfg.audio_tracks,
+            &self.chapters,
         )?;
         self.writer
             .write_all(&init_bytes)

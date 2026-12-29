@@ -1,0 +1,16 @@
+[package]
+name = "mamba-replay"
+description = "Motor de Instant Replay (GOP Circular Ring Buffer RAM/Disco), Prepend Buffer, Bookmarks y Capturas de Pantalla PNG/WebP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mamba-common.workspace = true
+serde.workspace = true
+tracing.workspace = true

@@ -206,6 +206,99 @@ export interface ToggleReplayResult {
   tray_state: TrayState;
 }
 
+/** Parámetros del comando `capture.save_replay`. */
+export interface SaveReplayParams {
+  duration_sec?: number;
+  game_name?: string;
+}
+
+/** Respuesta del comando `capture.save_replay`. */
+export interface SaveReplayResult {
+  clip_id: number;
+  file_path: string;
+  duration_ms: number;
+  bytes: number;
+  dump_elapsed_ms: number;
+  bookmarks_attached: number;
+}
+
+/** Parámetros del comando `capture.add_bookmark`. */
+export interface AddBookmarkParams {
+  label?: string;
+}
+
+/** Respuesta del comando `capture.add_bookmark`. */
+export interface AddBookmarkResult {
+  bookmark_id: number;
+  timestamp_ms: number;
+  label: string;
+  clip_id?: number;
+}
+
+/** Formato soportado para capturas de pantalla instantáneas (`F11`). */
+export type ScreenshotFormat = "png" | "webp";
+
+/** Parámetros del comando `capture.screenshot`. */
+export interface ScreenshotParams {
+  format: ScreenshotFormat;
+}
+
+/** Respuesta del comando `capture.screenshot`. */
+export interface ScreenshotResult {
+  file_path: string;
+  format: ScreenshotFormat;
+  width: number;
+  height: number;
+  bytes: number;
+}
+
+/** PIDs de FiveM enlazados en el evento `event.game_detected`. */
+export interface FivemDetectedPids {
+  game_pid: number | null;
+  nui_pids: number[];
+}
+
+/** Metadatos de un clip indexado en SQLite. */
+export interface ClipMeta {
+  id: number;
+  profile_id: number | null;
+  game_name: string;
+  file_path: string;
+  capture_kind: string;
+  duration_ms: number;
+  size_bytes: number;
+  is_favorite: boolean;
+  created_at: string;
+}
+
+/** Payload del evento push `event.game_detected`. */
+export interface GameDetectedEvent {
+  exe: string;
+  title: string;
+  matched_profile: string | null;
+  fivem_pids: FivemDetectedPids;
+  privacy_paused: boolean;
+}
+
+/** Payload del evento push `event.clip_saved`. */
+export interface ClipSavedEvent {
+  clip_meta: ClipMeta;
+}
+
+/** Payload del evento push `event.state_changed`. */
+export interface StateChangedEvent {
+  mode: DaemonMode;
+  tray_state: TrayState;
+  active_game: string | null;
+  replay_fill_sec: number;
+}
+
+/** Payload del evento push `event.warning`. */
+export interface WarningEvent {
+  code: string;
+  message: string;
+}
+
 /** Codec de audio soportado por el muxer multi-pista. */
 export type AudioCodec = "aac_lc" | "opus";
 

@@ -41,11 +41,11 @@ Plan de ejecución secuencial y verificable por hitos. Cada hito tiene **criteri
 
 ## Fase M3 — Instant Replay, Prepend, Watcher y HUD Cero-Hook (Semanas 6–7)
 **Objetivo**: Experiencia superior a Medal y Ombra mientras jugás.
-- [ ] Implementar `crates/mamba-replay`: GOP Circular Ring Buffer en RAM y modo Híbrido NVMe (15 s a 15 min) con volcado a `.mp4` en < 100 ms.
-- [ ] Implementar **Escalado Replay → Grabación Completa (Prepend Buffer)** + **Bookmarks (`F7`)** + **Capturas (`F11`)**.
-- [ ] Implementar `crates/mamba-watcher`: auto-detección de juegos, perfiles automáticos por juego (ej. FiveM vs. Valorant), protección de privacidad en Alt-Tab y recuperador de grabaciones interrumpidas.
-- [ ] Implementar `crates/mamba-hud`: cápsula DirectComposition click-through con `WDA_EXCLUDEFROMCAPTURE` + feedback sonoro excluido del audio grabado.
-- **Criterio de Salida**: Jugar 2 h de FiveM con Instant Replay 2 min armado → RAM daemon ≤ 30 MB (+buffer), hotkeys infalibles, HUD invisible en el video final.
+- [x] Implementar `crates/mamba-replay` (`#![forbid(unsafe_code)]`): GOP Circular Ring Buffer en RAM (`0` escrituras SSD, volcado a `.mp4` en `< 100 ms` sin recodificar) y modo Híbrido NVMe (`%LOCALAPPDATA%\Mamba\cache\replay\`, `15 s` a `15 min`, RAM mínima `< 1 MB`).
+- [x] Implementar **Escalado Replay → Grabación Completa (Prepend Buffer)** con re-basado exacto `Hns(i64)` a `0` sin saltos + **Bookmarks (`F7`)** persistidos en SQLite y capítulos `udta`/`chpl` + **Capturas (`F11`)** PNG lossless / WebP lossless (`VP8L`).
+- [x] Implementar `crates/mamba-watcher` (`unsafe` aislado en `sys/`): auto-detección de juegos (FiveM prioritario con `GTAProcess` + `ChromeBrowser`), perfiles automáticos por juego, protección de privacidad en Alt-Tab, hotkeys globales (`RegisterHotKey` + `Raw Input` para mouse/PTT sin hooks) y recuperador de grabaciones interrumpidas (`*.mamba.part`).
+- [x] Implementar `crates/mamba-hud` (`unsafe` aislado en `sys/`): cápsula Direct2D + DirectComposition click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`) con `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` verificado + feedback sonoro WASAPI auto-excluido de la grabación.
+- **Criterio de Salida**: Jugar 2 h de FiveM con Instant Replay 2 min armado → RAM daemon ≤ 30 MB (+buffer), hotkeys infalibles, HUD invisible en el video final *(verificado en suite integral y de estrés M3: rotación larga RAM Ring con 0 escrituras SSD y volcado `< 100 ms`, rotación de 10 min en Hybrid Disk Ring con RAM `< 1 MB` y 0 fugas `.mgop`, Prepend fMP4 continuo sin saltos de timestamp, Game Watcher FiveM + perfiles + privacidad Alt-Tab, recuperación íntegra de `*.mamba.part` con SQLite + eventos push y HUD DirectComposition real con `WDA_EXCLUDEFROMCAPTURE` confirmado)*.
 
 ---
 

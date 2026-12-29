@@ -118,20 +118,30 @@ function main() {
     errores.push("fixtures/vectores_paridad.json no contiene vectores de 'costos.bitrate_discord'.");
   }
 
-  // Verificar presencia de contratos tipados de audio en Rust y TypeScript (Fase M2)
-  const tiposAudioRequeridos = [
+  // Verificar presencia de contratos tipados de audio (M2) y replay/watcher/eventos (M3)
+  const tiposRequeridos = [
     "ListAudioSessionsResult",
     "SetAudioChannelParams",
     "SetAudioChannelResult",
     "SetFivemModeParams",
     "SetFivemModeResult",
+    "SaveReplayParams",
+    "SaveReplayResult",
+    "AddBookmarkParams",
+    "AddBookmarkResult",
+    "ScreenshotParams",
+    "ScreenshotResult",
+    "GameDetectedEvent",
+    "ClipSavedEvent",
+    "StateChangedEvent",
+    "WarningEvent",
   ];
-  for (const tipo of tiposAudioRequeridos) {
+  for (const tipo of tiposRequeridos) {
     if (!rustSource.includes(`pub struct ${tipo}`)) {
-      errores.push(`[Audio IPC] Falta 'pub struct ${tipo}' en Rust (crates/mamba-common/src/ipc.rs)`);
+      errores.push(`[IPC Tipado] Falta 'pub struct ${tipo}' en Rust (crates/mamba-common/src/ipc.rs)`);
     }
     if (!tsSource.includes(`export interface ${tipo}`)) {
-      errores.push(`[Audio IPC] Falta 'export interface ${tipo}' en TypeScript (apps/mamba-ui/src/lib/ipc.ts)`);
+      errores.push(`[IPC Tipado] Falta 'export interface ${tipo}' en TypeScript (apps/mamba-ui/src/lib/ipc.ts)`);
     }
   }
 

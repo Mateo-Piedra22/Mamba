@@ -163,7 +163,35 @@ impl Default for AudioConfig {
     }
 }
 
-/// Atajos de teclado globales predeterminados.
+/// Esquina de pantalla donde se posiciona la cápsula HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HudCorner {
+    /// Esquina superior izquierda.
+    TopLeft,
+    /// Esquina superior derecha (valor por defecto).
+    #[default]
+    TopRight,
+    /// Esquina inferior izquierda.
+    BottomLeft,
+    /// Esquina inferior derecha.
+    BottomRight,
+}
+
+/// Escala visual de la cápsula HUD cero-hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HudScale {
+    /// Compacta (`S`).
+    Small,
+    /// Estándar (`M`, por defecto).
+    #[default]
+    Medium,
+    /// Grande (`L`).
+    Large,
+}
+
+/// Atajos de teclado y mouse globales predeterminados.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeysConfig {
     /// Atajo para guardar Instant Replay.
@@ -176,6 +204,9 @@ pub struct HotkeysConfig {
     pub screenshot: String,
     /// Atajo para abrir Mamba Studio UI.
     pub open_studio: String,
+    /// Tecla o botón de mouse opcional para sincronizar Push-to-Talk (ej. `"Mouse4"`, `"N"`).
+    #[serde(default)]
+    pub push_to_talk: Option<String>,
 }
 
 impl Default for HotkeysConfig {
@@ -186,6 +217,7 @@ impl Default for HotkeysConfig {
             add_bookmark: "F7".to_owned(),
             screenshot: "F11".to_owned(),
             open_studio: "Alt+M".to_owned(),
+            push_to_talk: None,
         }
     }
 }
@@ -220,6 +252,24 @@ pub struct HudConfig {
     pub opacity_pct: u8,
     /// Reproduce confirmaciones sonoras breves (excluidas de la grabación).
     pub sound_feedback: bool,
+    /// Volumen del feedback sonoro en porcentaje (`0..=100`).
+    #[serde(default = "default_hud_sound_volume_pct")]
+    pub sound_volume_pct: u8,
+    /// Esquina de pantalla donde se ubica la cápsula HUD.
+    #[serde(default)]
+    pub corner: HudCorner,
+    /// Desplazamiento horizontal en píxeles desde el borde.
+    #[serde(default = "default_hud_offset_px")]
+    pub offset_x: i32,
+    /// Desplazamiento vertical en píxeles desde el borde.
+    #[serde(default = "default_hud_offset_px")]
+    pub offset_y: i32,
+    /// Escala visual de la cápsula (`small`, `medium`, `large`).
+    #[serde(default)]
+    pub scale: HudScale,
+    /// Oculta la cápsula mientras el Replay está armado y solo aparece ante toasts o grabación.
+    #[serde(default)]
+    pub auto_hide_when_armed: bool,
 }
 
 impl Default for HudConfig {
@@ -228,6 +278,41 @@ impl Default for HudConfig {
             enabled: true,
             opacity_pct: 85,
             sound_feedback: true,
+            sound_volume_pct: default_hud_sound_volume_pct(),
+            corner: HudCorner::TopRight,
+            offset_x: default_hud_offset_px(),
+            offset_y: default_hud_offset_px(),
+            scale: HudScale::Medium,
+            auto_hide_when_armed: false,
+        }
+    }
+}
+
+const fn default_hud_sound_volume_pct() -> u8 {
+    60
+}
+
+const fn default_hud_offset_px() -> i32 {
+    20
+}
+
+/// Configuración del Game Watcher, perfiles automáticos y privacidad en Alt-Tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherConfig {
+    /// Habilita el cambio automático de perfiles al detectar un juego (FiveM prioritario).
+    pub auto_switch_profiles: bool,
+    /// Pausa/congela la captura cuando el juego objetivo pierde el foco (privacidad en Alt-Tab).
+    pub privacy_pause_on_alt_tab: bool,
+    /// Intervalo de sondeo del watcher en milisegundos (`100..=5000`).
+    pub poll_interval_ms: u32,
+}
+
+impl Default for WatcherConfig {
+    fn default() -> Self {
+        Self {
+            auto_switch_profiles: true,
+            privacy_pause_on_alt_tab: true,
+            poll_interval_ms: 500,
         }
     }
 }
@@ -267,6 +352,9 @@ pub struct MambaConfig {
     pub storage: StorageConfig,
     /// Ajustes de HUD y notificaciones sonoras.
     pub hud: HudConfig,
+    /// Ajustes del Game Watcher, perfiles automáticos y privacidad en Alt-Tab.
+    #[serde(default)]
+    pub watcher: WatcherConfig,
     /// Ajustes de actualizaciones in-app.
     pub updater: UpdaterConfig,
 }
@@ -281,6 +369,7 @@ impl Default for MambaConfig {
             hotkeys: HotkeysConfig::default(),
             storage: StorageConfig::default(),
             hud: HudConfig::default(),
+            watcher: WatcherConfig::default(),
             updater: UpdaterConfig::default(),
         }
     }
@@ -332,6 +421,18 @@ impl MambaConfig {
             return Err(MambaError::Validacion {
                 campo: "hud.opacity_pct".to_owned(),
                 detalle: "la opacidad del HUD debe estar entre 20 % y 100 %".to_owned(),
+            });
+        }
+        if self.hud.sound_volume_pct > 100 {
+            return Err(MambaError::Validacion {
+                campo: "hud.sound_volume_pct".to_owned(),
+                detalle: "el volumen del feedback sonoro debe estar entre 0 % y 100 %".to_owned(),
+            });
+        }
+        if !(100..=5_000).contains(&self.watcher.poll_interval_ms) {
+            return Err(MambaError::Validacion {
+                campo: "watcher.poll_interval_ms".to_owned(),
+                detalle: "el intervalo del watcher debe estar entre 100 y 5000 ms".to_owned(),
             });
         }
         Ok(())

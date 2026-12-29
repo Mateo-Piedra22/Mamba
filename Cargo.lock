@@ -1846,7 +1846,10 @@ dependencies = [
  "mamba-capture",
  "mamba-common",
  "mamba-encode",
+ "mamba-hud",
  "mamba-mux",
+ "mamba-replay",
+ "mamba-watcher",
  "resvg",
  "rusqlite",
  "serde",
@@ -1867,10 +1870,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mamba-hud"
+version = "0.1.0"
+dependencies = [
+ "mamba-common",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "mamba-mux"
 version = "0.1.0"
 dependencies = [
  "mamba-common",
+ "tracing",
+]
+
+[[package]]
+name = "mamba-replay"
+version = "0.1.0"
+dependencies = [
+ "mamba-common",
+ "serde",
  "tracing",
 ]
 
@@ -1884,6 +1905,18 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+]
+
+[[package]]
+name = "mamba-watcher"
+version = "0.1.0"
+dependencies = [
+ "mamba-common",
+ "regex",
+ "serde",
+ "toml 0.8.23",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
