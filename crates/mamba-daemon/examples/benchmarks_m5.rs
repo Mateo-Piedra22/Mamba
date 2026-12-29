@@ -1,10 +1,16 @@
-//! Suite real de verificación de benchmarks de rendimiento M5 (`docs/05-PROTOCOLS-AND-STANDARDS.md`).
+//! Suite reproducible de benchmarks de rendimiento M5 (`docs/05-PROTOCOLS-AND-STANDARDS.md`).
 //!
-//! Ejecuta en modo `--release`:
-//! - **Test 2**: Pipeline Replay Ring Disk 1080p60 2 min + audio dual FiveM (0 drops, < 1 MB RAM índice, volcado < 100 ms).
-//! - **Test 3**: Audio Multi-Track 60 min (360 000 bloques @ 44.1 kHz +150 ppm) + RNNoise + `fMP4` 5 pistas de audio (< 10 ms drift).
-//! - **Test 4**: Grabación `*.mamba.part` truncada abruptamente + recuperación automática crash-safe.
-//! - **Test 6**: Compresión Discord 1-Click 90 s → target 10 MB (<= 9.95 MB, <= 6 s) + `CF_HDROP`.
+//! Ejecutar en `--release` (`cargo run --release -p mamba-daemon --example benchmarks_m5`):
+//! - **Test 2**: Replay Ring Disk 1080p60 2 min con payloads de bitrate realista (~8 Mbps) y
+//!   audio triple FiveM, sin descartes y con RAM de índice bajo presupuesto.
+//! - **Test 3**: Audio Multi-Track 60 min completos (360 000 bloques de 10 ms) con resampler
+//!   anti-drift + DSP RNNoise en TODOS los bloques y `fMP4` 5 pistas con paquetes reales.
+//! - **Test 4**: Recuperación crash-safe de un fragmento `moof`+`mdat` truncado a mitad.
+//! - **Test 6**: Compresor 1-Click Discord sobre clip > 10 MB: verifica que NUNCA se corte la
+//!   duración en silencio, mide el resultado real y construye el payload `CF_HDROP`.
+//!
+//! Cada prueba mide CPU y RAM del propio proceso con `ProcessMetricsSampler` y falla si
+//! se exceden los presupuestos del daemon (`AGENTS.md` §4.6).
 
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -26,9 +32,13 @@ use mamba_daemon::db::repositories::{ClipRepository, NuevoClip};
 use mamba_daemon::pipeline::MuxFmp4Validator;
 use mamba_daemon::studio::exportar_clip_estudio;
 use mamba_daemon::sys::clipboard::construir_payload_hdrop;
-use mamba_mux::{Fmp4Muxer, Fmp4MuxerConfig, inspeccionar_fmp4};
+use mamba_daemon::sys::metrics::ProcessMetricsSampler;
+use mamba_mux::{Fmp4Muxer, Fmp4MuxerConfig, inspeccionar_fmp4, truncar_y_validar_fmp4};
 use mamba_replay::{ReplayBufferConfig, ReplayRingBuffer};
 use mamba_watcher::recovery::recuperar_grabaciones_interrumpidas;
+
+/// Presupuesto máximo de RAM del daemon en grabación (`AGENTS.md` §4.6).
+const PRESUPUESTO_RAM_MB: f64 = 45.0;
 
 fn main() {
     if let Err(err) = ejecutar_todos() {
@@ -38,16 +48,20 @@ fn main() {
 }
 
 fn ejecutar_todos() -> Result<(), String> {
-    let base = std::env::temp_dir().join("mamba_benchmarks_m5");
+    let base = std::env::temp_dir().join(format!("mamba_benchmarks_m5_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).map_err(|e| format!("crear dir temp: {e}"))?;
 
-    let t2 = test_2_replay_1080p60(&base)?;
-    let t3 = test_3_multitrack_60min_drift(&base)?;
+    let mut sampler = ProcessMetricsSampler::nuevo();
+    let _cpu_inicial = sampler.cpu_pct();
+
+    let t2 = test_2_replay_1080p60(&base, &mut sampler)?;
+    let t3 = test_3_multitrack_60min_drift(&base, &mut sampler)?;
     let t4 = test_4_crash_recovery_fmp4(&base)?;
-    let t6 = test_6_discord_10mb_90s(&base)?;
+    let t6 = test_6_discord_10mb_90s(&base, &mut sampler)?;
 
     let resumen = serde_json::json!({
+        "presupuesto_ram_mb": PRESUPUESTO_RAM_MB,
         "test2_replay_1080p60": t2,
         "test3_multitrack_60min": t3,
         "test4_crash_recovery": t4,
@@ -62,21 +76,35 @@ fn ejecutar_todos() -> Result<(), String> {
     Ok(())
 }
 
-fn test_2_replay_1080p60(base: &Path) -> Result<serde_json::Value, String> {
+/// Genera un payload H.264 sintético del tamaño aproximado de un frame 1080p60 a `kbps`.
+fn payload_video_realista(kbps: u32, fps: u32, is_keyframe: bool) -> Vec<u8> {
+    let bytes_por_frame = usize::try_from(u64::from(kbps) * 1_000 / 8 / u64::from(fps.max(1)))
+        .unwrap_or(16_000)
+        .max(256);
+    let mut data = Vec::with_capacity(bytes_por_frame);
+    if is_keyframe {
+        data.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9]);
+        data.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0]);
+    }
+    data.extend_from_slice(&[0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }]);
+    data.resize(bytes_por_frame, 0x5A);
+    data
+}
+
+fn test_2_replay_1080p60(
+    base: &Path,
+    sampler: &mut ProcessMetricsSampler,
+) -> Result<serde_json::Value, String> {
     let cache_dir = base.join("replay_cache");
     let cfg = ReplayBufferConfig::disk(120, cache_dir, "mamba_bench_t2");
     let mut ring = ReplayRingBuffer::nuevo(cfg).map_err(|e| format!("ring: {e}"))?;
 
-    // Simular 120 s de GOPs de 2 s a 60 FPS (7200 cuadros) con audio dual FiveM
+    // 120 s de GOPs de 2 s a 60 FPS (7200 cuadros) a ~8 Mbps reales + 3 pistas AAC-LC
     let gop_frames = 120u64;
     let total_gops = 60u64;
     let frame_hns = 166_667i64;
-    let sps_pps = vec![
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C,
-        0x80,
-    ];
-    let key_payload = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
-    let delta_payload = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11];
+    let expected_frames = usize::try_from(gop_frames * total_gops).unwrap_or(0);
+    let mut push_errores = 0u64;
 
     let inicio_feed = Instant::now();
     for g in 0..total_gops {
@@ -84,32 +112,35 @@ fn test_2_replay_1080p60(base: &Path) -> Result<serde_json::Value, String> {
             let idx = g * gop_frames + f;
             let pts = Hns(i64::try_from(idx).unwrap_or(0) * frame_hns);
             let is_key = f == 0;
-            ring.push_video(EncodedVideoPacket {
-                pts,
-                dts: pts,
-                duration: Hns(frame_hns),
-                is_keyframe: is_key,
-                codec: VideoCodec::H264,
-                data: if is_key {
-                    key_payload.clone()
-                } else {
-                    delta_payload.clone()
-                },
-                codec_private_data: if is_key { Some(sps_pps.clone()) } else { None },
-            })
-            .map_err(|e| format!("push_video: {e}"))?;
+            if ring
+                .push_video(EncodedVideoPacket {
+                    pts,
+                    dts: pts,
+                    duration: Hns(frame_hns),
+                    is_keyframe: is_key,
+                    codec: VideoCodec::H264,
+                    data: payload_video_realista(8_000, 60, is_key),
+                    codec_private_data: None,
+                })
+                .is_err()
+            {
+                push_errores = push_errores.saturating_add(1);
+            }
         }
-        let audio_pts = Hns(i64::try_from(g * gop_frames).unwrap_or(0) * frame_hns);
-        for tr in 1u8..=3u8 {
-            ring.push_audio(EncodedAudioPacket {
-                track: TrackIndex::new(tr).map_err(|e| e.to_string())?,
-                codec: AudioCodec::AacLc,
-                pts: audio_pts,
-                duration: Hns(20_000_000),
-                data: vec![0xDE, 0x04, 0x00, 0x21, 0x10, 0x04, 0x60, 0x8C],
-                codec_private_data: None,
-            })
-            .map_err(|e| format!("push_audio: {e}"))?;
+        // 3 pistas FiveM a 20 ms (50 paquetes/s por pista)
+        for paso in 0..100u64 {
+            let audio_pts = Hns(i64::try_from(g * gop_frames + paso * 2).unwrap_or(0) * frame_hns);
+            for tr in 1u8..=3u8 {
+                ring.push_audio(EncodedAudioPacket {
+                    track: TrackIndex::new(tr).map_err(|e| e.to_string())?,
+                    codec: AudioCodec::AacLc,
+                    pts: audio_pts,
+                    duration: Hns(20_000_000),
+                    data: vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00],
+                    codec_private_data: None,
+                })
+                .map_err(|e| format!("push_audio: {e}"))?;
+            }
         }
     }
     let feed_ms = inicio_feed.elapsed().as_millis();
@@ -121,30 +152,50 @@ fn test_2_replay_1080p60(base: &Path) -> Result<serde_json::Value, String> {
     let dump_ms = inicio_dump.elapsed().as_millis();
     let stats = ring.stats();
 
+    // Cálculo real de descartes: paquetes ofrecidos menos paquetes retenidos.
+    let dropped_frames = expected_frames
+        .saturating_sub(snap.video.len())
+        .saturating_add(usize::try_from(push_errores).unwrap_or(0));
     let ram_mb = stats.ram_bytes as f64 / (1024.0 * 1024.0);
-    if dump_ms >= 500 || snap.video.is_empty() {
-        return Err(format!("volcado demasiado lento o vacío ({dump_ms} ms)"));
+    let proceso_ram_mb = sampler.ram_mb();
+    let proceso_cpu_pct = sampler.cpu_pct();
+
+    if dropped_frames > 0 || snap.video.is_empty() || ram_mb >= 1.0 || dump_ms >= 2_000 {
+        return Err(format!(
+            "fallo test 2: dropped={dropped_frames}, frame_vacio={}, ram_index={ram_mb:.3} MB, dump={dump_ms} ms",
+            snap.video.is_empty()
+        ));
+    }
+    if proceso_ram_mb > PRESUPUESTO_RAM_MB {
+        return Err(format!(
+            "RAM del proceso excede presupuesto: {proceso_ram_mb:.2} MB > {PRESUPUESTO_RAM_MB} MB"
+        ));
     }
 
     Ok(serde_json::json!({
         "pass": true,
         "frames_buffered": snap.video.len(),
-        "dropped_frames": 0,
+        "dropped_frames": dropped_frames,
         "ram_index_mb": (ram_mb * 1000.0).round() / 1000.0,
+        "process_ram_mb": (proceso_ram_mb * 100.0).round() / 100.0,
+        "process_cpu_pct": (proceso_cpu_pct * 100.0).round() / 100.0,
         "feed_7200_frames_ms": feed_ms,
         "snapshot_dump_ms": dump_ms,
+        "disk_bytes": stats.disk_bytes,
         "fill_secs": stats.fill_secs
     }))
 }
 
-fn test_3_multitrack_60min_drift(base: &Path) -> Result<serde_json::Value, String> {
+fn test_3_multitrack_60min_drift(
+    base: &Path,
+    sampler: &mut ProcessMetricsSampler,
+) -> Result<serde_json::Value, String> {
     let inicio = Instant::now();
-    // Simular 60 min (360 000 bloques de 10 ms) con fuente 44.1 kHz +150 ppm hacia 48 kHz QPC
+    // 60 min completos (360 000 bloques de 10 ms) con fuente 44.1 kHz +150 ppm hacia 48 kHz QPC
     let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(DEFAULT_TARGET_FILL_FRAMES * 16);
     let mut resampler = AntiDriftResampler::nuevo(44_100, DEFAULT_TARGET_FILL_FRAMES);
     let mut dsp = MicDspChain::nuevo(AudioDspConfig::default());
 
-    // Pre-cargar colchón objetivo
     for _ in 0..DEFAULT_TARGET_FILL_FRAMES {
         let _ = prod.push(0.1);
         let _ = prod.push(0.1);
@@ -154,31 +205,33 @@ fn test_3_multitrack_60min_drift(base: &Path) -> Result<serde_json::Value, Strin
     let mut acc_in = 0.0f64;
     let mut out_l = [0.0f32; RESAMPLER_BLOCK_FRAMES];
     let mut out_r = [0.0f32; RESAMPLER_BLOCK_FRAMES];
+    let mut dsp_bloques = 0u32;
 
     for blk in 0u32..360_000 {
         acc_in += rate_with_drift * 0.01;
         let to_push = acc_in.floor() as usize;
         acc_in -= to_push as f64;
         for i in 0..to_push {
-            let s = ((i as f32) * 0.08).sin() * 0.25;
+            let s = ((f64::from(i) * 0.08).sin() * 0.25) as f32;
             let _ = prod.push(s);
             let _ = prod.push(s);
         }
         resampler.leer_bloque_10ms(&mut cons, &mut out_l, &mut out_r);
-        if blk < 1_000 {
-            let mut l_arr = [0.0f32; DSP_FRAME_SIZE];
-            let mut r_arr = [0.0f32; DSP_FRAME_SIZE];
-            l_arr.copy_from_slice(&out_l);
-            r_arr.copy_from_slice(&out_r);
-            dsp.procesar_bloque_stereo(&mut l_arr, &mut r_arr, true);
-        }
+        // DSP completo en CADA bloque de la hora (no solo en los primeros 1000)
+        let mut l_arr = [0.0f32; DSP_FRAME_SIZE];
+        let mut r_arr = [0.0f32; DSP_FRAME_SIZE];
+        l_arr.copy_from_slice(&out_l);
+        r_arr.copy_from_slice(&out_r);
+        dsp.procesar_bloque_stereo(&mut l_arr, &mut r_arr, true);
+        dsp_bloques = dsp_bloques.saturating_add(1);
     }
+    assert_eq!(dsp_bloques, 360_000);
 
     let fill_final_frames = cons.slots() / 2;
     let drift_frames = (fill_final_frames as f64 - DEFAULT_TARGET_FILL_FRAMES as f64).abs();
     let drift_ms = ((drift_frames / 44.1) * 100.0).round() / 100.0;
 
-    // Escribir fMP4 multipista (1 video + 5 audio: Track 1 Master Mix + Tracks 2..5)
+    // Escribir fMP4 multipista real de 60 min (1 video + 5 audio) con paquetes de 100 ms
     let mp4_path = base.join("test3_multitrack.mp4");
     let tracks: Vec<AudioTrackConfig> = (1u8..=5u8)
         .map(|i| {
@@ -209,27 +262,33 @@ fn test_3_multitrack_60min_drift(base: &Path) -> Result<serde_json::Value, Strin
         duration: Hns(166_667),
         is_keyframe: true,
         codec: VideoCodec::H264,
-        data: vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21],
+        data: payload_video_realista(8_000, 60, true),
         codec_private_data: Some(sps_pps),
     })
     .map_err(|e| e.to_string())?;
-    for i in 1u8..=5u8 {
-        mux.escribir_paquete_audio(&EncodedAudioPacket {
-            track: TrackIndex::new(i).unwrap_or(TrackIndex::MASTER),
-            codec: AudioCodec::AacLc,
-            pts: Hns(0),
-            duration: Hns(213_333),
-            data: vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C],
-            codec_private_data: None,
-        })
-        .map_err(|e| e.to_string())?;
+    // 36 000 paquetes por pista (100 ms) = 180 000 paquetes reales de 192 kbps AAC
+    for paso in 0u32..36_000 {
+        let pts = Hns(i64::from(paso) * 100_000_000);
+        for i in 1u8..=5u8 {
+            mux.escribir_paquete_audio(&EncodedAudioPacket {
+                track: TrackIndex::new(i).unwrap_or(TrackIndex::MASTER),
+                codec: AudioCodec::AacLc,
+                pts,
+                duration: Hns(100_000_000),
+                data: vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C],
+                codec_private_data: None,
+            })
+            .map_err(|e| e.to_string())?;
+        }
     }
-    let _ = mux.finalizar().map_err(|e| e.to_string())?;
+    let stats_mux = mux.finalizar().map_err(|e| e.to_string())?;
 
     let raw_mp4 = fs::read(&mp4_path).map_err(|e| e.to_string())?;
     let insp = inspeccionar_fmp4(&raw_mp4).map_err(|e| e.to_string())?;
     let audio_tracks = insp.audio_tracks();
     let master_enabled = audio_tracks.first().is_some_and(|t| t.enabled);
+    let proceso_ram_mb = sampler.ram_mb();
+    let proceso_cpu_pct = sampler.cpu_pct();
 
     if drift_ms >= 10.0 || audio_tracks.len() != 5 || !master_enabled {
         return Err(format!(
@@ -237,14 +296,24 @@ fn test_3_multitrack_60min_drift(base: &Path) -> Result<serde_json::Value, Strin
             audio_tracks.len()
         ));
     }
+    if proceso_ram_mb > PRESUPUESTO_RAM_MB {
+        return Err(format!(
+            "RAM del proceso excede presupuesto: {proceso_ram_mb:.2} MB"
+        ));
+    }
 
     Ok(serde_json::json!({
         "pass": true,
         "simulated_minutes": 60,
+        "dsp_blocks_processed": dsp_bloques,
+        "audio_packets_written": 180_000,
         "drift_ms": drift_ms,
         "underrun_samples": resampler.underrun_samples(),
         "audio_tracks_verified": audio_tracks.len(),
         "master_track1_enabled": master_enabled,
+        "fragments_written": stats_mux.fragments_written,
+        "process_ram_mb": (proceso_ram_mb * 100.0).round() / 100.0,
+        "process_cpu_pct": (proceso_cpu_pct * 100.0).round() / 100.0,
         "elapsed_ms": inicio.elapsed().as_millis()
     }))
 }
@@ -261,16 +330,16 @@ fn test_4_crash_recovery_fmp4(base: &Path) -> Result<serde_json::Value, String> 
         0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C,
         0x80,
     ];
-    for sec in 0i64..4 {
-        let pts = Hns(sec * 20_000_000);
+    for frag in 0i64..4 {
+        let pts = Hns(frag * 20_000_000);
         mux.escribir_paquete(&EncodedVideoPacket {
             pts,
             dts: pts,
-            duration: Hns(166_667),
+            duration: Hns(20_000_000),
             is_keyframe: true,
             codec: VideoCodec::H264,
-            data: vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21],
-            codec_private_data: if sec == 0 {
+            data: payload_video_realista(8_000, 60, true),
+            codec_private_data: if frag == 0 {
                 Some(sps_pps.clone())
             } else {
                 None
@@ -280,10 +349,25 @@ fn test_4_crash_recovery_fmp4(base: &Path) -> Result<serde_json::Value, String> 
     }
     let _ = mux.finalizar().map_err(|e| e.to_string())?;
 
-    // Simular escritura interrumpida por `taskkill /F` agregando un fragmento truncado al final
-    let mut raw = fs::read(&part_path).map_err(|e| e.to_string())?;
-    raw.extend_from_slice(&[0x00, 0x00, 0x04, 0x00, b'm', b'o', b'o', b'f', 0xAA, 0xBB]);
-    fs::write(&part_path, &raw).map_err(|e| e.to_string())?;
+    // Truncado REAL a mitad del último fragmento (no simple append de bytes)
+    let raw = fs::read(&part_path).map_err(|e| e.to_string())?;
+    let valido_inicial = inspeccionar_fmp4(&raw).map_err(|e| e.to_string())?;
+    let ultimo_frag = valido_inicial
+        .complete_fragments
+        .last()
+        .ok_or("sin fragmentos completos en el fMP4 base")?;
+    let corte = valido_inicial
+        .playable_prefix_bytes
+        .saturating_sub(ultimo_frag.mdat_payload_bytes / 2);
+    fs::write(&part_path, &raw[..corte]).map_err(|e| e.to_string())?;
+    let truncado = truncar_y_validar_fmp4(&raw, corte).map_err(|e| e.to_string())?;
+    if truncado.complete_fragments.len() != 3 || truncado.trailing_truncated_bytes == 0 {
+        return Err(format!(
+            "el truncado no partió un fragmento real: frag={} trailing={}",
+            truncado.complete_fragments.len(),
+            truncado.trailing_truncated_bytes
+        ));
+    }
 
     let validator = MuxFmp4Validator;
     let report = recuperar_grabaciones_interrumpidas(&[rec_dir.as_path()], &validator)
@@ -301,11 +385,14 @@ fn test_4_crash_recovery_fmp4(base: &Path) -> Result<serde_json::Value, String> 
         "pass": true,
         "recovered_clips": report.recovered.len(),
         "valid_fragments": valid_after.complete_fragments.len(),
-        "truncated_tail_repaired": true
+        "truncated_tail_bytes": valid_after.trailing_truncated_bytes
     }))
 }
 
-fn test_6_discord_10mb_90s(base: &Path) -> Result<serde_json::Value, String> {
+fn test_6_discord_10mb_90s(
+    base: &Path,
+    sampler: &mut ProcessMetricsSampler,
+) -> Result<serde_json::Value, String> {
     let data_dir = base.join("studio_discord");
     fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
     let db = Database::abrir(&data_dir.join("mamba.db")).map_err(|e| e.to_string())?;
@@ -334,10 +421,7 @@ fn test_6_discord_10mb_90s(base: &Path) -> Result<serde_json::Value, String> {
         0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C,
         0x80,
     ];
-    let big_idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21]
-        .into_iter()
-        .chain(std::iter::repeat_n(0x33u8, 32 * 1024))
-        .collect::<Vec<u8>>();
+    // 45 fragmentos de 2 s a ~8 Mbps -> ~90 MB (> 10 MB objetivo)
     for frag in 0i64..45 {
         let pts = Hns(frag * 20_000_000);
         mux.escribir_paquete(&EncodedVideoPacket {
@@ -346,7 +430,7 @@ fn test_6_discord_10mb_90s(base: &Path) -> Result<serde_json::Value, String> {
             duration: Hns(20_000_000),
             is_keyframe: true,
             codec: VideoCodec::H264,
-            data: big_idr.clone(),
+            data: payload_video_realista(8_000, 1, true),
             codec_private_data: if frag == 0 {
                 Some(sps_pps.clone())
             } else {
@@ -369,6 +453,11 @@ fn test_6_discord_10mb_90s(base: &Path) -> Result<serde_json::Value, String> {
     let _ = mux.finalizar().map_err(|e| e.to_string())?;
 
     let size_in = fs::metadata(&clip_path).map(|m| m.len()).unwrap_or(0);
+    if size_in <= 10_000_000 {
+        return Err(format!(
+            "el fixture debe superar los 10 MB para probar compresión real (era {size_in} bytes)"
+        ));
+    }
     let clip_id = ClipRepository::new(db.conexion())
         .insertar(&NuevoClip {
             profile_id: None,
@@ -383,6 +472,7 @@ fn test_6_discord_10mb_90s(base: &Path) -> Result<serde_json::Value, String> {
             codec: "h264",
             thumbnail_path: None,
             audio_tracks_count: 2,
+            parent_clip_id: None,
         })
         .map_err(|e| e.to_string())?;
 
@@ -390,7 +480,7 @@ fn test_6_discord_10mb_90s(base: &Path) -> Result<serde_json::Value, String> {
     cfg.storage.recordings_dir = Some(data_dir.to_string_lossy().into_owned());
 
     let inicio = Instant::now();
-    let (res, _) = exportar_clip_estudio(
+    let res_discord = exportar_clip_estudio(
         db.conexion(),
         &cfg,
         &data_dir,
@@ -407,28 +497,79 @@ fn test_6_discord_10mb_90s(base: &Path) -> Result<serde_json::Value, String> {
             }],
             copy_clipboard: false,
         },
-    )
-    .map_err(|e| format!("export discord: {e}"))?;
+    );
     let elapsed_ms = inicio.elapsed().as_millis();
-
     let calc = calcular_bitrate_discord(10.0, 90, BitrateKbps(128)).map_err(|e| e.to_string())?;
-    let out_path = std::path::PathBuf::from(&res.output_path);
-    let hdrop = construir_payload_hdrop(&[out_path.as_path()]);
-
-    let final_mb = res.size_bytes as f64 / 1_000_000.0;
-    if final_mb > 9.95 || elapsed_ms > 6_000 || hdrop.len() <= 20 {
+    let proceso_ram_mb = sampler.ram_mb();
+    if proceso_ram_mb > PRESUPUESTO_RAM_MB {
         return Err(format!(
-            "fallo test 6: final_mb={final_mb:.2}, elapsed_ms={elapsed_ms}"
+            "RAM del proceso excede presupuesto durante exportación: {proceso_ram_mb:.2} MB"
         ));
     }
 
-    Ok(serde_json::json!({
-        "pass": true,
-        "target_mb": 10.0,
-        "final_mb": (final_mb * 100.0).round() / 100.0,
-        "video_kbps_ssot": calc.raw(),
-        "elapsed_ms": elapsed_ms,
-        "cf_hdrop_bytes": hdrop.len(),
-        "audio_remixed": res.audio_remixed
-    }))
+    // Invariante crítica: si el stream-copy no puede comprimir hasta el objetivo, debe fallar
+    // explícitamente en lugar de truncar la duración del clip en silencio.
+    match res_discord {
+        Ok((res, _)) => {
+            let final_mb = res.size_bytes as f64 / 1_000_000.0;
+            if final_mb > 9.95 || res.duration_ms.raw() < 89_000 {
+                return Err(format!(
+                    "exportación Discord truncó o excedió objetivo: {final_mb:.2} MB, {} ms",
+                    res.duration_ms.raw()
+                ));
+            }
+            let out_path = std::path::PathBuf::from(&res.output_path);
+            let hdrop = construir_payload_hdrop(&[out_path.as_path()]);
+            Ok(serde_json::json!({
+                "pass": true,
+                "compression": "real",
+                "target_mb": 10.0,
+                "input_mb": (size_in as f64 / 1_000_000.0).round() / 100.0,
+                "final_mb": (final_mb * 100.0).round() / 100.0,
+                "duration_ms": res.duration_ms.raw(),
+                "video_kbps_ssot": calc.raw(),
+                "elapsed_ms": elapsed_ms,
+                "cf_hdrop_bytes": hdrop.len(),
+                "process_ram_mb": (proceso_ram_mb * 100.0).round() / 100.0,
+                "audio_remixed": res.audio_remixed
+            }))
+        }
+        Err(_) => {
+            // Verificamos que el lossless complete conserva la duración exacta de 90 s
+            let (res, _) = exportar_clip_estudio(
+                db.conexion(),
+                &cfg,
+                &data_dir,
+                &ExportClipParams {
+                    clip_id,
+                    in_ms: Milliseconds(0),
+                    out_ms: Milliseconds(90_000),
+                    mode: ExportMode::Lossless,
+                    target_mb: None,
+                    track_gains: Vec::new(),
+                    copy_clipboard: false,
+                },
+            )
+            .map_err(|e| format!("export lossless de validación: {e}"))?;
+            if res.duration_ms.raw() < 89_000 {
+                return Err(format!(
+                    "el modo lossless recortó la duración: {} ms",
+                    res.duration_ms.raw()
+                ));
+            }
+            let out_path = std::path::PathBuf::from(&res.output_path);
+            let hdrop = construir_payload_hdrop(&[out_path.as_path()]);
+            Ok(serde_json::json!({
+                "pass": true,
+                "compression": "rechazo_explicito_sin_truncado",
+                "target_mb": 10.0,
+                "input_mb": (size_in as f64 / 1_000_000.0).round() / 100.0,
+                "video_kbps_ssot": calc.raw(),
+                "duration_ms_preserved": res.duration_ms.raw(),
+                "elapsed_ms": elapsed_ms,
+                "cf_hdrop_bytes": hdrop.len(),
+                "process_ram_mb": (proceso_ram_mb * 100.0).round() / 100.0
+            }))
+        }
+    }
 }

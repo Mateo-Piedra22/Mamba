@@ -14,7 +14,10 @@ use mamba_common::config::{
 };
 use mamba_common::error::MambaError;
 use mamba_common::ipc::FivemAudioMode;
+use mamba_common::paths::validar_fuera_de_onedrive;
 use mamba_common::types::BitrateKbps;
+
+use crate::archivos::validar_ruta_salida;
 use serde_json::Value;
 
 fn error_campo(campo: &str, detalle: impl Into<String>) -> MambaError {
@@ -325,17 +328,11 @@ pub fn aplicar_parche_config(
                         nueva.storage.recordings_dir = None;
                     } else {
                         let ruta = Path::new(limpio);
-                        if !ruta.is_absolute() {
-                            return Err(error_campo(
-                                "storage.recordings_dir",
-                                "la carpeta de grabaciones debe ser una ruta absoluta",
-                            ));
+                        if let Err(err) = validar_ruta_salida(ruta) {
+                            return Err(error_campo("storage.recordings_dir", err.to_string()));
                         }
-                        if limpio.to_ascii_lowercase().contains("onedrive") {
-                            return Err(error_campo(
-                                "storage.recordings_dir",
-                                "no se permite guardar grabaciones dentro de OneDrive",
-                            ));
+                        if let Err(err) = validar_fuera_de_onedrive(ruta, &[]) {
+                            return Err(error_campo("storage.recordings_dir", err.to_string()));
                         }
                         nueva.storage.recordings_dir = Some(limpio.to_owned());
                     }
@@ -353,7 +350,8 @@ pub fn aplicar_parche_config(
                 .map_err(|_| error_campo("storage.max_quota_gb", "fuera de rango"))?;
         }
         if let Some(days) = leer_u64(storage, "max_age_days", "storage")? {
-            nueva.storage.max_age_days = u32::try_from(days.clamp(1, 3_650))
+            // 0 desactiva explícitamente la limpieza por antigüedad (ver StorageConfig).
+            nueva.storage.max_age_days = u32::try_from(days.clamp(0, 3_650))
                 .map_err(|_| error_campo("storage.max_age_days", "fuera de rango"))?;
         }
     }
@@ -503,6 +501,31 @@ mod tests {
         assert!(aplicar_parche_config(&original, &patch).is_err());
         let patch2 = json!({ "video": { "fps": "60" } });
         assert!(aplicar_parche_config(&original, &patch2).is_err());
+    }
+
+    #[test]
+    fn valida_carpeta_de_grabaciones_anti_onedrive_y_retencion_cero() {
+        let original = MambaConfig::default();
+        let rechazada = json!({
+            "storage": { "recordings_dir": r"C:\Users\Mateo\OneDrive\Videos\Mamba" }
+        });
+        assert!(aplicar_parche_config(&original, &rechazada).is_err());
+        let relativa = json!({ "storage": { "recordings_dir": "Videos/Mamba" } });
+        assert!(aplicar_parche_config(&original, &relativa).is_err());
+
+        let valida = json!({
+            "storage": {
+                "recordings_dir": r"C:\Users\Mateo\Videos\Mamba",
+                "max_age_days": 0,
+                "max_quota_gb": 25
+            }
+        });
+        let res = aplicar_parche_config(&original, &valida);
+        assert!(res.is_ok());
+        if let Ok((nueva, _)) = res {
+            assert_eq!(nueva.storage.max_age_days, 0);
+            assert_eq!(nueva.storage.max_quota_gb, 25);
+        }
     }
 
     #[test]
