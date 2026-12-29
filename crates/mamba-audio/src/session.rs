@@ -13,7 +13,7 @@ use mamba_common::ipc::FivemAudioMode;
 use mamba_common::types::{Decibels, Hns, Pid};
 use tracing::{debug, warn};
 
-use crate::audio_encoder::{AudioTrackEncoder, PortableAudioEncoder};
+use crate::audio_encoder::AudioTrackEncoder;
 use crate::dsp::MicDspChain;
 use crate::engine::{AudioPacketCallback, VuSharedSink};
 use crate::families::{ProcessFamilyResolver, RebindPlan};
@@ -398,46 +398,37 @@ fn reenganchar_procesos_nuevos(
     }
 }
 
-/// Crea el codificador apropiado para una pista (AAC-LC MFT nativo en Windows u Opus portable).
+/// Crea el codificador real para una pista.
+///
+/// En builds de producción nunca se escribe payload sintético: si el MFT AAC-LC no está
+/// disponible o se solicita Opus (sin encoder real integrado), devuelve error tipado.
 pub fn crear_codificador_pista(
     tcfg: &AudioTrackConfig,
 ) -> Result<Box<dyn AudioTrackEncoder>, MambaError> {
+    tcfg.validar()?;
     match tcfg.codec {
         AudioCodec::AacLc => {
             #[cfg(windows)]
             {
-                match MfAacEncoder::nuevo(tcfg.track, tcfg.name.clone(), tcfg.bitrate_kbps) {
-                    Ok(enc) => Ok(Box::new(enc)),
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            track = tcfg.track.raw(),
-                            "AAC MFT no disponible; usando fallback portable para pista"
-                        );
-                        Ok(Box::new(PortableAudioEncoder::nuevo(
-                            tcfg.track,
-                            tcfg.name.clone(),
-                            tcfg.codec,
-                            tcfg.bitrate_kbps,
-                        )?))
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                Ok(Box::new(PortableAudioEncoder::nuevo(
+                Ok(Box::new(MfAacEncoder::nuevo(
                     tcfg.track,
                     tcfg.name.clone(),
-                    tcfg.codec,
                     tcfg.bitrate_kbps,
                 )?))
             }
+            #[cfg(not(windows))]
+            {
+                Err(MambaError::Audio {
+                    detalle: "AAC-LC real requiere Windows Media Foundation MFT; \
+                              no se escribe audio sintético en producción"
+                        .to_owned(),
+                })
+            }
         }
-        AudioCodec::Opus => Ok(Box::new(PortableAudioEncoder::nuevo(
-            tcfg.track,
-            tcfg.name.clone(),
-            AudioCodec::Opus,
-            tcfg.bitrate_kbps,
-        )?)),
+        AudioCodec::Opus => Err(MambaError::Audio {
+            detalle: "Opus no está disponible: no hay encoder Opus real integrado y no se \
+                      escribe un paquete sintético en producción"
+                .to_owned(),
+        }),
     }
 }

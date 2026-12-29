@@ -24,7 +24,9 @@ pub mod session;
 #[cfg(windows)]
 pub mod sys;
 
-pub use audio_encoder::{AudioTrackEncoder, PortableAudioEncoder};
+#[cfg(any(test, feature = "fake-encoder"))]
+pub use audio_encoder::FakeAudioEncoder;
+pub use audio_encoder::{AudioTrackEncoder, duracion_frame_aac_48k_hns};
 pub use dsp::{DSP_FRAME_SIZE, MicDspChain, TruePeakLimiter};
 pub use engine::{
     AudioEngine, AudioPacketCallback, AudioSessionEnumerator, DEFAULT_TRACK_NAMES,

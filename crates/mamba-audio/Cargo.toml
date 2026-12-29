@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Habilita el codificador sintético determinista solo para benchmarks/tests sin hardware de audio.
+fake-encoder = []
+
 [lints]
 workspace = true
 

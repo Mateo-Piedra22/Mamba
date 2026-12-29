@@ -4,10 +4,12 @@
 //! `AvRevertMmThreadCharacteristics`, `CloseHandle`, `MFShutdown`, `CoTaskMemFree`)
 //! incluso ante retornos tempranos con `?`.
 
+use std::sync::OnceLock;
+
 use mamba_common::error::MambaError;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFMediaBuffer, MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    IMFActivate, IMFMediaBuffer, MF_VERSION, MFSTARTUP_NOSOCKET, MFStartup,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -23,7 +25,7 @@ pub struct AudioComGuard {
 }
 
 impl AudioComGuard {
-    /// Inicializa COM MTA en el hilo actual aceptando `RPC_E_CHANGED_MODE`.
+    /// Inicializa COM MTA en el hilo actual; rechaza hilos ya inicializados en STA.
     pub fn inicializar() -> Result<Self, MambaError> {
         // SAFETY: `CoInitializeEx` en modo MTA es seguro por hilo y balanceado en `Drop`.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -31,10 +33,9 @@ impl AudioComGuard {
             Ok(Self {
                 debe_desinicializar: true,
             })
-        } else if hr.0 == -2_147_417_850 {
-            // RPC_E_CHANGED_MODE: el hilo ya inicializó COM con otro apartamento
-            Ok(Self {
-                debe_desinicializar: false,
+        } else if hr == RPC_E_CHANGED_MODE {
+            Err(MambaError::Audio {
+                detalle: "CoInitializeEx RPC_E_CHANGED_MODE: el hilo de audio ya está inicializado en STA; se requiere apartamento MTA".to_owned(),
             })
         } else {
             Err(MambaError::Audio {
@@ -100,15 +101,22 @@ impl Drop for Win32HandleGuard {
     }
 }
 
-/// Guarda RAII para sesión de Media Foundation en el codificador AAC-LC.
+/// Resultado único de `MFStartup` para todo el proceso (evita `MFShutdown` por encoder).
+static MF_INICIALIZADO: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// Guarda RAII para sesión de Media Foundation compartida por todos los codificadores AAC-LC.
 pub struct MfAudioGuard;
 
 impl MfAudioGuard {
-    /// Inicia Media Foundation sin Winsock (`MFSTARTUP_NOSOCKET`).
+    /// Inicia Media Foundation sin Winsock (`MFSTARTUP_NOSOCKET`) una única vez por proceso.
     pub fn iniciar() -> Result<Self, MambaError> {
-        // SAFETY: `MFStartup` mantiene refcount interno seguro entre hilos, balanceado en `Drop`.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(|e| MambaError::Audio {
-            detalle: format!("MFStartup falló al inicializar codificador de audio: {e}"),
+        let resultado = MF_INICIALIZADO.get_or_init(|| {
+            // SAFETY: `MFStartup` se invoca una sola vez y permanece activo durante todo el proceso.
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .map_err(|e| format!("MFStartup falló al inicializar codificador de audio: {e}"))
+        });
+        resultado.as_ref().map_err(|detalle| MambaError::Audio {
+            detalle: detalle.clone(),
         })?;
         Ok(Self)
     }
@@ -116,8 +124,7 @@ impl MfAudioGuard {
 
 impl Drop for MfAudioGuard {
     fn drop(&mut self) {
-        // SAFETY: balancea la llamada previa a `MFStartup`.
-        let _ = unsafe { MFShutdown() };
+        // La sesión Media Foundation es global del proceso: no se hace `MFShutdown` por pista.
     }
 }
 
@@ -160,13 +167,14 @@ impl<'a> MfAudioBufferLock<'a> {
     }
 
     /// Vista mutable de toda la capacidad del buffer para escribir PCM16.
-    #[must_use]
-    pub fn as_mut_capacity_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_capacity_slice(&mut self) -> Result<&mut [u8], MambaError> {
         if self.ptr.is_null() || self.max_len == 0 {
-            return &mut [];
+            return Err(MambaError::Audio {
+                detalle: "IMFMediaBuffer::Lock devolvió puntero nulo o capacidad 0".to_owned(),
+            });
         }
         // SAFETY: `self.ptr` está bloqueado de forma exclusiva con capacidad `max_len`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.max_len) }
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.max_len) })
     }
 }
 

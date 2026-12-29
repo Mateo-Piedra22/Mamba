@@ -1,16 +1,15 @@
-//! Puertos hexagonales de codificación de audio (AAC-LC / Opus) y adaptador determinista Fake/Opus.
+//! Puertos hexagonales de codificación de audio (AAC-LC / Opus) y adaptador determinista de pruebas.
 //!
 //! Permite codificar cada una de las hasta 6 pistas del mezclador (`48 kHz Float32 Stereo`)
 //! a paquetes [`EncodedAudioPacket`] listos para [`mamba_mux`], con adaptador real Windows
-//! Media Foundation AAC-LC MFT en [`crate::sys::aac_mft`] y adaptadores portables para Opus y CI.
+//! Media Foundation AAC-LC MFT en [`crate::sys::aac_mft`]. El codificador sintético
+//! [`FakeAudioEncoder`] queda aislado exclusivamente para pruebas (`cfg(test)` / feature
+//! `fake-encoder`) y nunca se instancia en builds de producción.
 
-use mamba_common::audio::{
-    AudioCodec, AudioTrackConfig, EncodedAudioPacket, aac_lc_48k_stereo_specific_config,
-    opus_48k_stereo_dops_config,
-};
-use mamba_common::constants::{AUDIO_SAMPLE_RATE_HZ, HNS_PER_SECOND};
+use mamba_common::audio::{AudioCodec, AudioTrackConfig, EncodedAudioPacket};
+use mamba_common::constants::AUDIO_SAMPLE_RATE_HZ;
 use mamba_common::error::MambaError;
-use mamba_common::types::{BitrateKbps, Hns, TrackIndex};
+use mamba_common::types::{BitrateKbps, Hns, Samples, TrackIndex};
 
 /// Puerto hexagonal para codificar bloques PCM Float32 estéreo 48 kHz de una pista en paquetes comprimidos.
 pub trait AudioTrackEncoder {
@@ -29,19 +28,23 @@ pub trait AudioTrackEncoder {
     fn drain(&mut self) -> Result<Vec<EncodedAudioPacket>, MambaError>;
 }
 
-/// Codificador de referencia ligero / Opus packetizer (genera frames Opus SILK/CELT válidos de 20 ms
-/// o frames AAC sintéticos deterministas en pruebas sin Media Foundation).
-pub struct PortableAudioEncoder {
+/// Codificador sintético determinista exclusivo de pruebas/benchmarks sin hardware de audio.
+///
+/// Genera payloads ficticios (NO decodificables) y está vetado de builds de producción:
+/// [`crate::session::crear_codificador_pista`] devuelve error tipado si falta un encoder real.
+#[cfg(any(test, feature = "fake-encoder"))]
+pub struct FakeAudioEncoder {
     config: AudioTrackConfig,
     frame_samples: usize,
     pending_l: Vec<f32>,
     pending_r: Vec<f32>,
-    next_pts: Option<Hns>,
+    start_pts: Option<Hns>,
     frame_index: u64,
 }
 
-impl PortableAudioEncoder {
-    /// Crea un codificador portable (Opus 20 ms = 960 muestras o AAC-LC 1024 muestras) para una pista.
+#[cfg(any(test, feature = "fake-encoder"))]
+impl FakeAudioEncoder {
+    /// Crea un codificador sintético (AAC-LC 1024 muestras o formato de prueba por codec).
     pub fn nuevo(
         track: TrackIndex,
         name: impl Into<String>,
@@ -56,16 +59,24 @@ impl PortableAudioEncoder {
             frame_samples,
             pending_l: Vec::with_capacity(frame_samples * 2),
             pending_r: Vec::with_capacity(frame_samples * 2),
-            next_pts: None,
+            start_pts: None,
             frame_index: 0,
         })
     }
 
-    fn frame_duration_hns(&self) -> Hns {
-        let num = i128::from(self.frame_samples as u64) * i128::from(HNS_PER_SECOND);
-        let den = i128::from(AUDIO_SAMPLE_RATE_HZ);
-        let raw = i64::try_from(num / den).unwrap_or(200_000);
-        Hns(raw)
+    /// Marca temporal exacta del inicio del frame `index` calculada con aritmética entera.
+    fn pts_de_frame(&self, index: u64) -> Hns {
+        let inicio = self.start_pts.unwrap_or(Hns::ZERO);
+        let muestras = Samples(index.saturating_mul(self.frame_samples as u64));
+        let offset = muestras.to_hns(AUDIO_SAMPLE_RATE_HZ).unwrap_or(Hns::ZERO);
+        inicio.checked_add(offset).unwrap_or(inicio)
+    }
+
+    /// Duración exacta del frame `index` como diferencia de fronteras (sin truncamiento acumulado).
+    fn duracion_de_frame(&self, index: u64) -> Hns {
+        let inicio = self.pts_de_frame(index);
+        let fin = self.pts_de_frame(index.saturating_add(1));
+        fin.checked_sub(inicio).unwrap_or(Hns(200_000))
     }
 
     fn empaquetar_frame(&mut self, l: &[f32], r: &[f32], pts: Hns) -> EncodedAudioPacket {
@@ -76,35 +87,30 @@ impl PortableAudioEncoder {
             .sum::<f32>()
             / (l.len().max(1) as f32 * 2.0);
         let rms_u8 = (energy.sqrt().clamp(0.0, 1.0) * 255.0) as u8;
-        let idx_byte = (self.frame_index & 0xFF) as u8;
+        let index = self.frame_index;
+        let idx_byte = (index & 0xFF) as u8;
         self.frame_index = self.frame_index.saturating_add(1);
+        let duration = self.duracion_de_frame(index);
 
-        let (data, priv_data) = match self.config.codec {
-            AudioCodec::Opus => {
-                // TOC byte RFC 6716: config=31 (CELT FB 20 ms), stereo=1, code=0 (1 frame) -> 0xFC
-                // Paquete CELT mínimo válido de 20 ms
-                let pkt = vec![0xFC, rms_u8, idx_byte, 0x00, 0x00, 0x00, 0x00, 0x00];
-                (pkt, Some(opus_48k_stereo_dops_config().to_vec()))
-            }
-            AudioCodec::AacLc => {
-                // Frame sintético determinista para pruebas CI sin MFT
-                let pkt = vec![0x21, 0x10, self.config.track.raw(), rms_u8, idx_byte, 0x00];
-                (pkt, Some(aac_lc_48k_stereo_specific_config().to_vec()))
-            }
+        // Payload sintético exclusivo de pruebas (no es AAC ni Opus decodificable).
+        let data = match self.config.codec {
+            AudioCodec::Opus => vec![0xFC, rms_u8, idx_byte, 0x00, 0x00, 0x00, 0x00, 0x00],
+            AudioCodec::AacLc => vec![0x21, 0x10, self.config.track.raw(), rms_u8, idx_byte, 0x00],
         };
 
         EncodedAudioPacket {
             track: self.config.track,
             pts,
-            duration: self.frame_duration_hns(),
+            duration,
             codec: self.config.codec,
             data,
-            codec_private_data: priv_data,
+            codec_private_data: Some(self.config.codec_private_data.clone()),
         }
     }
 }
 
-impl AudioTrackEncoder for PortableAudioEncoder {
+#[cfg(any(test, feature = "fake-encoder"))]
+impl AudioTrackEncoder for FakeAudioEncoder {
     fn track_config(&self) -> AudioTrackConfig {
         self.config.clone()
     }
@@ -116,19 +122,18 @@ impl AudioTrackEncoder for PortableAudioEncoder {
         pts: Hns,
     ) -> Result<Vec<EncodedAudioPacket>, MambaError> {
         let len = left.len().min(right.len());
-        if self.next_pts.is_none() {
-            self.next_pts = Some(pts);
+        if self.start_pts.is_none() {
+            self.start_pts = Some(pts);
         }
         self.pending_l.extend_from_slice(&left[..len]);
         self.pending_r.extend_from_slice(&right[..len]);
 
         let mut packets = Vec::new();
-        let dur = self.frame_duration_hns();
         while self.pending_l.len() >= self.frame_samples {
+            let index = self.frame_index;
+            let frame_pts = self.pts_de_frame(index);
             let l_frame: Vec<f32> = self.pending_l.drain(..self.frame_samples).collect();
             let r_frame: Vec<f32> = self.pending_r.drain(..self.frame_samples).collect();
-            let frame_pts = self.next_pts.unwrap_or(pts);
-            self.next_pts = Some(frame_pts.checked_add(dur).unwrap_or(frame_pts));
             packets.push(self.empaquetar_frame(&l_frame, &r_frame, frame_pts));
         }
         Ok(packets)
@@ -140,9 +145,10 @@ impl AudioTrackEncoder for PortableAudioEncoder {
         }
         self.pending_l.resize(self.frame_samples, 0.0);
         self.pending_r.resize(self.frame_samples, 0.0);
+        let index = self.frame_index;
+        let frame_pts = self.pts_de_frame(index);
         let l_frame: Vec<f32> = std::mem::take(&mut self.pending_l);
         let r_frame: Vec<f32> = std::mem::take(&mut self.pending_r);
-        let frame_pts = self.next_pts.unwrap_or(Hns::ZERO);
         Ok(vec![self.empaquetar_frame(&l_frame, &r_frame, frame_pts)])
     }
 }
@@ -161,6 +167,18 @@ pub fn float32_planar_a_pcm16_intercalado(left: &[f32], right: &[f32], dst: &mut
     }
 }
 
+/// Duración exacta en HNS entre dos fronteras de bloque AAC-LC de 1024 muestras a 48 kHz.
+#[must_use]
+pub fn duracion_frame_aac_48k_hns(frames_previos: u64) -> Hns {
+    let a = Samples(frames_previos.saturating_mul(1024))
+        .to_hns(AUDIO_SAMPLE_RATE_HZ)
+        .unwrap_or(Hns::ZERO);
+    let b = Samples(frames_previos.saturating_add(1).saturating_mul(1024))
+        .to_hns(AUDIO_SAMPLE_RATE_HZ)
+        .unwrap_or(Hns::ZERO);
+    b.checked_sub(a).unwrap_or(Hns(213_333))
+}
+
 #[inline]
 fn float_a_i16(sample: f32) -> i16 {
     if !sample.is_finite() {
@@ -170,5 +188,57 @@ fn float_a_i16(sample: f32) -> i16 {
     #[allow(clippy::cast_possible_truncation)]
     {
         scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_encoder_timestamps_exactos_sin_drift() -> Result<(), MambaError> {
+        let mut encoder = FakeAudioEncoder::nuevo(
+            TrackIndex::new(1)?,
+            "Master",
+            AudioCodec::AacLc,
+            BitrateKbps(192),
+        )?;
+        let silencio = vec![0.0f32; 480];
+        let mut paquetes = Vec::new();
+        // 7 * 480 = 3360 muestras -> 3 frames AAC de 1024 muestras completos.
+        for _ in 0..7 {
+            paquetes.extend(encoder.encode_block(&silencio, &silencio, Hns(1_000_000))?);
+        }
+        assert_eq!(paquetes.len(), 3);
+        assert_eq!(paquetes[0].pts, Hns(1_000_000));
+        assert_eq!(paquetes[0].duration, Hns(213_333));
+        assert_eq!(paquetes[1].pts, Hns(1_213_333));
+        assert_eq!(paquetes[1].duration, Hns(213_333));
+        assert_eq!(paquetes[2].pts, Hns(1_426_666));
+        assert_eq!(paquetes[2].duration, Hns(213_334));
+        let mut muestras_totales = 0i64;
+        for paquete in &paquetes {
+            muestras_totales += paquete.duration.raw();
+            let _ = paquete;
+        }
+        // Tres frames AAC suman exactamente el tiempo de 3072 muestras.
+        let exacto = Samples(3072)
+            .to_hns(AUDIO_SAMPLE_RATE_HZ)
+            .unwrap_or(Hns::ZERO)
+            .raw();
+        assert_eq!(muestras_totales, exacto);
+        Ok(())
+    }
+
+    #[test]
+    fn duracion_aac_alterna_sin_truncamiento_acumulado() {
+        let total: i64 = (0..1000u64)
+            .map(|i| duracion_frame_aac_48k_hns(i).raw())
+            .sum();
+        let esperado = Samples(1024 * 1000)
+            .to_hns(AUDIO_SAMPLE_RATE_HZ)
+            .unwrap_or(Hns::ZERO)
+            .raw();
+        assert_eq!(total, esperado);
     }
 }
