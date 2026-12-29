@@ -135,8 +135,11 @@ fn run() -> Result<()> {
             if cli.headless {
                 return Err(anyhow::anyhow!("{err}"));
             }
-            // Segundo lanzamiento: abrir/enfocar Mamba Studio en lugar de fallar en silencio.
-            if let Err(ui_err) = ui_launcher::abrir_interfaz_ui() {
+            // Segundo lanzamiento: sólo abrir/enfocar Studio si se pidió explícitamente
+            // (accesos directos usan --open-ui). Evita cascadas cuando la UI autoinicia el daemon.
+            if cli.open_ui
+                && let Err(ui_err) = ui_launcher::abrir_interfaz_ui()
+            {
                 reportar_error_fatal(&format!(
                     "Mamba ya está en ejecución, pero no se pudo abrir Mamba Studio: {ui_err}"
                 ));
