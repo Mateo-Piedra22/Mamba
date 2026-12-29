@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" role="img" aria-label="Mamba Mark">
+  <defs>
+    <linearGradient id="mamba-bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14191F"/>
+      <stop offset="100%" stop-color="#080A0D"/>
+    </linearGradient>
+    <linearGradient id="mamba-venom" x1="28" y1="24" x2="100" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34F59A"/>
+      <stop offset="55%" stop-color="#00E676"/>
+      <stop offset="100%" stop-color="#00A859"/>
+    </linearGradient>
+    <linearGradient id="mamba-edge" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2A343E"/>
+      <stop offset="100%" stop-color="#11161B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle Base -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#mamba-bg)" stroke="url(#mamba-edge)" stroke-width="2"/>
+
+  <!-- Geometric Viper Shield / M-Fang Emblem -->
+  <path d="M30 34L48 26L64 56L80 26L98 34L88 94L76 102L78 58L64 82L50 58L52 102L40 94L30 34Z" fill="url(#mamba-venom)"/>
+
+  <!-- Inner Precision Cutout / Record Pulse Core -->
+  <circle cx="64" cy="36" r="6" fill="#0A0D10"/>
+  <circle cx="64" cy="36" r="3.5" fill="#FF3B5C"/>
+</svg>

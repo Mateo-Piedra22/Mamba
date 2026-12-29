@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 96" fill="none" role="img" aria-label="Mamba Logo Light">
+  <defs>
+    <linearGradient id="bg-light" x1="12" y1="8" x2="84" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14191F"/>
+      <stop offset="100%" stop-color="#090B0E"/>
+    </linearGradient>
+    <linearGradient id="venom-light" x1="20" y1="18" x2="76" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34F59A"/>
+      <stop offset="60%" stop-color="#00E676"/>
+      <stop offset="100%" stop-color="#00A859"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Emblem -->
+  <rect x="8" y="8" width="80" height="80" rx="20" fill="url(#bg-light)"/>
+  <path d="M25 27L37 22L48 43L59 22L71 27L64.5 68L56.5 73L57.8 44L48 60L38.2 44L39.5 73L31.5 68L25 27Z" fill="url(#venom-light)"/>
+  <circle cx="48" cy="28" r="4" fill="#090B0E"/>
+  <circle cx="48" cy="28" r="2.4" fill="#FF3B5C"/>
+
+  <!-- Wordmark -->
+  <text x="108" y="54" fill="#0B0F13" font-family="'Space Grotesk', 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="40" font-weight="700" letter-spacing="6">MAMBA</text>
+  <text x="110" y="74" fill="#51605C" font-family="'JetBrains Mono', 'Cascadia Code', monospace" font-size="11" font-weight="600" letter-spacing="2.8">ULTRA-LIGHT LOCAL RECORDER</text>
+</svg>

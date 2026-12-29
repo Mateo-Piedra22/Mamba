@@ -1,0 +1,132 @@
+/* ============================================================================
+ * MAMBA DESIGN SYSTEM — "OBSIDIAN & VENOM"
+ * Version: 1.0.0
+ * Target: Tailwind CSS v4 (@theme) + Standard CSS Custom Properties
+ * ============================================================================ */
+
+:root {
+  /* --- Surfaces (Luminance-based elevation) --- */
+  --mamba-bg-canvas: #080a0d;
+  --mamba-bg-surface: #0e1217;
+  --mamba-bg-elevated: #141a21;
+  --mamba-bg-interactive: #1c242e;
+  --mamba-bg-interactive-hover: #242e3b;
+  --mamba-bg-glass: rgba(14, 18, 23, 0.78);
+
+  /* --- Borders --- */
+  --mamba-border-subtle: rgba(255, 255, 255, 0.06);
+  --mamba-border-default: rgba(255, 255, 255, 0.1);
+  --mamba-border-strong: rgba(255, 255, 255, 0.16);
+  --mamba-border-venom: rgba(0, 230, 118, 0.38);
+  --mamba-border-rec: rgba(255, 59, 92, 0.45);
+
+  /* --- Brand & Semantic Accents --- */
+  --mamba-venom: #00e676;
+  --mamba-venom-hover: #34f59a;
+  --mamba-venom-active: #00c464;
+  --mamba-venom-soft: rgba(0, 230, 118, 0.14);
+  --mamba-venom-glow: 0 0 20px rgba(0, 230, 118, 0.24);
+
+  --mamba-rec: #ff3b5c;
+  --mamba-rec-hover: #ff5c78;
+  --mamba-rec-soft: rgba(255, 59, 92, 0.16);
+  --mamba-rec-glow: 0 0 18px rgba(255, 59, 92, 0.32);
+
+  --mamba-warn: #ffb020;
+  --mamba-warn-soft: rgba(255, 176, 32, 0.14);
+
+  --mamba-info: #38bdf8;
+  --mamba-info-soft: rgba(56, 189, 248, 0.14);
+
+  --mamba-fivem: #a855f7;
+  --mamba-fivem-soft: rgba(168, 85, 247, 0.15);
+
+  /* --- Typography Colors --- */
+  --mamba-text-primary: #f1f5f3;
+  --mamba-text-secondary: #96a59f;
+  --mamba-text-muted: #5e6d67;
+  --mamba-text-inverse: #070a08;
+
+  /* --- Audio VU Meter Gradient Stops --- */
+  --mamba-vu-nominal: #00e676;
+  --mamba-vu-hot: #ffb020;
+  --mamba-vu-clip: #ff3b5c;
+  --mamba-vu-track: #182028;
+
+  /* --- Typography Families --- */
+  --mamba-font-sans: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --mamba-font-display: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --mamba-font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
+
+  /* --- Radii --- */
+  --mamba-radius-xs: 4px;
+  --mamba-radius-sm: 6px;
+  --mamba-radius-md: 10px;
+  --mamba-radius-lg: 14px;
+  --mamba-radius-xl: 18px;
+  --mamba-radius-pill: 9999px;
+
+  /* --- Spacing & Layout --- */
+  --mamba-titlebar-h: 40px;
+  --mamba-sidebar-collapsed-w: 64px;
+  --mamba-sidebar-expanded-w: 220px;
+  --mamba-statusbar-h: 30px;
+
+  /* --- Motion --- */
+  --mamba-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --mamba-duration-fast: 110ms;
+  --mamba-duration-base: 170ms;
+  --mamba-duration-slow: 240ms;
+
+  /* --- Shadows --- */
+  --mamba-shadow-card: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --mamba-shadow-modal: 0 20px 56px rgba(0, 0, 0, 0.65);
+}
+
+/* Tailwind CSS v4 @theme bridge (import inside apps/mamba-ui/src/index.css)
+@theme {
+  --color-canvas: var(--mamba-bg-canvas);
+  --color-surface: var(--mamba-bg-surface);
+  --color-elevated: var(--mamba-bg-elevated);
+  --color-interactive: var(--mamba-bg-interactive);
+  --color-venom: var(--mamba-venom);
+  --color-rec: var(--mamba-rec);
+  --color-warn: var(--mamba-warn);
+  --color-info: var(--mamba-info);
+  --color-fivem: var(--mamba-fivem);
+  --font-sans: var(--mamba-font-sans);
+  --font-display: var(--mamba-font-display);
+  --font-mono: var(--mamba-font-mono);
+}
+*/
+
+/* --- Utility Primitives --- */
+.mamba-tabular {
+  font-family: var(--mamba-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.mamba-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  font-family: var(--mamba-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mamba-text-primary);
+  background: var(--mamba-bg-interactive);
+  border: 1px solid var(--mamba-border-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--mamba-radius-xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --mamba-duration-fast: 0ms;
+    --mamba-duration-base: 0ms;
+    --mamba-duration-slow: 0ms;
+  }
+}

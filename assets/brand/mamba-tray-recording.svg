@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" role="img" aria-label="Mamba Tray Recording">
+  <rect x="2" y="2" width="28" height="28" rx="7" fill="#180D11" stroke="#FF3B5C" stroke-width="1.2"/>
+  <path d="M7.5 9L12 7L16 14.5L20 7L24.5 9L22 23.5L19 25.5L19.5 15L16 20.8L12.5 15L13 25.5L10 23.5L7.5 9Z" fill="#F2F6F4"/>
+  <circle cx="25" cy="7" r="4.2" fill="#FF3B5C" stroke="#090B0E" stroke-width="1.5"/>
+</svg>

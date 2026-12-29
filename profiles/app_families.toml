@@ -1,0 +1,66 @@
+# ============================================================================
+# MAMBA — Smart Process Family Rules (WASAPI Process Loopback)
+# Permite capturar apps multi-proceso (especialmente FiveM y apps Electron/CEF)
+# sin cortes, sin duplicación de audio y con re-enganche automático.
+# ============================================================================
+
+version = 1
+
+# --- FiveM (Grupo Inteligente: Soporta modo Unificado y Pro-Split) ---
+[[family]]
+id = "fivem-game"
+display_name = "FiveM · Juego y Voz"
+group = "fivem"
+role = "game_primary"
+exe_regex = "(?i)^FiveM(_b\\d+)?_GTAProcess\\.exe$"
+mode = "include_tree"
+default_track = 2
+default_volume_pct = 100
+
+[[family]]
+id = "fivem-nui"
+display_name = "FiveM · NUI / Radios"
+group = "fivem"
+role = "game_secondary"
+exe_regex = "(?i)^FiveM(_b\\d+)?_ChromeBrowser\\.exe$"
+path_contains = "FiveM"
+mode = "include_tree"
+default_track = 3
+default_volume_pct = 80
+
+# --- Comunicaciones / Voz ---
+[[family]]
+id = "discord"
+display_name = "Discord"
+group = "comms"
+role = "voice_chat"
+exe_regex = "(?i)^(Discord(PTB|Canary)?|Vesktop|ArmCord)\\.exe$"
+mode = "include_tree_root"
+default_track = 5
+default_volume_pct = 90
+
+[[family]]
+id = "teamspeak"
+display_name = "TeamSpeak"
+group = "comms"
+role = "voice_chat"
+exe_regex = "(?i)^ts[35]client_win(32|64)\\.exe$"
+mode = "include_tree_root"
+default_track = 5
+default_volume_pct = 90
+
+# --- Música / Multimedia (Útil para aislar o excluir DMCA) ---
+[[family]]
+id = "spotify"
+display_name = "Spotify"
+group = "music"
+role = "media"
+exe_regex = "(?i)^Spotify\\.exe$"
+mode = "include_tree_root"
+default_track = 6
+default_volume_pct = 50
+
+# --- Auto-exclusión interna (Mamba jamás graba sus propios sonidos UI) ---
+[[internal_exclude]]
+id = "mamba-self"
+exe_regex = "(?i)^mamba-(daemon|ui)\\.exe$"

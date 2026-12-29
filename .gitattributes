@@ -1,0 +1,20 @@
+# Normalización determinista de saltos de línea y archivos binarios
+* text=auto eol=lf
+
+# Scripts y empaquetado específicos de Windows
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.nsi text eol=crlf
+
+# Activos binarios y multimedia
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.mp4 binary
+*.mkv binary
+*.zip binary

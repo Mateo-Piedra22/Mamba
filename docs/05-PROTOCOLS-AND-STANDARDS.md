@@ -1,0 +1,164 @@
+# 05 — Protocolos de Ingeniería, Contratos IPC y Estándares
+
+Este documento fija las **reglas técnicas obligatorias** que garantizan que Mamba permanezca ultra-ligero, estable y mantenible durante todo su desarrollo.
+
+---
+
+## 1. Protocolo IPC (`mamba-daemon` ↔ `mamba-ui`)
+
+La comunicación entre el daemon nativo Rust y la UI Tauri usa **dos canales especializados** para evitar cualquier overhead en los hilos de captura y audio:
+
+### Canal A: Control y Eventos (Windows Named Pipe)
+- **Ruta**: `\\.\pipe\mamba-control-v1-<USER_SID_HASH>` (aislado por sesión de usuario, sin puertos TCP abiertos ni alertas de Windows Firewall).
+- **Framing**: `[u32 little-endian payload length][payload JSON-UTF8 o MessagePack]`.
+- **Semántica**: Request/Response correlacionado por `id` + Server-Push Events unidireccionales.
+
+#### Comandos Principales (UI → Daemon)
+| Método | Parámetros | Respuesta |
+| :--- | :--- | :--- |
+| `daemon.status` | `{}` | Estado completo: `mode`, `active_game`, `encoder`, `ram_mb`, `cpu_pct`, `gpu_enc_pct`, `dropped_frames`, `replay_fill_sec`, `disk_free_gb` |
+| `capture.start_recording` | `{ profile_id?, prepend_replay?: bool }` | `{ session_id, file_path }` |
+| `capture.stop_recording` | `{}` | `{ clip_id, duration_ms, bytes }` |
+| `capture.save_replay` | `{ duration_sec? }` | `{ clip_id, file_path, duration_ms }` |
+| `capture.toggle_replay` | `{ enabled: bool }` | `{ enabled: bool }` |
+| `capture.add_bookmark` | `{ label?: string }` | `{ bookmark_id, timestamp_ms }` |
+| `capture.screenshot` | `{ format: "png" \| "webp" }` | `{ file_path }` |
+| `audio.list_sessions` | `{}` | Lista de apps activas (`pid`, `exe`, `icon_b64`, `is_emitting_audio`, `matched_family`) |
+| `audio.set_channel` | `{ channel_id, volume_db, muted, tracks: u8[], dsp? }` | `{ ok: true }` |
+| `audio.set_fivem_mode` | `{ mode: "unified" \| "pro_split" }` | `{ ok: true }` |
+| `config.update` | `{ patch: PartialConfig }` | `{ applied: bool, restart_pipeline: bool }` |
+| `library.list_clips` | `{ filter, game?, sort, limit, offset }` | `{ items: ClipMeta[], total: u32 }` |
+| `studio.export_clip` | `{ clip_id, in_ms, out_ms, mode: "lossless" \| "reencode" \| "discord_target", target_mb?, track_gains?, copy_clipboard: bool }` | `{ job_id }` |
+| `updater.check` | `{ channel: "stable" \| "beta" }` | `{ update_available: bool, release?: ReleaseManifest }` |
+| `updater.install` | `{ defer_until_idle: bool }` | `{ scheduled: bool }` |
+
+#### Eventos Push (Daemon → UI)
+- `event.state_changed` (Idle / ReplayArmed / Recording / Saving)
+- `event.game_detected` (`{ exe, title, matched_profile, fivem_pids: { game_pid, nui_pids[] } }`)
+- `event.clip_saved` (`{ clip_meta }`)
+- `event.export_progress` (`{ job_id, pct, speed_x, done, output_path? }`)
+- `event.audio_sessions_changed` (cuando abre/cierra FiveM, Discord o un navegador)
+- `event.warning` (ej. disco bajo, conflicto Exclusive Mode, actualización lista)
+
+### Canal B: Telemetría de Audio 60 Hz (Shared Memory Lock-Free)
+Para que los medidores VU en la UI se muevan fluidos a 60 FPS **sin serializar JSON 60 veces por segundo**:
+- Nombre: `Local\MambaVuShmV1-<USER_SID_HASH>`.
+- Layout `#[repr(C)]` fijo (tamaño total < 2 KB):
+  ```rust
+  #[repr(C)]
+  pub struct VuChannelSlot {
+      pub channel_hash: u64,
+      pub rms_left_bits: AtomicU32,   // f32::to_bits()
+      pub rms_right_bits: AtomicU32,
+      pub peak_left_bits: AtomicU32,
+      pub peak_right_bits: AtomicU32,
+      pub clipped_flag: AtomicU32,
+      pub active_pids_count: AtomicU32,
+  }
+
+  #[repr(C)]
+  pub struct VuSharedBlock {
+      pub magic: u32,                 // 0x4D414D42 ("MAMB")
+      pub version: u32,
+      pub sequence: AtomicU64,
+      pub channel_count: AtomicU32,
+      pub slots: [VuChannelSlot; 32],
+  }
+  ```
+- El hilo de audio escribe con `Ordering::Relaxed` (cero mutex, cero esperas). Si la UI no está abierta, el bloque ni siquiera se mapea en otro proceso.
+
+---
+
+## 2. Reglas Estrictas de Código — Rust (`crates/*`)
+
+1. **Cero Alocaciones en Rutas Críticas (Hot Paths)**:
+   - Prohibido `Vec::new`, `String::from`, `format!`, `Box::new` o `Mutex::lock()` bloqueante dentro del callback de audio WASAPI o el loop de captura D3D11.
+   - Usar ring buffers SPSC pre-asignados (`ringbuf` / `rtrb`) y pools fijos de texturas GPU.
+2. **Aritmética Temporal Exacta (Cero Drift)**:
+   - Prohibido acumular `f32`/`f64` para timestamps o duraciones de video/audio. Usar siempre enteros exactos: `Hns(i64)` (unidades de `100 ns` alineadas a QPC / Media Foundation), `Samples(u64)` y `Milliseconds(u64)`.
+3. **Manejo de Errores Explícito y Lints Estrictos (`[workspace.lints.clippy]`)**:
+   - `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `dbg_macro = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `missing_docs = "warn"` en todo el workspace (incluyendo `#[cfg(test)]`).
+   - Prohibido `let _ =` silencioso sobre errores reales; usar `thiserror` en crates de librería con códigos semánticos (`MambaError::*`) y `anyhow` solo en el punto de entrada de `mamba-daemon`.
+4. **Seguridad `unsafe` Estratificada y COM / Win32**:
+   - Crates de lógica pura (`mamba-common`, `mamba-mux`, `mamba-replay`, `mamba-updater`, `mamba-plugins`, `apps/mamba-ui/src-tauri`): **`#![forbid(unsafe_code)]`** obligatorio.
+   - Crates Win32/COM (`mamba-capture`, `mamba-audio`, `mamba-encode`, `mamba-watcher`, `mamba-hud`): todo `unsafe` encapsulado en módulos `sys/` o wrappers RAII con comentario `// SAFETY: ...` justificando invariantes de punteros, lifetimes y modelo de hilos COM (`COINIT_MULTITHREADED`).
+5. **Paridad Backend / Frontend (`fixtures/vectores_paridad.json`)**:
+   - Contratos IPC, cálculo de tamaño de Replay Buffer, estimador de `GB/hora` y calculadora de bitrate para Discord deben pasar los mismos vectores de prueba en `crates/mamba-common` y `apps/mamba-ui/src/lib/`.
+6. **Hilos y Prioridades**:
+   - Hilo de Audio: `AvSetMmThreadCharacteristicsW("Pro Audio")`.
+   - Hilo de Captura/Encoder: prioridad `THREAD_PRIORITY_ABOVE_NORMAL`.
+   - Hilo de Muxing/Disco: prioridad normal con buffer I/O asíncrono para que un HDD lento nunca frene al encoder GPU.
+7. **Linting y Auditoría Obligatorios**:
+   - `cargo fmt --all -- --check`
+   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
+   - `cargo test --workspace --locked`
+   - `cargo audit --file Cargo.lock`
+
+---
+
+## 3. Reglas Estrictas de Código — Frontend (`apps/mamba-ui`)
+
+1. **TypeScript Estricto y Runtime Pinneado**: `"strict": true`, `"noUncheckedIndexedAccess": true`, cero `any`, `pnpm` y **Node.js `>= 22.22.2`** (`.nvmrc` / `.node-version`).
+2. **Cero Re-renders de React a 60 Hz**:
+   - Los medidores VU y la cabeza de reproducción (*playhead*) del Trimmer se actualizan vía `requestAnimationFrame` + `<canvas>` o refs DOM directos (`transform`), **nunca** vía `setState` a 60 Hz.
+3. **Seguridad UI y Scripts de Auditoría**:
+   - Cero `dangerouslySetInnerHTML`, cero popups nativos (`alert`/`confirm`/`prompt`), cero `console.log`/`debug`/`info` en producción, cero `target="_blank"` sin `rel="noopener noreferrer"`.
+   - Validado automáticamente con `node scripts/verificar-ui.mjs`, `node scripts/verificar-ipc.mjs` y `node scripts/verificar-docs.mjs`.
+4. **Destrucción Limpia al Cerrar**:
+   - Interceptar el cierre solo si hay una exportación activa en curso (mostrar diálogo de confirmación); en cualquier otro caso, cerrar el proceso `mamba-ui.exe` completamente para devolver el 100 % de RAM a Windows.
+5. **Estilos y Accesibilidad**:
+   - Usar exclusivamente los tokens definidos en `styles/tokens.css` (cero colores literales). Cumplir **WCAG 2.2 AA+**, navegación completa por teclado, `tabular-nums` en valores numéricos y soporte para `prefers-reduced-motion`.
+
+---
+
+## 4. Logging, Diagnóstico y Crash Reports (100 % Locales)
+
+- **Logs Rotativos**: `%LOCALAPPDATA%\Mamba\logs\mamba-daemon.log` (rotación diaria, máx. 5 archivos de 5 MB, usando `tracing` + `tracing-appender`).
+- **Nivel por defecto**: `INFO` (sin loguear por frame). Modo `DEBUG` activable desde Ajustes → Diagnóstico para reportar bugs.
+- **Botón "Exportar Paquete de Diagnóstico"**: genera un `.zip` local con logs sanitizados (sin rutas de usuario privadas si se marca), info de GPU/driver, versión de Windows, procesos de audio detectados y `config.toml` — listo para adjuntar en un Issue de GitHub.
+- **Minidumps locales**: ante un panic inesperado en Rust, escribir backtrace en `crash-YYYYMMDD-HHMMSS.log` y reiniciar automáticamente el watcher si es seguro.
+
+---
+
+## 5. Protocolo de Benchmarking y Validación de Rendimiento
+
+Antes de cada Release (`vX.Y.Z`), ejecutar el protocolo de verificación en máquina real con **FiveM activo**:
+
+| Prueba | Criterio de Aprobación (Pass) |
+| :--- | :--- |
+| **Test 1 — Idle Tray (10 min)** | `mamba-daemon.exe` ≤ 15 MB Private Working Set, CPU promedio < 0.1 %, 0 leaks de handles Win32. |
+| **Test 2 — FiveM 1080p60 Replay 2 min (30 min juego)** | CPU promedio < 1.0 %, ΔFPS en FiveM < 1 % vs. Mamba cerrado, 0 frames dropped, audio `GTAProcess` + `ChromeBrowser` sin cortes ni desfase. |
+| **Test 3 — FiveM Multi-Track + Discord + Mic RNNoise** | 60 min continuos: verificar en DaVinci/VLC que Track 1 suena balanceado y Tracks 2–5 están perfectamente sincronizados (< 10 ms drift al minuto 60). |
+| **Test 4 — Simulación de Crash (`taskkill /F`)** | Matar `mamba-daemon.exe` a mitad de grabación: el `.mp4` parcial debe reproducirse sin errores hasta los últimos 2 s y recuperarse al relanzar. |
+| **Test 5 — Ciclo Apertura/Cierre UI (20x)** | Abrir y cerrar `mamba-ui.exe` 20 veces mientras graba FiveM: 0 frames perdidos en el video y 0 crecimiento residual de RAM en `mamba-daemon`. |
+| **Test 6 — Discord 1-Click Compress** | Clip de 90 s (220 MB) comprimido a target `10 MB` → archivo final ≤ `9.95 MB`, tiempo ≤ 6 s en NVENC, pegable directo con `Ctrl+V` en Discord. |
+
+---
+
+## 6. Protocolo SSOT, ADRs y Anti-Patrones Prohibidos
+
+### Verificación Automática de SSOT (Bloqueante en CI)
+- **`scripts/verificar-ipc.mjs`**: falla si existe un comando IPC declarado en `mamba-common` sin contraparte tipada en `apps/mamba-ui/src/lib/ipc.ts` (o viceversa), o si `fixtures/vectores_paridad.json` está desfasado.
+- **`scripts/verificar-ui.mjs`**: falla si detecta colores literales (`#hex`, `rgb()`, `hsl()`) fuera de `styles/tokens.css`, `dangerouslySetInnerHTML`, `alert`/`confirm`/`prompt`, `console.log`/`debug`/`info`, `target="_blank"` sin `rel="noopener noreferrer"` o `as any`.
+- **`scripts/verificar-docs.mjs`**: verifica enlaces internos rotos entre `README.md`, `AGENTS.md` y `docs/*.md`, presencia de `CHANGELOG.md` y coherencia de versiones.
+
+### Anti-Patrones Prohibidos (Rechazo Automático en Auditoría)
+- **God Objects / Mega-archivos**: módulos > 600 líneas que mezclen Win32/COM, lógica de negocio y persistencia (dividir en Puerto + Adaptador `sys/` + Dominio).
+- **Dependencias Circulares o Laterales entre Crates**: los crates de dominio nunca se importan entre sí; solo `mamba-daemon` (Composition Root) los orquesta.
+- **Colas No Acotadas (`unbounded`) en Rutas de Media**: toda cola de frames o bloques PCM debe tener capacidad fija y política explícita de descarte/alerta.
+- **Lógica Duplicada de Dominio en UI**: el frontend nunca calcula estados de grabación ni muta archivos `config.toml` / `mamba.db` directamente.
+- **Cambios Arquitectónicos Sin ADR**: cualquier cambio estructural relevante requiere un archivo en `docs/adr/`.
+
+---
+
+## 7. Protocolo Git y Convenciones de Commits
+
+- **Ramas**:
+  - `main`: siempre compilable y estable (protegida).
+  - `feat/<tema>`, `fix/<tema>`, `perf/<tema>`, `docs/<tema>`.
+- **Conventional Commits** (alimentan automáticamente el generador de `CHANGELOG.md` y el visor in-app):
+  - `feat(audio): soporte Pro-Split para FiveM ChromeBrowser`
+  - `perf(capture): eliminar copia staging en conversión HDR→SDR`
+  - `fix(mux): reparar recuperación de fragmento final fMP4`
+  - `ui(trimmer): agregar compresión 1-click para Discord 10 MB`
+  - `chore(release): v1.0.0`

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none" role="img" aria-label="Mamba App Icon">
+  <defs>
+    <radialGradient id="ambient" cx="512" cy="380" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00E676" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#0E151B" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#07090C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="chassis" x1="128" y1="64" x2="896" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171E26"/>
+      <stop offset="45%" stop-color="#0D1116"/>
+      <stop offset="100%" stop-color="#07090B"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="96" y1="64" x2="928" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#33414F"/>
+      <stop offset="50%" stop-color="#1A222B"/>
+      <stop offset="100%" stop-color="#0E1318"/>
+    </linearGradient>
+    <linearGradient id="fang-main" x1="256" y1="200" x2="768" y2="830" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5BFFAE"/>
+      <stop offset="45%" stop-color="#00E676"/>
+      <stop offset="100%" stop-color="#009E52"/>
+    </linearGradient>
+    <linearGradient id="fang-shadow" x1="512" y1="420" x2="512" y2="840" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00C864"/>
+      <stop offset="100%" stop-color="#006636"/>
+    </linearGradient>
+    <radialGradient id="rec-glow" cx="512" cy="296" r="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF3B5C" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#FF3B5C" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft-shadow" x="180" y="180" width="664" height="680" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Squircle Chassis -->
+  <rect x="48" y="48" width="928" height="928" rx="216" fill="url(#chassis)" stroke="url(#rim)" stroke-width="14"/>
+  <rect x="64" y="64" width="896" height="896" rx="202" fill="url(#ambient)"/>
+
+  <!-- Subtle Precision Aperture Ring -->
+  <circle cx="512" cy="512" r="356" stroke="#1E2832" stroke-width="4" stroke-dasharray="18 14" opacity="0.65"/>
+
+  <!-- Geometric Mamba Fang Emblem -->
+  <g filter="url(#soft-shadow)">
+    <!-- Left Fang Pillar -->
+    <path d="M236 276L382 210L512 452L448 564L398 468L416 816L318 756L236 276Z" fill="url(#fang-main)"/>
+    <!-- Right Fang Pillar -->
+    <path d="M788 276L642 210L512 452L576 564L626 468L608 816L706 756L788 276Z" fill="url(#fang-main)"/>
+    <!-- Center Viper Apex -->
+    <path d="M448 564L512 452L576 564L512 678L448 564Z" fill="url(#fang-shadow)"/>
+  </g>
+
+  <!-- Crimson Record Core Dot -->
+  <circle cx="512" cy="296" r="68" fill="url(#rec-glow)"/>
+  <circle cx="512" cy="296" r="34" fill="#0B0F14" stroke="#222D36" stroke-width="4"/>
+  <circle cx="512" cy="296" r="20" fill="#FF3B5C"/>
+</svg>
