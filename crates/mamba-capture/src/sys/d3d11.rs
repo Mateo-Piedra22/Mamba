@@ -874,7 +874,7 @@ mod tests {
     #[test]
     fn crea_contexto_d3d11_y_procesa_bgra_y_hdr_en_vram_sin_copias_cpu() -> Result<(), MambaError> {
         let gpu = D3D11GpuContext::crear()?;
-        let mut proc = GpuVideoProcessor::crear(
+        let mut proc = match GpuVideoProcessor::crear(
             gpu.clone(),
             GpuProcessorConfig {
                 input_width: 1440,
@@ -886,7 +886,17 @@ mod tests {
                 hdr_to_sdr: true,
                 pool_size: 5,
             },
-        )?;
+        ) {
+            Ok(p) => p,
+            Err(err) if err.to_string().contains("ID3D11VideoDevice") => {
+                // Los runners virtualizados (ej. GitHub Actions WARP) no exponen ID3D11VideoDevice.
+                eprintln!(
+                    "Aviso: omitiendo validación de ID3D11VideoProcessor en adaptador sin GPU de video: {err}"
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         assert_eq!(proc.pool_capacity(), 5);
 
         // Creamos textura BGRA8 1440x1080 en VRAM (4:3 FiveM PvP) y verificamos Blt -> NV12 1920x1080
