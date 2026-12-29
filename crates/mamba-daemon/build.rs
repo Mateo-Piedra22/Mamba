@@ -82,7 +82,7 @@ fn rasterizar_svg_a_bgra(svg_path: &Path) -> Result<Vec<u8>, String> {
     // tiny-skia usa RGBA premultiplicado; Win32 DIBV5 / CreateIconIndirect espera BGRA.
     let rgba = pixmap.data();
     let mut bgra = Vec::with_capacity(rgba.len());
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0 {
         let r = pixel[0];
         let g = pixel[1];
         let b = pixel[2];

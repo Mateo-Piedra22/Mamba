@@ -25,7 +25,7 @@ pub const PLATFORM_WINDOWS_X64: &str = "windows-x86_64";
 pub const OFFICIAL_ED25519_PUBLIC_KEY_B64: &str = match option_env!("MAMBA_SIGNING_PUBLIC_KEY_B64")
 {
     Some(val) => val,
-    None => "2o1z9RU6Afw9vpzEZqJuLkxOFKx02nZSGvKJOmdi5sM=",
+    None => "nIAnRMgW/3yM6cq82ASr7IS1UpTlHPlzXK+l9tISDUM=",
 };
 
 /// Resultado de una verificación criptográfica doble exitosa.

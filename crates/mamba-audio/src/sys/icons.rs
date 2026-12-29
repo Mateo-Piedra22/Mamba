@@ -204,7 +204,7 @@ pub fn extraer_icono_exe_png_b64(exe_path: &str) -> Option<String> {
     }
 
     // Convertimos BGRA → RGBA
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
 

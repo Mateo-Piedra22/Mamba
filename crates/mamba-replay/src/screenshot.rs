@@ -146,7 +146,7 @@ pub fn encode_webp_lossless(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<
 
     // En códigos canónicos de longitud 8 para 0..=255, el código del símbolo `v` es `v` bit-invertido (8 bits)
     // Orden de canales en VP8L: Green, Red, Blue, Alpha
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let r = px[0];
         let g = px[1];
         let b = px[2];

@@ -155,7 +155,7 @@ pub fn capturar_pantalla_rgba() -> Result<(u32, u32, Vec<u8>), MambaError> {
     }
 
     // Conversión in-place BGRA → RGBA con alfa opaco (255)
-    for px in buffer.chunks_exact_mut(4) {
+    for px in buffer.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         px[3] = 255;
     }
