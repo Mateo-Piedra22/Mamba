@@ -65,7 +65,7 @@ anyhow = "1.0.97"
 windows = { version = "0.61.1" }
 tauri = { version = "2.5.1" }
 tauri-build = { version = "2.2.0" }
-resvg = { version = "0.45.1", default-features = false }
+resvg = { version = "0.51.0", default-features = false }
 
 [profile.release]
 lto = "fat"
