@@ -448,6 +448,7 @@ impl ActiveRecordingSession {
             output_height: out_height,
             target_fps: encode_cfg.fps,
             stretch_4_3_to_16_9: video_cfg.stretch_4_3_to_16_9,
+            source_hdr: false,
             hdr_to_sdr: video_cfg.hdr_to_sdr,
             capture_cursor: video_cfg.capture_cursor,
             texture_pool_size: DEFAULT_GPU_TEXTURE_POOL_SIZE,
@@ -479,7 +480,7 @@ impl ActiveRecordingSession {
             fps: target_fps,
             codec: encode_cfg.codec,
             max_fragment_duration: encode_cfg.gop_duration_hns(),
-            is_hdr: !video_cfg.hdr_to_sdr,
+            is_hdr: encode_cfg.input_format == mamba_common::media::VideoPixelFormat::P010,
             // Se ajusta al audio realmente iniciado dentro del hilo de grabación.
             io_queue_capacity: if audio_tracks_planificadas.is_empty() {
                 24
@@ -1147,7 +1148,7 @@ fn ejecutar_hilo_grabacion_gpu(
         return Err(err);
     }
 
-    let gpu = match D3D11GpuContext::crear() {
+    let gpu = match D3D11GpuContext::crear_para_target(&capture_cfg.target) {
         Ok(g) => g,
         Err(err) => {
             notificar_error_inicio(&init_tx, &err);
@@ -1222,9 +1223,8 @@ fn ejecutar_hilo_grabacion_gpu(
             }
         });
 
-        let base_pts_hns = Hns(
-            i64::try_from(origen_pts.elapsed().as_nanos() / 100).unwrap_or(i64::MAX),
-        );
+        let base_pts_hns =
+            Hns(i64::try_from(origen_pts.elapsed().as_nanos() / 100).unwrap_or(i64::MAX));
         match ActiveAudioRecording::iniciar(
             plan.tracks,
             plan.channels,
@@ -1424,10 +1424,11 @@ fn ejecutar_hilo_grabacion_gpu(
                     let encoder = guard.encoder_mut().ok_or_else(|| MambaError::Encoder {
                         detalle: "el encoder hardware ya fue liberado".to_owned(),
                     })?;
-                    match encoder.encode(frame.pooled_texture.texture(), pts, duration) {
+                    let (textura, lease) = frame.dividir_para_encode();
+                    match encoder.encode_con_lease(&textura, lease, pts, duration) {
                         Ok(packets) => {
-                            // Liberamos el slot de textura VRAM antes de enviar al canal de disco.
-                            drop(frame);
+                            // El lease libera el slot VRAM recién cuando el MFT termina de leerlo.
+                            drop(textura);
                             telemetry.frames_encoded.fetch_add(1, Ordering::Relaxed);
                             let muxer = guard.muxer().ok_or_else(|| MambaError::Muxer {
                                 detalle: "el muxer fMP4 ya fue finalizado".to_owned(),
@@ -1979,26 +1980,34 @@ mod tests {
         };
 
         let session = ActiveRecordingSession::iniciar(&cfg, &dir, &params)?;
-        std::thread::sleep(Duration::from_millis(2_600));
+        std::thread::sleep(Duration::from_secs(10));
         let finished = session.detener()?;
 
         assert_eq!(finished.stats.dropped_frames, 0);
-        if finished.stats.frames_encoded > 0 {
-            let raw = std::fs::read(&finished.info.file_path).map_err(|source| MambaError::Io {
-                contexto: "leer mp4 real GPU".to_owned(),
-                source,
-            })?;
-            let insp = inspeccionar_fmp4(&raw)?;
-            assert!(insp.has_ftyp && insp.has_moov);
-            assert!(!insp.complete_fragments.is_empty());
-            assert!(insp.timestamps_monotonicos());
+        assert!(
+            finished.stats.frames_encoded > 0,
+            "la captura real de 10 s no entregó ningún cuadro"
+        );
+        let raw = std::fs::read(&finished.info.file_path).map_err(|source| MambaError::Io {
+            contexto: "leer mp4 real GPU".to_owned(),
+            source,
+        })?;
+        let insp = inspeccionar_fmp4(&raw)?;
+        assert!(insp.has_ftyp && insp.has_moov);
+        assert!(!insp.complete_fragments.is_empty());
+        assert!(insp.timestamps_monotonicos());
+        println!(
+            "captura GPU 10 s: frames={} bytes={} fragmentos={}",
+            finished.stats.frames_encoded,
+            raw.len(),
+            insp.complete_fragments.len()
+        );
 
-            if insp.complete_fragments.len() >= 2 {
-                let tras_crash = truncar_y_validar_fmp4(&raw, raw.len().saturating_sub(256))?;
-                assert!(tras_crash.has_ftyp && tras_crash.has_moov);
-                assert!(!tras_crash.complete_fragments.is_empty());
-                assert!(tras_crash.timestamps_monotonicos());
-            }
+        if insp.complete_fragments.len() >= 2 {
+            let tras_crash = truncar_y_validar_fmp4(&raw, raw.len().saturating_sub(256))?;
+            assert!(tras_crash.has_ftyp && tras_crash.has_moov);
+            assert!(!tras_crash.complete_fragments.is_empty());
+            assert!(tras_crash.timestamps_monotonicos());
         }
 
         limpiar_dir(&dir);
@@ -2024,6 +2033,7 @@ mod tests {
                 fps: 60,
                 stretch_4_3_to_16_9: true,
                 hdr_to_sdr: true,
+                output_format: mamba_common::media::VideoPixelFormat::Nv12,
                 pool_size: DEFAULT_GPU_TEXTURE_POOL_SIZE,
             },
         )?;
@@ -2067,9 +2077,11 @@ mod tests {
             let pts = Hns(i64::try_from(idx).unwrap_or(0) * frame_dur.raw());
             let captured = proc.procesar_frame(&src_tex, None, pts, frame_dur)?;
             if let Some(frame) = captured {
-                let packets =
-                    encoder.encode(frame.pooled_texture.texture(), frame.pts, frame.duration)?;
-                drop(frame);
+                let pts_frame = frame.pts;
+                let dur_frame = frame.duration;
+                let (textura, lease) = frame.dividir_para_encode();
+                let packets = encoder.encode_con_lease(&textura, lease, pts_frame, dur_frame)?;
+                drop(textura);
                 for pkt in packets {
                     encoded_frames += 1;
                     if !muxer.intentar_enviar(pkt)? {

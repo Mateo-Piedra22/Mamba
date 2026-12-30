@@ -5,22 +5,44 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
+use std::sync::Once;
 
 use mamba_common::error::MambaError;
 use mamba_common::media::{CaptureTarget, CaptureTargetKind};
+use tracing::{debug, warn};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
+
+static DPI_AWARENESS: Once = Once::new();
+
+/// Activa DPI awareness por monitor v2 una sola vez por proceso (necesario para que
+/// coordenadas Win32 coincidan con píxeles físicos de WGC/DXGI).
+pub fn activar_dpi_awareness() {
+    DPI_AWARENESS.call_once(|| {
+        // SAFETY: `SetProcessDpiAwarenessContext` sólo debe llamarse una vez y antes de UI.
+        match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+            Ok(()) => debug!("DPI awareness activado (PER_MONITOR_AWARE_V2)"),
+            Err(err) => debug!(error = %err, "DPI awareness ya configurado por el proceso"),
+        }
+    });
+}
 
 use crate::TargetEnumerator;
 
@@ -31,7 +53,9 @@ impl Drop for ProcessHandleGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
             // SAFETY: el handle fue abierto por `OpenProcess` y pertenece en exclusiva a esta guarda.
-            let _ = unsafe { CloseHandle(self.0) };
+            if let Err(err) = unsafe { CloseHandle(self.0) } {
+                warn!(error = %err, "No se pudo cerrar handle de proceso Win32");
+            }
         }
     }
 }
@@ -42,6 +66,7 @@ pub struct WindowsTargetEnumerator;
 
 impl TargetEnumerator for WindowsTargetEnumerator {
     fn listar_objetivos(&self) -> Result<(Vec<CaptureTarget>, Vec<CaptureTarget>), MambaError> {
+        activar_dpi_awareness();
         let monitors = listar_monitores_win32()?;
         let windows = listar_ventanas_win32()?;
         Ok((monitors, windows))
@@ -50,6 +75,7 @@ impl TargetEnumerator for WindowsTargetEnumerator {
 
 /// Enumera los monitores físicos activos en Windows.
 pub fn listar_monitores_win32() -> Result<Vec<CaptureTarget>, MambaError> {
+    activar_dpi_awareness();
     let mut monitors: Vec<CaptureTarget> = Vec::new();
     let ptr = &mut monitors as *mut Vec<CaptureTarget>;
 
@@ -137,6 +163,7 @@ unsafe extern "system" fn monitor_enum_cb(
 
 /// Enumera ventanas visibles de escritorio aptas para captura con WGC.
 pub fn listar_ventanas_win32() -> Result<Vec<CaptureTarget>, MambaError> {
+    activar_dpi_awareness();
     let mut windows: Vec<CaptureTarget> = Vec::new();
     let ptr = &mut windows as *mut Vec<CaptureTarget>;
 
@@ -166,6 +193,29 @@ unsafe extern "system" fn window_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
+    // Excluir ventanas del propio proceso (mamba-daemon / mamba-ui).
+    let mut pid = 0u32;
+    // SAFETY: obtiene PID dueño de la ventana válida.
+    if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } != 0 && pid == std::process::id() {
+        return BOOL(1);
+    }
+
+    // Excluir clases shell/escritorio que nunca son objetivo de grabación.
+    let mut class_buf = [0u16; 64];
+    // SAFETY: `class_buf` es un buffer mutable válido para `GetClassNameW`.
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if class_len > 0 {
+        let class_name = OsString::from_wide(&class_buf[..(class_len as usize)])
+            .to_string_lossy()
+            .into_owned();
+        if matches!(
+            class_name.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return BOOL(1);
+        }
+    }
+
     // Excluir ventanas de herramienta flotantes y ventanas ocultas por DWM (cloaked)
     // SAFETY: lectura de estilo extendido de ventana válida.
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
@@ -188,30 +238,50 @@ unsafe extern "system" fn window_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    // SAFETY: consulta longitud del título de ventana válida.
-    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
-    if title_len <= 0 {
-        return BOOL(1);
+    let mut title = String::new();
+    for _ in 0..3 {
+        // SAFETY: consulta longitud del título de ventana válida.
+        let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let mut title_buf = vec![0u16; (title_len as usize) + 1];
+        // SAFETY: `title_buf` tiene capacidad suficiente para el título + terminador nulo.
+        let copied = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        if copied <= 0 {
+            return BOOL(1);
+        }
+        title = OsString::from_wide(&title_buf[..(copied as usize)])
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        // Si el título cambió de longitud durante la lectura, reintentar una vez más.
+        if copied < title_len {
+            continue;
+        }
+        break;
     }
-
-    let mut title_buf = vec![0u16; (title_len as usize) + 1];
-    // SAFETY: `title_buf` tiene capacidad suficiente para el título + terminador nulo.
-    let copied = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
-    if copied <= 0 {
-        return BOOL(1);
-    }
-    let title = OsString::from_wide(&title_buf[..(copied as usize)])
-        .to_string_lossy()
-        .trim()
-        .to_owned();
     if title.is_empty() {
         return BOOL(1);
     }
 
     let mut rect = RECT::default();
-    // SAFETY: puntero válido en pila para recibir coordenadas de ventana.
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-        return BOOL(1);
+    // Preferir `DWMWA_EXTENDED_FRAME_BOUNDS` (excluye bordes invisibles DWM).
+    // SAFETY: `rect` es un `RECT` apilado válido para `hwnd`.
+    let dwm_bounds = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            u32::try_from(std::mem::size_of::<RECT>()).unwrap_or(16),
+        )
+    }
+    .is_ok();
+    if !dwm_bounds {
+        // SAFETY: puntero válido en pila para recibir coordenadas de ventana.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return BOOL(1);
+        }
     }
     let width = u32::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0);
     let height = u32::try_from(rect.bottom.saturating_sub(rect.top)).unwrap_or(0);
@@ -219,9 +289,6 @@ unsafe extern "system" fn window_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let mut pid = 0u32;
-    // SAFETY: obtiene PID dueño de la ventana válida.
-    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     let exe_name = obtener_nombre_exe(pid);
 
     let handle_raw = hwnd.0 as usize as u64;
@@ -246,21 +313,29 @@ fn obtener_nombre_exe(pid: u32) -> Option<String> {
         return None;
     }
     // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` es de solo lectura y seguro con anti-cheats.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(err) => {
+            debug!(pid, error = %err, "No se pudo abrir proceso para leer exe_name");
+            return None;
+        }
+    };
     let guard = ProcessHandleGuard(handle);
 
     let mut buf = [0u16; 512];
     let mut len = u32::try_from(buf.len()).unwrap_or(512);
     // SAFETY: `buf` y `len` apuntan a memoria válida en la pila para el handle abierto.
-    unsafe {
+    if let Err(err) = unsafe {
         QueryFullProcessImageNameW(
             guard.0,
             PROCESS_NAME_WIN32,
             PWSTR(buf.as_mut_ptr()),
             &mut len,
         )
+    } {
+        debug!(pid, error = %err, "No se pudo consultar la ruta del proceso");
+        return None;
     }
-    .ok()?;
 
     let full_path = OsString::from_wide(&buf[..(len as usize)])
         .to_string_lossy()

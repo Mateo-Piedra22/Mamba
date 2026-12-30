@@ -3,10 +3,12 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::sync::OnceLock;
 
 use mamba_common::config::VideoCodec;
 use mamba_common::error::MambaError;
 use mamba_common::media::EncoderInfo;
+use tracing::warn;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, MF_E_ATTRIBUTENOTFOUND, MFMediaType_Video, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -24,15 +26,29 @@ pub struct WindowsEncoderDetector;
 
 impl EncoderDetector for WindowsEncoderDetector {
     fn detectar_encoders_hardware(&self) -> Result<Vec<EncoderInfo>, MambaError> {
+        static CACHE: OnceLock<Vec<EncoderInfo>> = OnceLock::new();
+        if let Some(cached) = CACHE.get() {
+            return Ok(cached.clone());
+        }
+
         let _com = ComGuard::inicializar()?;
         let _mf = MfGuard::iniciar()?;
 
         let mut resultado = Vec::new();
         for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
-            let activadores = enumerar_activadores_hw(codec)?;
-            for (info, _activate) in activadores {
-                resultado.push(info);
+            match enumerar_activadores_hw(codec) {
+                Ok(activadores) => {
+                    resultado.extend(activadores.into_iter().map(|(info, _)| info));
+                }
+                Err(err) => {
+                    // Un codec sin MFTs o un fallo puntual de enumeración no debe tumbar
+                    // la detección de los demás codecs.
+                    warn!(?codec, error = %err, "MFTEnumEx falló para un codec; continuando con el resto");
+                }
             }
+        }
+        if CACHE.set(resultado.clone()).is_err() {
+            tracing::debug!("Caché de encoders hardware ya inicializado concurrentemente");
         }
         Ok(resultado)
     }

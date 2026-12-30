@@ -2,7 +2,9 @@
 
 use mamba_common::config::VideoCodec;
 use mamba_common::error::MambaError;
-use mamba_common::media::{EncodedVideoPacket, EncoderInfo, GpuVendor, VideoEncodingConfig};
+use mamba_common::media::{
+    EncodedVideoPacket, EncoderInfo, GpuSurfaceLease, GpuVendor, VideoEncodingConfig,
+};
 use mamba_common::types::Hns;
 
 use crate::{EncoderDetector, VideoEncoder};
@@ -12,6 +14,7 @@ pub struct FakeVideoEncoder {
     cfg: VideoEncodingConfig,
     info: EncoderInfo,
     frame_counter: u64,
+    force_next_keyframe: bool,
 }
 
 impl FakeVideoEncoder {
@@ -29,6 +32,7 @@ impl FakeVideoEncoder {
             cfg,
             info,
             frame_counter: 0,
+            force_next_keyframe: false,
         })
     }
 }
@@ -47,7 +51,8 @@ impl VideoEncoder for FakeVideoEncoder {
         duration: Hns,
     ) -> Result<Vec<EncodedVideoPacket>, MambaError> {
         let gop = u64::from(self.cfg.gop_frame_count().max(1));
-        let is_keyframe = self.frame_counter.is_multiple_of(gop);
+        let is_keyframe = self.force_next_keyframe || self.frame_counter.is_multiple_of(gop);
+        self.force_next_keyframe = false;
         let idx = u32::try_from(self.frame_counter).unwrap_or(u32::MAX);
         let data = generar_paquete_sintetico(self.cfg.codec, is_keyframe, idx);
         self.frame_counter = self.frame_counter.saturating_add(1);
@@ -61,6 +66,22 @@ impl VideoEncoder for FakeVideoEncoder {
             data,
             codec_private_data: None,
         }])
+    }
+
+    fn encode_con_lease(
+        &mut self,
+        _surface: &Self::Surface,
+        lease: GpuSurfaceLease,
+        pts: Hns,
+        duration: Hns,
+    ) -> Result<Vec<EncodedVideoPacket>, MambaError> {
+        drop(lease);
+        self.encode(&(), pts, duration)
+    }
+
+    fn force_keyframe(&mut self) -> Result<(), MambaError> {
+        self.force_next_keyframe = true;
+        Ok(())
     }
 
     fn drain(&mut self) -> Result<Vec<EncodedVideoPacket>, MambaError> {
@@ -111,7 +132,11 @@ fn generar_paquete_sintetico(codec: VideoCodec, is_keyframe: bool, idx: u32) -> 
             if is_keyframe {
                 // VPS (32 -> 0x40), SPS (33 -> 0x42), PPS (34 -> 0x44), IDR_W_RADL (19 -> 0x26)
                 out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01]);
-                out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01]);
+                // SPS con profile_tier_level (104 bits) y RBSP mínimo válido para hvcC
+                out.extend_from_slice(&[
+                    0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x5D, 0xAD, 0x80, 0x00,
+                ]);
                 out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72]);
                 out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x06]);
             } else {
@@ -124,8 +149,10 @@ fn generar_paquete_sintetico(codec: VideoCodec, is_keyframe: bool, idx: u32) -> 
                 // OBU_SEQUENCE_HEADER (type=1, has_size=1 => 0x0A, size=4)
                 out.extend_from_slice(&[0x0A, 0x04, 0x00, 0x00, 0x00, 0x24]);
             }
-            // OBU_FRAME (type=6, has_size=1 => 0x32, size=8)
-            out.extend_from_slice(&[0x32, 0x08, 0x10, 0x00, 0x00, 0x00]);
+            // OBU_FRAME (type=6, has_size=1 => 0x32, size=8). El primer byte del
+            // payload codifica show_existing=0 y frame_type=0 (KEY) o 1 (INTER).
+            let frame_header = if is_keyframe { 0x10 } else { 0x48 };
+            out.extend_from_slice(&[0x32, 0x08, frame_header, 0x00, 0x00, 0x00]);
         }
     }
     // Evitamos emitir secuencias `00 00 01` dentro del payload (emulation prevention sintético)

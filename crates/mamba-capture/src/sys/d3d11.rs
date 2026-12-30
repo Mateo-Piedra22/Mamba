@@ -8,14 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mamba_common::error::MambaError;
-use mamba_common::media::{MAX_GPU_TEXTURE_POOL_SIZE, MIN_GPU_TEXTURE_POOL_SIZE, VideoPixelFormat};
+use mamba_common::media::{
+    CaptureTarget, CaptureTargetKind, GpuSurfaceLease, MAX_GPU_TEXTURE_POOL_SIZE,
+    MIN_GPU_TEXTURE_POOL_SIZE, VideoPixelFormat,
+};
 use mamba_common::types::Hns;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-    D3D_SRV_DIMENSION_TEXTURE2D,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1, D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
@@ -23,21 +26,31 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
     D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_TEXTURE2D,
     D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_ROTATION,
+    D3D11_VIDEO_PROCESSOR_ROTATION_90, D3D11_VIDEO_PROCESSOR_ROTATION_180,
+    D3D11_VIDEO_PROCESSOR_ROTATION_270, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
     ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VideoContext,
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    IDXGIFactory1,
+};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::core::{Interface, PCSTR};
 
 use crate::geometry::{RectI32, calcular_rect_destino};
@@ -71,12 +84,37 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     float4 hdr = SrcHdr.Load(int3(tid.xy, 0));
-    // Windows scRGB: 1.0 = 80 nits SDR white; normalizamos a rango SDR cinematográfico
-    float3 mapped = aces_filmic(max(hdr.rgb, 0.0) * 0.65);
+    // Windows scRGB: 1.0 = 80 nits SDR white; neutralizamos NaN/Inf y limitamos picos.
+    float3 rgb = hdr.rgb;
+    if (any(isnan(rgb)) || any(isinf(rgb))) {
+        rgb = float3(0.0, 0.0, 0.0);
+    }
+    rgb = clamp(rgb, 0.0, 16.0);
+    // Exposición SDR de referencia (blanco 80 nits) + curva fílmica ACES.
+    float3 mapped = aces_filmic(rgb * 0.65);
     float3 srgb = linear_to_srgb(mapped);
     DstSdr[tid.xy] = float4(srgb, 1.0);
 }
 "#;
+
+/// Traduce errores DXGI/D3D11 de dispositivo perdido o colgado a errores explícitos.
+pub(crate) fn mapear_error_d3d11(contexto: &str, err: &windows::core::Error) -> MambaError {
+    let code = err.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_HUNG
+        || code == DXGI_ERROR_DEVICE_RESET
+    {
+        MambaError::Captura {
+            detalle: format!(
+                "{contexto}: dispositivo GPU perdido ({code:?}, {err}); se requiere recrear la sesión"
+            ),
+        }
+    } else {
+        MambaError::Captura {
+            detalle: format!("{contexto}: {err}"),
+        }
+    }
+}
 
 /// Dispositivo D3D11 multihilo dedicado para captura, procesamiento GPU y encoding zero-copy.
 #[derive(Clone)]
@@ -86,20 +124,101 @@ pub struct D3D11GpuContext {
 }
 
 impl D3D11GpuContext {
-    /// Crea el dispositivo D3D11 con `VIDEO_SUPPORT | BGRA_SUPPORT` y protección multihilo.
+    /// Crea el dispositivo D3D11 por defecto con `VIDEO_SUPPORT | BGRA_SUPPORT` y multihilo.
     pub fn crear() -> Result<Self, MambaError> {
+        Self::crear_con_adapter(None)
+    }
+
+    /// Crea el dispositivo D3D11 sobre el adaptador DXGI dueño de `monitor`.
+    ///
+    /// Evita capturar el monitor equivocado en sistemas híbridos/multi-GPU: si el `HMONITOR`
+    /// no pertenece a ningún output enumerado devuelve error explícito (sin fallback silencioso).
+    pub fn crear_para_monitor(monitor: HMONITOR) -> Result<Self, MambaError> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+            .map_err(|e| mapear_error_d3d11("no se pudo crear IDXGIFactory1", &e))?;
+        for adapter_idx in 0..64u32 {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+                break;
+            };
+            for output_idx in 0..16u32 {
+                let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
+                    break;
+                };
+                let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                    continue;
+                };
+                if desc.Monitor == monitor {
+                    let ctx = Self::crear_con_adapter(Some(&adapter))?;
+                    debug!(
+                        adapter_idx,
+                        output_idx,
+                        "ID3D11Device creado sobre adaptador dueño del monitor objetivo"
+                    );
+                    return Ok(ctx);
+                }
+            }
+        }
+        Err(MambaError::Captura {
+            detalle: format!(
+                "el monitor objetivo (HMONITOR=0x{:x}) no pertenece a ningún adaptador DXGI enumerado",
+                monitor.0 as usize
+            ),
+        })
+    }
+
+    /// Crea el dispositivo D3D11 en el adaptador dueño del `CaptureTarget` (monitor o ventana).
+    pub fn crear_para_target(target: &CaptureTarget) -> Result<Self, MambaError> {
+        let monitor = match target.kind {
+            CaptureTargetKind::Monitor => {
+                if target.handle_raw == 0 {
+                    return Err(MambaError::Captura {
+                        detalle: "el monitor objetivo no tiene HMONITOR válido".to_owned(),
+                    });
+                }
+                HMONITOR(target.handle_raw as *mut core::ffi::c_void)
+            }
+            CaptureTargetKind::Window => {
+                if target.handle_raw == 0 {
+                    return Err(MambaError::Captura {
+                        detalle: "la ventana objetivo no tiene HWND válido".to_owned(),
+                    });
+                }
+                let hwnd =
+                    windows::Win32::Foundation::HWND(target.handle_raw as *mut core::ffi::c_void);
+                // SAFETY: `hwnd` proviene de la enumeración de ventanas y sigue siendo válido.
+                unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+            }
+        };
+        Self::crear_para_monitor(monitor)
+    }
+
+    fn crear_con_adapter(
+        adapter: Option<&windows::Win32::Graphics::Dxgi::IDXGIAdapter1>,
+    ) -> Result<Self, MambaError> {
         let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device = None;
         let mut context = None;
         let mut actual_level = D3D_FEATURE_LEVEL_11_0;
+        let driver_type = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        let adapter_base: Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter> = match adapter {
+            Some(a) => Some(a.cast().map_err(|e| MambaError::Captura {
+                detalle: format!("no se pudo obtener IDXGIAdapter del adaptador objetivo: {e}"),
+            })?),
+            None => None,
+        };
+        let adapter_param = adapter_base.as_ref();
 
         // SAFETY: `D3D11CreateDevice` recibe parámetros válidos y devuelve interfaces COM
         // con conteo de referencia administrado por `windows::core::Interface`.
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter_param,
+                driver_type,
                 windows::Win32::Foundation::HMODULE::default(),
                 flags,
                 Some(&feature_levels),
@@ -127,12 +246,18 @@ impl D3D11GpuContext {
         })?;
         // SAFETY: activar protección multihilo es obligatorio para compartir el device entre
         // captura (WGC/DXGI) y el codificador hardware (`IMFDXGIDeviceManager`).
-        unsafe {
-            let _ = multithread.SetMultithreadProtected(true);
+        let protegido = unsafe { multithread.SetMultithreadProtected(true) };
+        if !protegido.as_bool() {
+            // El driver puede negar la protección en adaptadores virtuales/WARP; se registra
+            // explícitamente y el pipeline serializa el acceso bajo su propio lock.
+            warn!(
+                "D3D11 no pudo activar SetMultithreadProtected; acceso serializado por el pipeline"
+            );
         }
 
         debug!(
             ?actual_level,
+            adapter = adapter.is_some(),
             "Dispositivo D3D11 multihilo Zero-Copy inicializado"
         );
         Ok(Self { device, context })
@@ -246,6 +371,28 @@ pub struct CapturedGpuFrame {
     pub pts: Hns,
     /// Duración nominal del cuadro en unidades de `100 ns` (`Hns`).
     pub duration: Hns,
+}
+
+impl CapturedGpuFrame {
+    /// Separa una referencia clonada de la textura y un lease que mantiene ocupado el slot
+    /// del pool hasta que el encoder asíncrono libere la superficie.
+    ///
+    /// El `Arc` del pool sobrevive dentro del lease; el slot no se reutiliza mientras el MFT
+    /// no haya terminado de leerlo, evitando carreras de datos en ingesta GPU zero-copy.
+    #[must_use]
+    pub fn dividir_para_encode(self) -> (ID3D11Texture2D, GpuSurfaceLease) {
+        let textura = self.pooled_texture.texture().clone();
+        let slot = self.pooled_texture;
+        let lease: GpuSurfaceLease = Box::new(move || {
+            drop(slot);
+        });
+        (textura, lease)
+    }
+
+    /// Libera explícitamente el slot del pool de forma inmediata (equivalente a `drop`).
+    pub fn liberar(self) {
+        drop(self.pooled_texture);
+    }
 }
 
 /// Pool fijo de 4 a 6 texturas NV12/P010 pre-asignadas en VRAM (cero alocaciones por cuadro).
@@ -394,6 +541,7 @@ struct HdrToneMapper {
     sdr_texture: Option<ID3D11Texture2D>,
     sdr_uav: Option<ID3D11UnorderedAccessView>,
     cached_size: (u32, u32),
+    cached_srv: Option<(usize, ID3D11ShaderResourceView)>,
 }
 
 impl HdrToneMapper {
@@ -464,6 +612,7 @@ impl HdrToneMapper {
             sdr_texture: None,
             sdr_uav: None,
             cached_size: (0, 0),
+            cached_srv: None,
         })
     }
 
@@ -521,25 +670,41 @@ impl HdrToneMapper {
             self.cached_size = (width, height);
         }
 
-        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 1,
+        let key = src_hdr.as_raw() as usize;
+        if self.cached_srv.as_ref().is_none_or(|(k, _)| *k != key) {
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
                 },
-            },
-        };
-        let mut srv = None;
-        // SAFETY: `src_hdr` es una textura `DXGI_FORMAT_R16G16B16A16_FLOAT` válida de WGC/DXGI.
-        unsafe { device.CreateShaderResourceView(src_hdr, Some(&srv_desc), Some(&mut srv)) }
-            .map_err(|e| MambaError::Captura {
-                detalle: format!("error creando SRV de entrada HDR: {e}"),
+            };
+            let mut srv = None;
+            // SAFETY: `src_hdr` es una textura `DXGI_FORMAT_R16G16B16A16_FLOAT` válida de WGC/DXGI.
+            unsafe { device.CreateShaderResourceView(src_hdr, Some(&srv_desc), Some(&mut srv)) }
+                .map_err(|e| mapear_error_d3d11("error creando SRV de entrada HDR", &e))?;
+            let srv = srv.ok_or_else(|| MambaError::Captura {
+                detalle: "CreateShaderResourceView no devolvió SRV de entrada HDR".to_owned(),
             })?;
+            self.cached_srv = Some((key, srv));
+        }
 
-        let srvs = [srv];
-        let uavs = [self.sdr_uav.clone()];
+        let srv = self
+            .cached_srv
+            .as_ref()
+            .map(|(_, srv)| srv.clone())
+            .ok_or_else(|| MambaError::Captura {
+                detalle: "SRV de entrada HDR no inicializado".to_owned(),
+            })?;
+        let uav = self.sdr_uav.clone().ok_or_else(|| MambaError::Captura {
+            detalle: "UAV intermedio SDR no inicializado".to_owned(),
+        })?;
+
+        let srvs = [Some(srv)];
+        let uavs = [Some(uav)];
         let groups_x = width.div_ceil(16);
         let groups_y = height.div_ceil(16);
 
@@ -577,8 +742,10 @@ pub struct GpuProcessorConfig {
     pub fps: u32,
     /// Estira 4:3 → 16:9 en GPU sin barras negras (FiveM PvP).
     pub stretch_4_3_to_16_9: bool,
-    /// Aplica tone-mapping HDR → SDR automático en GPU (`NV12` si `true`, `P010` si `false`).
+    /// Aplica tone-mapping HDR → SDR en GPU cuando la entrada es `RGBA16F` (shader HLSL).
     pub hdr_to_sdr: bool,
+    /// Formato de píxel real del pool de salida (`NV12` SDR o `P010` HDR nativo).
+    pub output_format: VideoPixelFormat,
     /// Cantidad de texturas fijas del pool en VRAM (`4..=6`).
     pub pool_size: usize,
 }
@@ -592,10 +759,14 @@ pub struct GpuVideoProcessor {
     processor: ID3D11VideoProcessor,
     pool: GpuTexturePool,
     hdr_mapper: Option<HdrToneMapper>,
+    input_view_cache: Option<(usize, ID3D11VideoProcessorInputView)>,
     output_width: u32,
     output_height: u32,
     stretch_4_3_to_16_9: bool,
     hdr_to_sdr: bool,
+    output_format: VideoPixelFormat,
+    pool_exhaustions: u64,
+    rotation: D3D11_VIDEO_PROCESSOR_ROTATION,
 }
 
 impl GpuVideoProcessor {
@@ -609,8 +780,20 @@ impl GpuVideoProcessor {
             fps,
             stretch_4_3_to_16_9,
             hdr_to_sdr,
+            output_format,
             pool_size,
         } = cfg;
+        if !matches!(
+            output_format,
+            VideoPixelFormat::Nv12 | VideoPixelFormat::P010
+        ) {
+            return Err(MambaError::Validacion {
+                campo: "capture.output_format".to_owned(),
+                detalle: format!(
+                    "el formato de salida GPU debe ser NV12 o P010 (recibido {output_format:?})"
+                ),
+            });
+        }
         let video_device: ID3D11VideoDevice =
             gpu.device().cast().map_err(|e| MambaError::Captura {
                 detalle: format!("la GPU no expone ID3D11VideoDevice: {e}"),
@@ -651,27 +834,35 @@ impl GpuVideoProcessor {
                 }
             })?;
 
-        // Configurar espacio de color Rec.709 cuando ID3D11VideoContext1 está disponible
+        // Espacios de color por formato de salida; `ID3D11VideoContext1` es preferido y
+        // `VideoProcessorSetStreamColorSpace` legacy cubre GPUs antiguas.
+        let input_space = if hdr_to_sdr {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        } else if output_format == VideoPixelFormat::P010 {
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        } else {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        };
+        let output_space = if output_format == VideoPixelFormat::P010 {
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+        } else {
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+        };
         if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
             // SAFETY: `processor` pertenece a `video_device` y el stream 0 es el flujo principal.
             unsafe {
-                vc1.VideoProcessorSetStreamColorSpace1(
-                    &processor,
-                    0,
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                );
-                vc1.VideoProcessorSetOutputColorSpace1(
-                    &processor,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                );
+                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, input_space);
+                vc1.VideoProcessorSetOutputColorSpace1(&processor, output_space);
+            }
+        } else {
+            // Legacy: YCbCr BT.709 rango limitado (Nominal_Range=1) en stream y salida.
+            let legacy = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0x14 };
+            // SAFETY: `processor` es válido y `legacy` apunta a una estructura inicializada.
+            unsafe {
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &legacy);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &legacy);
             }
         }
-
-        let target_format = if hdr_to_sdr {
-            VideoPixelFormat::Nv12
-        } else {
-            VideoPixelFormat::P010
-        };
 
         let pool = GpuTexturePool::crear(
             gpu.device(),
@@ -679,16 +870,16 @@ impl GpuVideoProcessor {
             &enumerator,
             output_width,
             output_height,
-            target_format,
+            output_format,
             pool_size,
         )?;
 
-        let hdr_mapper = match HdrToneMapper::compilar(gpu.device()) {
-            Ok(mapper) => Some(mapper),
-            Err(err) => {
-                warn!(error = %err, "Shader HLSL HDR->SDR no disponible; se usará conversión nativa VideoProcessor");
-                None
-            }
+        let hdr_mapper = if hdr_to_sdr || output_format == VideoPixelFormat::Nv12 {
+            // El shader debe existir para cualquier ruta que reciba RGBA16F: no hay
+            // degradación silenciosa a color incorrecto (BUG-A6-019).
+            Some(HdrToneMapper::compilar(gpu.device())?)
+        } else {
+            None
         };
 
         Ok(Self {
@@ -699,11 +890,49 @@ impl GpuVideoProcessor {
             processor,
             pool,
             hdr_mapper,
+            input_view_cache: None,
             output_width,
             output_height,
             stretch_4_3_to_16_9,
             hdr_to_sdr,
+            output_format,
+            pool_exhaustions: 0,
+            rotation: D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
         })
+    }
+
+    /// Configura la rotación de pantalla (DXGI) en el `VideoProcessor` antes del `Blt`.
+    pub fn establecer_rotacion(&mut self, grados: u32) -> Result<(), MambaError> {
+        self.rotation = match grados {
+            0 => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+            90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+            180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+            otro => {
+                return Err(MambaError::Captura {
+                    detalle: format!("rotación DXGI no soportada: {otro}°"),
+                });
+            }
+        };
+        Ok(())
+    }
+
+    /// Devuelve el formato real del pool de salida (`NV12`/`P010`).
+    #[must_use]
+    pub const fn output_format(&self) -> VideoPixelFormat {
+        self.output_format
+    }
+
+    /// Cantidad de cuadros descartados por pool agotado (backpressure del encoder).
+    #[must_use]
+    pub const fn pool_exhaustions(&self) -> u64 {
+        self.pool_exhaustions
+    }
+
+    /// Contexto GPU clonable para recrear el procesador tras un resize de la fuente.
+    #[must_use]
+    pub fn gpu_contexto(&self) -> D3D11GpuContext {
+        self.gpu.clone()
     }
 
     /// Convierte, escala y (opcionalmente) estira 4:3→16:9 / aplica HDR→SDR sobre `src_texture`
@@ -718,6 +947,7 @@ impl GpuVideoProcessor {
         duration: Hns,
     ) -> Result<Option<CapturedGpuFrame>, MambaError> {
         let Some(slot) = self.pool.adquirir_slot() else {
+            self.pool_exhaustions = self.pool_exhaustions.saturating_add(1);
             return Ok(None);
         };
 
@@ -727,20 +957,24 @@ impl GpuVideoProcessor {
 
         let effective_src = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && self.hdr_to_sdr
         {
-            if let Some(mapper) = &mut self.hdr_mapper {
-                mapper.aplicar(
-                    self.gpu.device(),
-                    self.gpu.context(),
-                    src_texture,
-                    src_desc.Width,
-                    src_desc.Height,
-                )?
-            } else {
-                src_texture.clone()
-            }
+            let mapper = self
+                .hdr_mapper
+                .as_mut()
+                .ok_or_else(|| MambaError::Captura {
+                    detalle: "llegó un cuadro HDR RGBA16F sin tone-mapper HLSL disponible"
+                        .to_owned(),
+                })?;
+            mapper.aplicar(
+                self.gpu.device(),
+                self.gpu.context(),
+                src_texture,
+                src_desc.Width,
+                src_desc.Height,
+            )?
         } else {
             src_texture.clone()
         };
+        let effective_key = effective_src.as_raw() as usize;
 
         let src_rect =
             src_crop.unwrap_or_else(|| RectI32::desde_tamano(src_desc.Width, src_desc.Height));
@@ -755,33 +989,53 @@ impl GpuVideoProcessor {
             self.stretch_4_3_to_16_9,
         );
 
-        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
+        if self
+            .input_view_cache
+            .as_ref()
+            .is_none_or(|(key, _)| *key != effective_key)
+        {
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
                 },
-            },
-        };
+            };
 
-        let mut in_view = None;
-        // SAFETY: `effective_src` pertenece al mismo `ID3D11Device` y es compatible con `enumerator`.
-        unsafe {
-            self.video_device.CreateVideoProcessorInputView(
-                &effective_src,
-                &self.enumerator,
-                &in_view_desc,
-                Some(&mut in_view),
-            )
+            let mut in_view = None;
+            // SAFETY: `effective_src` pertenece al mismo `ID3D11Device` y es compatible con `enumerator`.
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &effective_src,
+                    &self.enumerator,
+                    &in_view_desc,
+                    Some(&mut in_view),
+                )
+            }
+            .map_err(|e| {
+                mapear_error_d3d11(
+                    &format!(
+                        "no se pudo crear ID3D11VideoProcessorInputView (fmt={:?})",
+                        src_desc.Format
+                    ),
+                    &e,
+                )
+            })?;
+            let in_view = in_view.ok_or_else(|| MambaError::Captura {
+                detalle: "CreateVideoProcessorInputView no devolvió vista".to_owned(),
+            })?;
+            self.input_view_cache = Some((effective_key, in_view));
         }
-        .map_err(|e| MambaError::Captura {
-            detalle: format!(
-                "no se pudo crear ID3D11VideoProcessorInputView (fmt={:?}): {e}",
-                src_desc.Format
-            ),
-        })?;
+        let in_view = self
+            .input_view_cache
+            .as_ref()
+            .map(|(_, view)| view.clone())
+            .ok_or_else(|| MambaError::Captura {
+                detalle: "caché de input views sin vista inicializada".to_owned(),
+            })?;
 
         let win_src = RECT {
             left: src_rect.left,
@@ -801,10 +1055,20 @@ impl GpuVideoProcessor {
             right: i32::try_from(self.output_width).unwrap_or(i32::MAX),
             bottom: i32::try_from(self.output_height).unwrap_or(i32::MAX),
         };
+        let fondo_negro = D3D11_VIDEO_COLOR {
+            Anonymous: D3D11_VIDEO_COLOR_0 {
+                RGBA: D3D11_VIDEO_COLOR_RGBA {
+                    R: 0.0,
+                    G: 0.0,
+                    B: 0.0,
+                    A: 1.0,
+                },
+            },
+        };
 
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: std::mem::ManuallyDrop::new(in_view),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
             ..Default::default()
         };
         let streams = [stream];
@@ -813,6 +1077,17 @@ impl GpuVideoProcessor {
         // SAFETY: todas las vistas pertenecen al mismo `ID3D11VideoDevice`; liberamos
         // explícitamente el `ManuallyDrop` de `pInputSurface` inmediatamente después del Blt.
         let blt_res = unsafe {
+            self.video_context.VideoProcessorSetOutputBackgroundColor(
+                &self.processor,
+                false,
+                &fondo_negro,
+            );
+            self.video_context.VideoProcessorSetStreamRotation(
+                &self.processor,
+                0,
+                self.rotation != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+                self.rotation,
+            );
             self.video_context.VideoProcessorSetStreamSourceRect(
                 &self.processor,
                 0,
@@ -838,9 +1113,7 @@ impl GpuVideoProcessor {
             res
         };
 
-        blt_res.map_err(|e| MambaError::Captura {
-            detalle: format!("error en ID3D11VideoContext::VideoProcessorBlt GPU: {e}"),
-        })?;
+        blt_res.map_err(|e| mapear_error_d3d11("error en VideoProcessorBlt GPU", &e))?;
 
         Ok(Some(CapturedGpuFrame {
             pooled_texture: slot,
@@ -884,6 +1157,7 @@ mod tests {
                 fps: 60,
                 stretch_4_3_to_16_9: true,
                 hdr_to_sdr: true,
+                output_format: VideoPixelFormat::Nv12,
                 pool_size: 5,
             },
         ) {

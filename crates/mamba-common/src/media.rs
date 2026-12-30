@@ -131,6 +131,58 @@ pub struct EncoderInfo {
     pub adapter_luid: Option<u64>,
 }
 
+/// Contrato de liberación diferida de una superficie GPU prestada al encoder.
+///
+/// Permite que el encoder asíncrono retenga el slot del pool de VRAM hasta que el MFT
+/// terminó de leer la textura, sin acoplar `mamba-encode` con `mamba-capture`.
+pub type GpuSurfaceLease = Box<dyn FnOnce() + Send + 'static>;
+
+/// Decisión única de formato efectivo de captura/codificación (SSOT captura ↔ encoder).
+///
+/// Deriva el formato real de VRAM a partir de si la fuente es HDR verdadero, el codec
+/// elegido y el toggle `hdr_to_sdr`. Una fuente SDR nunca solicita `P010`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureFormatDecision {
+    /// La fuente entrega realmente HDR (requiere textura `RGBA16F` en WGC).
+    pub source_hdr: bool,
+    /// El pipeline debe aplicar tone-mapping HDR→SDR en GPU antes del `VideoProcessor`.
+    pub tone_map_to_sdr: bool,
+    /// Formato de píxel real de la superficie en VRAM.
+    pub output_format: VideoPixelFormat,
+}
+
+impl CaptureFormatDecision {
+    /// Decide formato y tone-mapping para la combinación fuente/codec/configuración.
+    ///
+    /// - SDR: siempre `NV12`, sin tone-mapping.
+    /// - HDR + `hdr_to_sdr` o codec 8-bit (H.264): tone-mapping obligatorio a `NV12`.
+    /// - HDR + HEVC/AV1 + `hdr_to_sdr = false`: salida nativa `P010` de 10 bits.
+    #[must_use]
+    pub const fn decidir(source_hdr: bool, codec: VideoCodec, hdr_to_sdr: bool) -> Self {
+        if !source_hdr {
+            return Self {
+                source_hdr: false,
+                tone_map_to_sdr: false,
+                output_format: VideoPixelFormat::Nv12,
+            };
+        }
+        let codec_admite_10bits = matches!(codec, VideoCodec::Hevc | VideoCodec::Av1);
+        if hdr_to_sdr || !codec_admite_10bits {
+            Self {
+                source_hdr: true,
+                tone_map_to_sdr: true,
+                output_format: VideoPixelFormat::Nv12,
+            }
+        } else {
+            Self {
+                source_hdr: true,
+                tone_map_to_sdr: false,
+                output_format: VideoPixelFormat::P010,
+            }
+        }
+    }
+}
+
 /// Configuración completa de codificación de video para una sesión de grabación.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoEncodingConfig {
@@ -167,11 +219,10 @@ impl VideoEncodingConfig {
             cqp_level: cfg.cqp_level,
             bitrate_kbps: cfg.bitrate_kbps,
             gop_secs: cfg.gop_secs,
-            input_format: if cfg.hdr_to_sdr {
-                VideoPixelFormat::Nv12
-            } else {
-                VideoPixelFormat::P010
-            },
+            // Sin detección real de fuente HDR el formato base es NV12; el pipeline lo
+            // sincroniza con `CaptureSessionConfig::output_pixel_format()`.
+            input_format: CaptureFormatDecision::decidir(false, cfg.codec, cfg.hdr_to_sdr)
+                .output_format,
         }
     }
 
@@ -319,6 +370,32 @@ mod tests {
         assert_eq!(cfg.gop_frame_count(), 120);
         assert_eq!(cfg.frame_duration_hns(), Hns(166_666));
         assert_eq!(cfg.gop_duration_hns(), Hns(20_000_000));
+    }
+
+    #[test]
+    fn decision_de_formato_sdr_siempre_nv12_y_hdr_respeta_codec() {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+            for hdr_to_sdr in [true, false] {
+                let sdr = CaptureFormatDecision::decidir(false, codec, hdr_to_sdr);
+                assert!(!sdr.source_hdr);
+                assert!(!sdr.tone_map_to_sdr);
+                assert_eq!(sdr.output_format, VideoPixelFormat::Nv12);
+            }
+        }
+        let h264_hdr = CaptureFormatDecision::decidir(true, VideoCodec::H264, false);
+        assert!(h264_hdr.tone_map_to_sdr);
+        assert_eq!(h264_hdr.output_format, VideoPixelFormat::Nv12);
+
+        let hevc_sdr = CaptureFormatDecision::decidir(true, VideoCodec::Hevc, true);
+        assert!(hevc_sdr.tone_map_to_sdr);
+        assert_eq!(hevc_sdr.output_format, VideoPixelFormat::Nv12);
+
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            let hdr = CaptureFormatDecision::decidir(true, codec, false);
+            assert!(hdr.source_hdr);
+            assert!(!hdr.tone_map_to_sdr);
+            assert_eq!(hdr.output_format, VideoPixelFormat::P010);
+        }
     }
 
     #[test]

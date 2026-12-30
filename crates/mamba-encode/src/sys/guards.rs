@@ -1,6 +1,8 @@
 //! Guardas RAII para recursos COM y Media Foundation (`ComGuard`, `MfGuard`, `MfBufferLockGuard`).
 
 use mamba_common::error::MambaError;
+use tracing::warn;
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaBuffer, MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
 };
@@ -22,8 +24,7 @@ impl ComGuard {
             Ok(Self {
                 debe_desinicializar: true,
             })
-        } else if hr.0 == -2_147_417_850 {
-            // RPC_E_CHANGED_MODE
+        } else if hr == RPC_E_CHANGED_MODE {
             Ok(Self {
                 debe_desinicializar: false,
             })
@@ -61,7 +62,9 @@ impl MfGuard {
 impl Drop for MfGuard {
     fn drop(&mut self) {
         // SAFETY: balancea exactamente la llamada previa a `MFStartup`.
-        let _ = unsafe { MFShutdown() };
+        if let Err(err) = unsafe { MFShutdown() } {
+            warn!(error = %err, "MFShutdown falló al liberar Media Foundation");
+        }
     }
 }
 
@@ -105,7 +108,9 @@ impl<'a> MfBufferLockGuard<'a> {
 impl Drop for MfBufferLockGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: balancea exactamente el `Lock` ejecutado en `bloquear`.
-        let _ = unsafe { self.buffer.Unlock() };
+        if let Err(err) = unsafe { self.buffer.Unlock() } {
+            warn!(error = %err, "IMFMediaBuffer::Unlock falló al liberar buffer de salida");
+        }
     }
 }
 
@@ -141,7 +146,7 @@ impl Drop for ActivateArrayGuard {
             unsafe {
                 let slice = std::slice::from_raw_parts_mut(self.ptr, self.count);
                 for slot in slice {
-                    let _ = slot.take();
+                    drop(slot.take());
                 }
                 CoTaskMemFree(Some(self.ptr.cast()));
             }

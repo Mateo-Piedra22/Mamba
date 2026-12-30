@@ -15,7 +15,7 @@ pub mod fake;
 pub mod sys;
 
 use mamba_common::error::MambaError;
-use mamba_common::media::{EncodedVideoPacket, EncoderInfo, GpuVendor};
+use mamba_common::media::{EncodedVideoPacket, EncoderInfo, GpuSurfaceLease, GpuVendor};
 use mamba_common::types::Hns;
 
 /// Puerto hexagonal para codificadores de video (HW Media Foundation o Fake en CI).
@@ -33,6 +33,24 @@ pub trait VideoEncoder {
         pts: Hns,
         duration: Hns,
     ) -> Result<Vec<EncodedVideoPacket>, MambaError>;
+
+    /// Codifica un cuadro reteniendo el lease de la superficie GPU hasta que el MFT terminó
+    /// de leerla. Los adaptadores síncronos pueden usar la implementación por defecto.
+    fn encode_con_lease(
+        &mut self,
+        surface: &Self::Surface,
+        lease: GpuSurfaceLease,
+        pts: Hns,
+        duration: Hns,
+    ) -> Result<Vec<EncodedVideoPacket>, MambaError> {
+        drop(lease);
+        self.encode(surface, pts, duration)
+    }
+
+    /// Solicita un keyframe forzado en el siguiente cuadro (si el backend lo soporta).
+    fn force_keyframe(&mut self) -> Result<(), MambaError> {
+        Ok(())
+    }
 
     /// Drena todos los cuadros remanentes en la cola interna del codificador al cerrar la sesión.
     fn drain(&mut self) -> Result<Vec<EncodedVideoPacket>, MambaError>;

@@ -14,6 +14,7 @@ use crate::geometry::qpc_delta_a_hns;
 pub struct QpcClock {
     frequency: i64,
     start_ticks: i64,
+    last_hns: i64,
 }
 
 impl QpcClock {
@@ -39,22 +40,25 @@ impl QpcClock {
         Ok(Self {
             frequency: freq,
             start_ticks: start,
+            last_hns: 0,
         })
     }
 
-    /// Devuelve el tiempo exacto transcurrido desde [`QpcClock::iniciar`] en unidades [`Hns`].
+    /// Devuelve el tiempo transcurrido desde [`QpcClock::iniciar`] en unidades [`Hns`].
     ///
-    /// No aloca memoria ni toma locks; apto para invocación directa en el loop de cuadros.
-    #[must_use]
-    pub fn ahora_hns(&self) -> Hns {
+    /// Propaga errores de `QueryPerformanceCounter` y clampa a monotónico creciente para que
+    /// los PTS nunca retrocedan. No aloca memoria ni toma locks.
+    pub fn ahora_hns(&mut self) -> Result<Hns, MambaError> {
         let mut now = 0i64;
         // SAFETY: puntero válido en pila para leer el contador monotónico del hardware.
-        let ok = unsafe { QueryPerformanceCounter(&mut now) }.is_ok();
-        if !ok {
-            return Hns::ZERO;
-        }
+        unsafe { QueryPerformanceCounter(&mut now) }.map_err(|e| MambaError::Captura {
+            detalle: format!("no se pudo leer QueryPerformanceCounter: {e}"),
+        })?;
         let delta = now.saturating_sub(self.start_ticks);
-        qpc_delta_a_hns(delta, self.frequency)
+        let calculado = qpc_delta_a_hns(delta, self.frequency).raw();
+        let monotono = calculado.max(self.last_hns);
+        self.last_hns = monotono;
+        Ok(Hns(monotono))
     }
 
     /// Frecuencia QPC del hardware en ticks por segundo.
@@ -70,11 +74,11 @@ mod tests {
 
     #[test]
     fn reloj_qpc_es_monotonico_y_exacto() -> Result<(), MambaError> {
-        let clock = QpcClock::iniciar()?;
+        let mut clock = QpcClock::iniciar()?;
         assert!(clock.frequency() > 0);
-        let t0 = clock.ahora_hns();
+        let t0 = clock.ahora_hns()?;
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let t1 = clock.ahora_hns();
+        let t1 = clock.ahora_hns()?;
         assert!(t1 >= t0);
         assert!(t1.raw() >= 50_000); // >= 5 ms en HNS
         Ok(())

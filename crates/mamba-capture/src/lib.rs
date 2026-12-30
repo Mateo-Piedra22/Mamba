@@ -36,6 +36,8 @@ pub struct CaptureSessionConfig {
     pub target_fps: u32,
     /// Estira resoluciones 4:3 (FiveM PvP) a 16:9 sin barras negras en GPU.
     pub stretch_4_3_to_16_9: bool,
+    /// La fuente monitoreada entrega HDR real (habilita pedir `RGBA16F` en WGC).
+    pub source_hdr: bool,
     /// Aplica tone-mapping HDR → SDR automático en GPU cuando llega `RGBA16F`.
     pub hdr_to_sdr: bool,
     /// Captura el cursor del mouse (cuando el backend lo soporta).
@@ -80,13 +82,19 @@ impl CaptureSessionConfig {
         Ok(())
     }
 
-    /// Devuelve el formato de salida esperado en el pool de VRAM (`Nv12` o `P010`).
+    /// Indica si el pipeline debe aplicar tone-mapping HDR→SDR en GPU.
+    #[must_use]
+    pub const fn tone_map_to_sdr(&self) -> bool {
+        self.source_hdr && self.hdr_to_sdr
+    }
+
+    /// Devuelve el formato de salida esperado en el pool de VRAM (`Nv12` por defecto SDR o `P010` HDR).
     #[must_use]
     pub const fn output_pixel_format(&self) -> VideoPixelFormat {
-        if self.hdr_to_sdr {
-            VideoPixelFormat::Nv12
-        } else {
+        if self.source_hdr && !self.hdr_to_sdr {
             VideoPixelFormat::P010
+        } else {
+            VideoPixelFormat::Nv12
         }
     }
 

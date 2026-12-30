@@ -33,7 +33,7 @@ impl WindowsCaptureSource {
                 let dxgi = DxgiDupFrameSource::crear(gpu, cfg)?;
                 Ok(Self::Dxgi(dxgi))
             }
-            CaptureBackendKind::Wgc | CaptureBackendKind::Fake => {
+            CaptureBackendKind::Wgc => {
                 match WgcFrameSource::crear(gpu.clone(), cfg) {
                     Ok(wgc) => Ok(Self::Wgc(wgc)),
                     Err(wgc_err) => {
@@ -52,6 +52,9 @@ impl WindowsCaptureSource {
                     }
                 }
             }
+            CaptureBackendKind::Fake => Err(MambaError::Captura {
+                detalle: "CaptureBackendKind::Fake no está disponible en el backend nativo de Windows; usar los adaptadores Fake de prueba directamente".to_owned(),
+            }),
         }
     }
 }
