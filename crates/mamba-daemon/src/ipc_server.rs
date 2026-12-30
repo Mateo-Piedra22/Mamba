@@ -191,6 +191,17 @@ impl EstadoInterno {
         }
     }
 
+    fn aplicar_modo_fivem(&mut self, mode: FivemAudioMode) {
+        self.audio.cambiar_modo_fivem(mode);
+        if let Some(handle) = self
+            .recording
+            .as_ref()
+            .and_then(ActiveRecordingSession::audio_handle)
+        {
+            handle.cambiar_modo_fivem(mode);
+        }
+    }
+
     /// Inicializa la cápsula HUD perezosamente (sólo al grabar o armar Replay), manteniendo
     /// el consumo de RAM en reposo por debajo del presupuesto de 15 MB.
     fn asegurar_hud(&mut self) {
@@ -524,6 +535,19 @@ impl DaemonContext {
         Ok(rules)
     }
 
+    /// Aplica Push-to-Talk en vivo al canal de micrófono de la sesión activa (si existe).
+    pub fn set_ptt_pressed(&self, pressed: bool) -> bool {
+        if let Ok(guard) = self.bloquear()
+            && let Some(handle) = guard
+                .recording
+                .as_ref()
+                .and_then(ActiveRecordingSession::audio_handle)
+        {
+            return handle.set_ptt_pressed("mic", pressed);
+        }
+        false
+    }
+
     /// Ejecuta el recuperador de grabaciones interrumpidas (`*.mamba.part`) al iniciar el daemon:
     /// repara el fragmento final válido con `mamba-mux`, indexa en SQLite y notifica vía IPC + HUD.
     pub fn ejecutar_recuperacion_inicio(&self) -> Result<RecoveryReport, MambaError> {
@@ -690,7 +714,7 @@ impl DaemonContext {
                         }
                         if let Some(fivem_mode) = rule.fivem_mode {
                             guard.config.audio.fivem_mode = fivem_mode;
-                            guard.audio.cambiar_modo_fivem(fivem_mode);
+                            guard.aplicar_modo_fivem(fivem_mode);
                         }
                         if let Some(replay_secs) = rule.replay_duration_secs {
                             guard.config.replay.duration_secs = replay_secs;
@@ -707,7 +731,7 @@ impl DaemonContext {
                         guard.active_profile_id = None;
                         guard.active_profile_name = None;
                         let fivem_mode = guard.config.audio.fivem_mode;
-                        guard.audio.cambiar_modo_fivem(fivem_mode);
+                        guard.aplicar_modo_fivem(fivem_mode);
                         let base_replay_secs = guard.config.replay.duration_secs;
                         if let Some(ring) = &mut guard.replay_ring
                             && let Err(err) = ring.actualizar_duracion_secs(base_replay_secs)
@@ -989,6 +1013,15 @@ impl DaemonContext {
                     let mut guard = self.bloquear()?;
                     let res = guard.audio.configurar_canal(&params)?;
                     if res.channel.channel_id == "mic" {
+                        if let Some(dsp) = res.channel.dsp.clone()
+                            && let Some(h) = guard
+                                .recording
+                                .as_ref()
+                                .and_then(ActiveRecordingSession::audio_handle)
+                            && let Err(err) = h.actualizar_dsp(dsp)
+                        {
+                            warn!(error = %err, "No se pudo aplicar DSP en vivo al micrófono");
+                        }
                         guard.enviar_hud(HudCommand::SetMicStatus {
                             muted: res.channel.muted,
                             speaking_while_muted: false,
@@ -1057,6 +1090,13 @@ impl DaemonContext {
                 let (res, nueva_cfg) = {
                     let mut guard = self.bloquear()?;
                     let res = guard.audio.cambiar_modo_fivem(params.mode);
+                    if let Some(h) = guard
+                        .recording
+                        .as_ref()
+                        .and_then(ActiveRecordingSession::audio_handle)
+                    {
+                        h.cambiar_modo_fivem(params.mode);
+                    }
                     guard.config.audio.fivem_mode = params.mode;
                     guard.base_config.audio.fivem_mode = params.mode;
                     guard.audio_sessions_cache = None;
@@ -1582,6 +1622,13 @@ impl DaemonContext {
             }
             let fivem_mode = guard.config.audio.fivem_mode;
             let res_modo = guard.audio.cambiar_modo_fivem(fivem_mode);
+            if let Some(h) = guard
+                .recording
+                .as_ref()
+                .and_then(ActiveRecordingSession::audio_handle)
+            {
+                h.cambiar_modo_fivem(fivem_mode);
+            }
             if !res_modo.ok {
                 avisos.push("No se pudo aplicar el modo FiveM solicitado".to_owned());
             }
@@ -2116,6 +2163,8 @@ impl DaemonContext {
                 live_controls: guard.audio.clonar_controles_vivos(),
                 fivem_mode: guard.audio.fivem_mode(),
                 vu_sink,
+                resolver: guard.audio.clonar_resolver(),
+                audio_handle: Arc::new(Mutex::new(None)),
             };
 
             let should_prepend = params.prepend_replay
@@ -2991,3 +3040,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+

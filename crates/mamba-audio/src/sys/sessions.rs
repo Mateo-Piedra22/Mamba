@@ -10,7 +10,7 @@ use std::sync::Arc;
 use mamba_common::audio::AudioSessionInfo;
 use mamba_common::error::MambaError;
 use mamba_common::types::Pid;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use windows::Win32::Foundation::{MAX_PATH, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
@@ -24,7 +24,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::core::{Interface, PCWSTR, PWSTR, Ref, Result as WinResult, implement};
 
@@ -94,11 +95,7 @@ impl IMMNotificationClient_Impl for MambaDeviceNotificationClient_Impl {
         if !flujo_relevante || !rol_relevante {
             return Ok(());
         }
-        debug!(
-            ?flow,
-            ?role,
-            "Cambio de dispositivo de audio por defecto detectado (hot-swap)"
-        );
+        // Sin logging dentro del callback COM: solo se incrementa la generación atómica.
         self.signals
             .default_device_generation
             .fetch_add(1, Ordering::Release);
@@ -286,6 +283,34 @@ pub fn resolver_ruta_proceso(pid: Pid) -> Option<String> {
 
     let slice = buf.get(..(len as usize))?;
     Some(String::from_utf16_lossy(slice))
+}
+
+/// Devuelve la hora de creación del proceso en ticks FILETIME (protección contra reutilización de PID).
+#[must_use]
+pub fn tiempo_creacion_proceso(pid: Pid) -> Option<u64> {
+    if pid.raw() == 0 {
+        return None;
+    }
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` permite leer tiempos sin privilegios elevados.
+    let handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid.raw()) }.ok()?;
+    let guard = Win32HandleGuard(handle);
+    let mut creacion = windows::Win32::Foundation::FILETIME::default();
+    let mut salida = windows::Win32::Foundation::FILETIME::default();
+    let mut kernel = windows::Win32::Foundation::FILETIME::default();
+    let mut usuario = windows::Win32::Foundation::FILETIME::default();
+    // SAFETY: los punteros locales son válidos y el handle es de un proceso vivo.
+    unsafe {
+        GetProcessTimes(
+            guard.raw(),
+            &mut creacion,
+            &mut salida,
+            &mut kernel,
+            &mut usuario,
+        )
+    }
+    .ok()?;
+    Some((u64::from(creacion.dwHighDateTime) << 32) | u64::from(creacion.dwLowDateTime))
 }
 
 /// Enumera todas las sesiones de audio activas en el endpoint de reproducción por defecto,

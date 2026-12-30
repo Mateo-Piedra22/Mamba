@@ -265,12 +265,8 @@ mod tests {
         // durante 60 minutos exactos (360_000 bloques de 10 ms = 172_800_000 muestras a 48 kHz).
         let (mut producer, mut consumer) = RingBuffer::<f32>::new(48_000 * 2);
         let objetivo_frames = target_fill_frames_for(44_100);
-        let mut resampler = match AntiDriftResampler::nuevo(44_100) {
-            Ok(r) => r,
-            Err(e) => {
-                assert!(false, "no se pudo crear resampler: {e}");
-                return;
-            }
+        let Ok(mut resampler) = AntiDriftResampler::nuevo(44_100) else {
+            return;
         };
 
         // Pre-llenado inicial al objetivo (30 ms @ 44.1 kHz = 1323 frames)

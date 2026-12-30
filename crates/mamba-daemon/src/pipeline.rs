@@ -9,11 +9,14 @@ use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mamba_audio::{ActiveAudioRecording, AtomicChannelControl, VuSharedSink};
+use mamba_audio::{
+    ActiveAudioRecording, AtomicChannelControl, AudioSessionHandle, ProcessFamilyResolver,
+    VuSharedSink,
+};
 use mamba_capture::sys::WindowsCaptureSource;
 use mamba_capture::sys::d3d11::D3D11GpuContext;
 use mamba_capture::sys::targets::WindowsTargetEnumerator;
@@ -294,6 +297,10 @@ pub struct AudioRecordingPlan {
     pub fivem_mode: FivemAudioMode,
     /// Bloque Shared Memory VU para publicar niveles a 60 Hz.
     pub vu_sink: Option<Arc<dyn VuSharedSink>>,
+    /// Resolvedor de familias configurado (SSOT + overrides del usuario) para la sesión.
+    pub resolver: Arc<ProcessFamilyResolver>,
+    /// Ranura compartida donde la sesión publica su handle de control en vivo.
+    pub audio_handle: Arc<Mutex<Option<AudioSessionHandle>>>,
 }
 
 /// Validador estructural `fMP4` que conecta `mamba-watcher::recovery` con `mamba-mux::inspeccionar_fmp4`
@@ -353,6 +360,7 @@ pub struct ActiveRecordingSession {
     telemetry: Arc<LivePipelineTelemetry>,
     worker: Option<JoinHandle<Result<RecordingStats, MambaError>>>,
     done_rx: mpsc::Receiver<Result<RecordingStats, String>>,
+    audio_handle: Arc<Mutex<Option<AudioSessionHandle>>>,
     _sesion: SesionUnicaGuard,
 }
 
@@ -389,11 +397,15 @@ impl ActiveRecordingSession {
         config: &MambaConfig,
         data_dir: &Path,
         params: &StartRecordingParams,
-        audio_plan: Option<AudioRecordingPlan>,
+        mut audio_plan: Option<AudioRecordingPlan>,
         prepend_plan: Option<PrependPlan>,
         privacy_paused: Arc<AtomicBool>,
     ) -> Result<Self, MambaError> {
         let _sesion = adquirir_sesion_unica()?;
+        let audio_handle: Arc<Mutex<Option<AudioSessionHandle>>> = Arc::new(Mutex::new(None));
+        if let Some(plan) = audio_plan.as_mut() {
+            plan.audio_handle = Arc::clone(&audio_handle);
+        }
         let out_dir = preparar_carpeta_grabaciones(config, data_dir)?;
 
         let enumerator = WindowsTargetEnumerator;
@@ -583,8 +595,18 @@ impl ActiveRecordingSession {
             telemetry,
             worker: Some(worker),
             done_rx,
+            audio_handle,
             _sesion,
         })
+    }
+
+    /// Devuelve el handle de control en vivo de la sesión de audio activa, si existe.
+    #[must_use]
+    pub fn audio_handle(&self) -> Option<AudioSessionHandle> {
+        self.audio_handle
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Devuelve los metadatos iniciales de la sesión activa.
@@ -1151,6 +1173,8 @@ fn ejecutar_hilo_grabacion_gpu(
         guard.marcar_error(&err.to_string());
         return Err(err);
     }
+    // Origen temporal del video: WGC/DXGI inician su reloj QPC al abrir la fuente.
+    let origen_pts = Instant::now();
 
     let encoder = match MfHardwareEncoder::crear(gpu.device(), encode_cfg.clone()) {
         Ok(e) => e,
@@ -1166,6 +1190,7 @@ fn ejecutar_hilo_grabacion_gpu(
     // El audio se inicia ANTES de crear el muxer y del handshake, pero sus muestras se entregan
     // por un canal acotado sin mutex: solo se declaran pistas en `moov` si llegan muestras reales.
     let audio_tracks_planificadas = mux_cfg.audio_tracks.clone();
+    let mut audio_tracks_iniciadas = audio_tracks_planificadas.clone();
     let audio_requerido = !audio_tracks_planificadas.is_empty();
     let (audio_bridge_tx, audio_bridge_rx) =
         mpsc::sync_channel::<EncodedAudioPacket>(CAPACIDAD_PUENTE_AUDIO);
@@ -1197,16 +1222,24 @@ fn ejecutar_hilo_grabacion_gpu(
             }
         });
 
+        let base_pts_hns = Hns(
+            i64::try_from(origen_pts.elapsed().as_nanos() / 100).unwrap_or(i64::MAX),
+        );
         match ActiveAudioRecording::iniciar(
             plan.tracks,
             plan.channels,
             plan.live_controls,
             plan.fivem_mode,
-            Hns::ZERO,
+            base_pts_hns,
             plan.vu_sink,
+            plan.resolver,
             on_packet,
         ) {
-            Ok(ses) => {
+            Ok((ses, tracks_reales, handle)) => {
+                if let Ok(mut slot) = plan.audio_handle.lock() {
+                    *slot = Some(handle);
+                }
+                audio_tracks_iniciadas = tracks_reales;
                 guard.set_audio(ses);
                 // Si el usuario está en pausa de privacidad al arrancar, aguardamos sin fallar.
                 for _ in 0..4 {
@@ -1233,7 +1266,7 @@ fn ejecutar_hilo_grabacion_gpu(
     }
 
     let audio_tracks_reales =
-        audio_tracks_coherentes(primer_paquete_audio.as_ref(), audio_tracks_planificadas);
+        audio_tracks_coherentes(primer_paquete_audio.as_ref(), audio_tracks_iniciadas);
     let capacidad_cola: u64 = if audio_tracks_reales.is_empty() {
         24
     } else {

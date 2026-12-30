@@ -4,6 +4,7 @@
 //! y encapsula los recursos nativos en guardas RAII deterministas.
 
 pub mod aac_mft;
+pub mod clock;
 pub mod devices;
 pub mod guards;
 pub mod icons;

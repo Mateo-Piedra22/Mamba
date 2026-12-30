@@ -10,7 +10,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::Arc;
 
-use mamba_common::audio::AUDIO_BLOCK_FRAMES_10MS;
+use mamba_common::audio::{AUDIO_BLOCK_FRAMES_10MS, AudioDspConfig};
 use mamba_common::constants::{AUDIO_SAMPLE_RATE_HZ, MAX_AUDIO_TRACK, VU_MAX_CHANNELS};
 use mamba_common::error::MambaError;
 use mamba_common::ipc::fnv1a_hex_64;
@@ -325,6 +325,26 @@ impl AudioMatrixMixer {
     #[must_use]
     pub const fn samples_produced(&self) -> Samples {
         self.samples_produced
+    }
+
+    /// Avanza el reloj interno del mezclador `bloques` de 10 ms sin mezclar audio
+    /// (catch-up acotado tras un atraso del hilo, manteniendo PTS alineado al reloj maestro).
+    pub fn saltar_bloques(&mut self, bloques: u64) {
+        let muestras = bloques.saturating_mul(MIXER_BLOCK_FRAMES as u64);
+        self.samples_produced = Samples(self.samples_produced.raw().saturating_add(muestras));
+    }
+
+    /// Actualiza en vivo la configuración DSP de la fuente asociada a un canal (sin bloquear audio).
+    pub fn actualizar_dsp_canal(&mut self, channel_id: &str, config: &AudioDspConfig) -> bool {
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.control.channel_id() == channel_id
+                && let Some(dsp) = slot.dsp.as_mut()
+            {
+                dsp.actualizar_config(config.clone());
+                return true;
+            }
+        }
+        false
     }
 
     /// Cantidad de fuentes registradas actualmente en el mezclador.

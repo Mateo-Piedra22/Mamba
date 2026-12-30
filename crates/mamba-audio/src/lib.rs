@@ -15,6 +15,7 @@
 #![warn(missing_docs)]
 
 pub mod audio_encoder;
+pub mod clock;
 pub mod dsp;
 pub mod engine;
 pub mod families;
@@ -27,6 +28,7 @@ pub mod sys;
 #[cfg(any(test, feature = "fake-encoder"))]
 pub use audio_encoder::FakeAudioEncoder;
 pub use audio_encoder::{AudioTrackEncoder, duracion_frame_aac_48k_hns};
+pub use clock::{AUDIO_BLOCK_HNS, AudioClock, DecisionPacing, RelojAudio, decidir_pacing};
 pub use dsp::{DSP_FRAME_SIZE, MicDspChain, SamplePeakLimiter, TruePeakLimiter};
 pub use engine::{
     AudioEngine, AudioPacketCallback, AudioSessionEnumerator, DEFAULT_TRACK_NAMES,
@@ -47,4 +49,6 @@ pub use resampler::{
     AntiDriftResampler, DEFAULT_TARGET_FILL_FRAMES, DEFAULT_TARGET_FILL_MS, MAX_SOURCE_RATE_HZ,
     MIN_SOURCE_RATE_HZ, RESAMPLER_BLOCK_FRAMES, target_fill_frames_for,
 };
-pub use session::{ActiveAudioRecording, AudioSessionStats, crear_codificador_pista};
+pub use session::{
+    ActiveAudioRecording, AudioSessionHandle, AudioSessionStats, crear_codificador_pista,
+};

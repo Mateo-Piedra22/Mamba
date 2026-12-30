@@ -107,7 +107,7 @@ pub type AudioPacketCallback = Box<dyn FnMut(EncodedAudioPacket) -> Result<(), M
 
 /// Estado vivo y controlador principal del motor de audio dentro de `mamba-daemon`.
 pub struct AudioEngine {
-    resolver: ProcessFamilyResolver,
+    resolver: Arc<ProcessFamilyResolver>,
     fivem_mode: FivemAudioMode,
     channels: BTreeMap<String, AudioChannelConfig>,
     live_controls: HashMap<String, Arc<AtomicChannelControl>>,
@@ -135,7 +135,7 @@ impl AudioEngine {
         let process_loopback_supported = false;
 
         let mut engine = Self {
-            resolver,
+            resolver: Arc::new(resolver),
             fivem_mode,
             channels: BTreeMap::new(),
             live_controls: HashMap::new(),
@@ -151,7 +151,7 @@ impl AudioEngine {
     #[must_use]
     pub fn fallback_sin_reglas(fivem_mode: FivemAudioMode, mic_rnnoise_enabled: bool) -> Self {
         let mut engine = Self {
-            resolver: ProcessFamilyResolver::vacio(),
+            resolver: Arc::new(ProcessFamilyResolver::vacio()),
             fivem_mode,
             channels: BTreeMap::new(),
             live_controls: HashMap::new(),
@@ -272,8 +272,14 @@ impl AudioEngine {
 
     /// Devuelve el resolvedor de familias de procesos SSOT.
     #[must_use]
-    pub const fn resolver(&self) -> &ProcessFamilyResolver {
-        &self.resolver
+    pub fn resolver(&self) -> &ProcessFamilyResolver {
+        self.resolver.as_ref()
+    }
+
+    /// Clona el resolvedor compartido para la sesión de captura de audio.
+    #[must_use]
+    pub fn clonar_resolver(&self) -> Arc<ProcessFamilyResolver> {
+        Arc::clone(&self.resolver)
     }
 
     /// Devuelve el modo actual de FiveM (`Unified` o `ProSplit`).
@@ -471,3 +477,4 @@ impl AudioEngine {
         self.live_controls.clone()
     }
 }
+
