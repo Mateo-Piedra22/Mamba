@@ -62,7 +62,7 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2.3"
 rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 anyhow = "1.0.97"
-windows = { version = "0.61.1" }
+windows = { version = "0.101.0" }
 tauri = { version = "2.5.1" }
 tauri-build = { version = "2.2.0" }
 resvg = { version = "0.45.1", default-features = false }
