@@ -3,12 +3,15 @@
 //! Cuando una grabación activa sufre un corte de luz, BSOD o `taskkill /F`, queda en disco
 //! un archivo `*.mamba.part` en formato `fMP4` crash-safe. Al volver a arrancar el daemon:
 //! 1. Escanea las carpetas configuradas en busca de archivos `*.mamba.part`.
-//! 2. Valida los boxes ISO-BMFF completos (`ftyp` + `moov` + pares `moof`/`mdat` íntegros)
-//!    vía el puerto [`Fmp4PrefixValidator`] (inyectado con `mamba_mux::inspeccionar_fmp4` en el daemon).
+//! 2. Valida los boxes ISO-BMFF completos **en streaming** (`ftyp` + `moov` + pares
+//!    `moof`/`mdat` íntegros) vía el puerto [`Fmp4PrefixValidator`] (inyectado con
+//!    `mamba_mux::inspeccionar_fmp4` en el daemon, sin leer el archivo completo a memoria).
 //! 3. Trunca limpiamente cualquier fragmento final incompleto y renombra a `.mp4`.
-//! 4. Devuelve los metadatos para indexar el clip en SQLite y emitir notificación al usuario.
+//! 4. Mueve a `cuarentena/` los archivos irrecuperables para no re-escandearlos indefinidamente.
+//! 5. Devuelve los metadatos para indexar el clip en SQLite y emitir notificación al usuario.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use mamba_common::error::MambaError;
@@ -17,6 +20,9 @@ use tracing::{info, warn};
 
 /// Sufijo utilizado mientras una grabación `fMP4` se encuentra abierta y activa en disco.
 pub const PARTIAL_RECORDING_SUFFIX: &str = ".mamba.part";
+
+/// Cantidad máxima de cajas de nivel superior que el validador básico recorre por archivo.
+const MAX_CAJAS_BASIC: u64 = 1_000_000;
 
 /// Construye la ruta temporal `*.mamba.part` correspondiente a un destino final `.mp4`.
 #[must_use]
@@ -37,83 +43,145 @@ pub struct ValidFmp4Prefix {
     pub playable_duration_ms: Milliseconds,
 }
 
-/// Puerto hexagonal para validar un buffer `fMP4` sin acoplar `mamba-watcher` a `mamba-mux`.
+/// Puerto hexagonal para validar un `fMP4` sin acoplar `mamba-watcher` a `mamba-mux`.
 pub trait Fmp4PrefixValidator: Send + Sync {
-    /// Inspecciona `data` y devuelve el prefijo reproducible completo tras un corte abrupto.
+    /// Inspecciona `data` en memoria y devuelve el prefijo reproducible completo.
     fn validate(&self, data: &[u8]) -> Result<ValidFmp4Prefix, MambaError>;
+
+    /// Inspecciona el archivo en disco **en streaming** (sin leerlo completo en RAM) y devuelve
+    /// el prefijo reproducible tras un corte abrupto.
+    fn validar_archivo(&self, path: &Path) -> Result<ValidFmp4Prefix, MambaError>;
 }
 
-/// Validador ISO-BMFF autónomo liviano (por defecto cuando no se inyecta uno externo).
+/// Validador ISO-BMFF autónomo liviano (fallback cuando no se inyecta el de `mamba-mux`).
+///
+/// Soporta cajas de 32 bits, `largesize` (64 bits) y `size == 0` (hasta EOF) sin cargar el
+/// archivo completo en memoria. La duración sólo se estima (2 s por fragmento) porque el
+/// validador de producción (`mamba-mux`) calcula la duración exacta parseando `tfdt/trun`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BasicIsoBmffValidator;
 
 impl Fmp4PrefixValidator for BasicIsoBmffValidator {
     fn validate(&self, data: &[u8]) -> Result<ValidFmp4Prefix, MambaError> {
-        let mut pos = 0usize;
-        let mut has_ftyp = false;
-        let mut has_moov = false;
-        let mut pending_moof = false;
-        let mut complete_fragments = 0u32;
-        let mut playable_prefix_bytes = 0usize;
-
-        while pos + 8 <= data.len() {
-            let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
-                as usize;
-            let fourcc = &data[pos + 4..pos + 8];
-            if size < 8 {
-                break;
-            }
-            let Some(end) = pos.checked_add(size) else {
-                break;
-            };
-            if end > data.len() {
-                break;
-            }
-
-            match fourcc {
-                b"ftyp" => {
-                    has_ftyp = true;
-                    playable_prefix_bytes = end;
-                }
-                b"moov" => {
-                    has_moov = true;
-                    playable_prefix_bytes = end;
-                }
-                b"moof" => {
-                    pending_moof = true;
-                }
-                b"mdat" => {
-                    if pending_moof {
-                        pending_moof = false;
-                        complete_fragments = complete_fragments.saturating_add(1);
-                        playable_prefix_bytes = end;
-                    }
-                }
-                _ => {
-                    if !pending_moof {
-                        playable_prefix_bytes = end;
-                    }
-                }
-            }
-            pos = end;
-        }
-
-        if !has_ftyp || !has_moov || complete_fragments == 0 {
-            return Ok(ValidFmp4Prefix {
-                playable_prefix_bytes: 0,
-                complete_fragments: 0,
-                playable_duration_ms: Milliseconds::ZERO,
-            });
-        }
-
-        // Estimación conservadora (2 s por fragmento IDR) cuando no se inyecta el parser completo de mamba-mux
-        let approx_ms = u64::from(complete_fragments).saturating_mul(2_000);
-        Ok(ValidFmp4Prefix {
-            playable_prefix_bytes,
-            complete_fragments,
-            playable_duration_ms: Milliseconds(approx_ms),
-        })
+        let mut cursor = std::io::Cursor::new(data);
+        validar_stream_basico(&mut cursor, data.len() as u64)
     }
+
+    fn validar_archivo(&self, path: &Path) -> Result<ValidFmp4Prefix, MambaError> {
+        let archivo = File::open(path).map_err(|source| MambaError::Io {
+            contexto: format!(
+                "abrir grabación parcial {} para validación streaming",
+                path.display()
+            ),
+            source,
+        })?;
+        let total_len = archivo
+            .metadata()
+            .map_err(|source| MambaError::Io {
+                contexto: format!("obtener tamaño de grabación parcial {}", path.display()),
+                source,
+            })?
+            .len();
+        let mut lector = BufReader::new(archivo);
+        validar_stream_basico(&mut lector, total_len)
+    }
+}
+
+fn validar_stream_basico<R: Read + Seek>(
+    lector: &mut R,
+    total_len: u64,
+) -> Result<ValidFmp4Prefix, MambaError> {
+    let mut pos = 0u64;
+    let mut iteraciones = 0u64;
+    let mut has_ftyp = false;
+    let mut has_moov = false;
+    let mut pending_moof = false;
+    let mut complete_fragments = 0u32;
+    let mut playable_prefix_bytes = 0u64;
+
+    while pos.saturating_add(8) <= total_len && iteraciones < MAX_CAJAS_BASIC {
+        iteraciones = iteraciones.saturating_add(1);
+        lector
+            .seek(SeekFrom::Start(pos))
+            .map_err(|source| MambaError::Io {
+                contexto: "buscar caja fMP4 en validación streaming".to_owned(),
+                source,
+            })?;
+        let mut header = [0u8; 8];
+        if lector.read_exact(&mut header).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let fourcc = [header[4], header[5], header[6], header[7]];
+        let mut header_len = 8u64;
+        let size = match size32 {
+            1 => {
+                let mut ext = [0u8; 8];
+                if lector.read_exact(&mut ext).is_err() {
+                    break;
+                }
+                header_len = 16;
+                u64::from_be_bytes(ext)
+            }
+            0 => total_len.saturating_sub(pos),
+            n if n >= 8 => u64::from(n),
+            _ => break,
+        };
+        if size < header_len {
+            break;
+        }
+        let Some(end) = pos.checked_add(size) else {
+            break;
+        };
+        if end > total_len {
+            break;
+        }
+
+        match &fourcc {
+            b"ftyp" => {
+                has_ftyp = true;
+                playable_prefix_bytes = end;
+            }
+            b"moov" => {
+                has_moov = true;
+                playable_prefix_bytes = end;
+            }
+            b"moof" => {
+                pending_moof = true;
+            }
+            b"mdat" => {
+                if pending_moof {
+                    pending_moof = false;
+                    complete_fragments = complete_fragments.saturating_add(1);
+                    playable_prefix_bytes = end;
+                }
+            }
+            _ => {
+                if !pending_moof {
+                    playable_prefix_bytes = end;
+                }
+            }
+        }
+        pos = end;
+    }
+
+    if !has_ftyp || !has_moov || complete_fragments == 0 {
+        return Ok(ValidFmp4Prefix {
+            playable_prefix_bytes: 0,
+            complete_fragments: 0,
+            playable_duration_ms: Milliseconds::ZERO,
+        });
+    }
+
+    let prefix = usize::try_from(playable_prefix_bytes).map_err(|_| MambaError::Replay {
+        detalle: "el prefijo fMP4 recuperable excede el espacio de direcciones".to_owned(),
+    })?;
+    let approx_ms = u64::from(complete_fragments).saturating_mul(2_000);
+    Ok(ValidFmp4Prefix {
+        playable_prefix_bytes: prefix,
+        complete_fragments,
+        playable_duration_ms: Milliseconds(approx_ms),
+    })
 }
 
 /// Metadatos de una grabación interrumpida recuperada exitosamente.
@@ -136,12 +204,18 @@ pub struct RecoveredRecording {
 }
 
 /// Reporte consolidado del escaneo de recuperación al iniciar el daemon.
+///
+/// La indexación en SQLite y el escaneo de `.mp4` sin índice se realizan en el daemon
+/// (`reconciliar_grabaciones_huerfanas`), por lo que este reporte es la fuente transaccional de
+/// recuperación al arranque.
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryReport {
     /// Grabaciones reparadas y listas para indexar en SQLite.
     pub recovered: Vec<RecoveredRecording>,
     /// Archivos `*.mamba.part` sin fragmentos completos válidos (irrecuperables).
     pub unrecoverable: Vec<PathBuf>,
+    /// Archivos movidos a `cuarentena/` para no volver a escanearse.
+    pub quarantined: Vec<PathBuf>,
 }
 
 /// Escanea `scan_dirs` buscando grabaciones interrumpidas (`*.mamba.part`), repara el fragmento
@@ -156,10 +230,17 @@ pub fn recuperar_grabaciones_interrumpidas(
         if !dir.is_dir() {
             continue;
         }
-        let entries = std::fs::read_dir(dir).map_err(|source| MambaError::Io {
-            contexto: format!("escanear grabaciones parciales en {}", dir.display()),
-            source,
-        })?;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                warn!(
+                    carpeta = %dir.display(),
+                    error = %err,
+                    "No se pudo leer carpeta de recuperación; se continúa con las demás"
+                );
+                continue;
+            }
+        };
 
         for entry in entries.flatten() {
             let path = entry.path();
@@ -186,16 +267,22 @@ pub fn recuperar_grabaciones_interrumpidas(
                 Ok(None) => {
                     warn!(
                         archivo = %path.display(),
-                        "Archivo .mamba.part sin fragmentos completos recuperables; omitido"
+                        "Archivo .mamba.part sin fragmentos completos recuperables; se mueve a cuarentena"
                     );
+                    if let Some(destino) = mover_a_cuarentena(&path) {
+                        report.quarantined.push(destino);
+                    }
                     report.unrecoverable.push(path);
                 }
                 Err(err) => {
                     warn!(
                         archivo = %path.display(),
                         error = %err,
-                        "No se pudo recuperar archivo .mamba.part"
+                        "No se pudo recuperar archivo .mamba.part; se mueve a cuarentena"
                     );
+                    if let Some(destino) = mover_a_cuarentena(&path) {
+                        report.quarantined.push(destino);
+                    }
                     report.unrecoverable.push(path);
                 }
             }
@@ -209,20 +296,33 @@ fn reparar_archivo_parcial(
     part_path: &Path,
     validator: &dyn Fmp4PrefixValidator,
 ) -> Result<Option<RecoveredRecording>, MambaError> {
-    let raw = std::fs::read(part_path).map_err(|source| MambaError::Io {
-        contexto: format!("leer grabación parcial {}", part_path.display()),
-        source,
-    })?;
-    if raw.is_empty() {
+    let file_len = std::fs::metadata(part_path)
+        .map_err(|source| MambaError::Io {
+            contexto: format!(
+                "leer metadatos de grabación parcial {}",
+                part_path.display()
+            ),
+            source,
+        })?
+        .len();
+    if file_len == 0 {
         return Ok(None);
     }
 
-    let valid = validator.validate(&raw)?;
+    let valid = validator.validar_archivo(part_path)?;
     if valid.playable_prefix_bytes == 0 || valid.complete_fragments == 0 {
         return Ok(None);
     }
+    let prefix_u64 = u64::try_from(valid.playable_prefix_bytes).unwrap_or(file_len);
+    if prefix_u64 > file_len {
+        return Err(MambaError::Replay {
+            detalle: format!(
+                "el validador reportó un prefijo de {prefix_u64} bytes mayor al archivo de {file_len} bytes"
+            ),
+        });
+    }
 
-    let truncated_bytes = raw.len().saturating_sub(valid.playable_prefix_bytes);
+    let truncated_bytes = usize::try_from(file_len.saturating_sub(prefix_u64)).unwrap_or(0);
     if truncated_bytes > 0 {
         let file = OpenOptions::new()
             .write(true)
@@ -231,11 +331,10 @@ fn reparar_archivo_parcial(
                 contexto: format!("abrir para truncar {}", part_path.display()),
                 source,
             })?;
-        file.set_len(valid.playable_prefix_bytes as u64)
-            .map_err(|source| MambaError::Io {
-                contexto: format!("truncar fragmento incompleto en {}", part_path.display()),
-                source,
-            })?;
+        file.set_len(prefix_u64).map_err(|source| MambaError::Io {
+            contexto: format!("truncar fragmento incompleto en {}", part_path.display()),
+            source,
+        })?;
         file.sync_all().map_err(|source| MambaError::Io {
             contexto: format!("sincronizar recuperación en {}", part_path.display()),
             source,
@@ -259,10 +358,49 @@ fn reparar_archivo_parcial(
         final_mp4_path: final_path,
         game_name,
         duration_ms: valid.playable_duration_ms,
-        size_bytes: valid.playable_prefix_bytes as u64,
+        size_bytes: prefix_u64,
         fragments_recovered: valid.complete_fragments,
         truncated_bytes,
     }))
+}
+
+fn mover_a_cuarentena(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let cuarentena = parent.join("cuarentena");
+    if let Err(err) = std::fs::create_dir_all(&cuarentena) {
+        warn!(
+            carpeta = %cuarentena.display(),
+            error = %err,
+            "No se pudo crear carpeta de cuarentena para grabaciones irrecuperables"
+        );
+        return None;
+    }
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("grabacion_fallida");
+    let mut destino = cuarentena.join(format!("{base}.bad"));
+    if destino.exists() {
+        for idx in 1..=999u32 {
+            let alt = cuarentena.join(format!("{base}.{idx}.bad"));
+            if !alt.exists() {
+                destino = alt;
+                break;
+            }
+        }
+    }
+    match std::fs::rename(path, &destino) {
+        Ok(()) => Some(destino),
+        Err(err) => {
+            warn!(
+                origen = %path.display(),
+                destino = %destino.display(),
+                error = %err,
+                "No se pudo mover archivo irrecuperable a cuarentena"
+            );
+            None
+        }
+    }
 }
 
 fn derivar_ruta_mp4_recuperada(part_path: &Path) -> PathBuf {
@@ -323,6 +461,16 @@ mod tests {
         v
     }
 
+    fn box_largesize(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = 16u64 + payload.len() as u64;
+        let mut v = Vec::with_capacity(total as usize);
+        v.extend_from_slice(&1u32.to_be_bytes());
+        v.extend_from_slice(fourcc);
+        v.extend_from_slice(&total.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
     #[test]
     fn recupera_mamba_part_truncando_fragmento_final_corrupto() -> Result<(), MambaError> {
         let dir = std::env::temp_dir().join(format!("mamba_recovery_test_{}", std::process::id()));
@@ -366,6 +514,51 @@ mod tests {
         assert!(rec.final_mp4_path.exists());
         assert!(!part.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn soporta_largesize_y_size_cero_hasta_eof() -> Result<(), MambaError> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&box_bytes(b"ftyp", b"isom\0\0\x02\0"));
+        bytes.extend_from_slice(&box_largesize(b"moov", b"moov_data"));
+        bytes.extend_from_slice(&box_largesize(b"moof", b"mfhd_1"));
+        // mdat con size == 0 (hasta EOF) tras moof pendiente
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(b"mdat");
+        bytes.extend_from_slice(b"payload_hasta_eof");
+
+        let valid = BasicIsoBmffValidator.validate(&bytes)?;
+        assert_eq!(valid.complete_fragments, 1);
+        assert_eq!(valid.playable_prefix_bytes, bytes.len());
+        Ok(())
+    }
+
+    #[test]
+    fn irrecuperable_se_mueve_a_cuarentena_y_no_se_reescanea() -> Result<(), MambaError> {
+        let dir = std::env::temp_dir().join(format!("mamba_recovery_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|source| MambaError::Io {
+            contexto: "crear temp recovery bad".to_owned(),
+            source,
+        })?;
+        let part = dir.join("rota.mp4.mamba.part");
+        std::fs::write(&part, b"no es un fmp4 valido").map_err(|source| MambaError::Io {
+            contexto: "escribir partial inválido".to_owned(),
+            source,
+        })?;
+
+        let report1 =
+            recuperar_grabaciones_interrumpidas(&[dir.as_path()], &BasicIsoBmffValidator)?;
+        assert_eq!(report1.unrecoverable.len(), 1);
+        assert_eq!(report1.quarantined.len(), 1);
+        assert!(report1.quarantined[0].exists());
+        assert!(!part.exists());
+
+        let report2 =
+            recuperar_grabaciones_interrumpidas(&[dir.as_path()], &BasicIsoBmffValidator)?;
+        assert!(report2.unrecoverable.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

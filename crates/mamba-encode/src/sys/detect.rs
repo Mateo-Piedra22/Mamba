@@ -1,5 +1,7 @@
-//! Detección automática de encoders hardware (NVIDIA NVENC, AMD AMF, Intel QSV)
-//! vía Media Foundation `MFTEnumEx`.
+//! Detección de encoders hardware disponibles vía Media Foundation `MFTEnumEx`.
+//!
+//! NVIDIA NVENC, AMD (VCN/AMF) e Intel Quick Sync se exponen como MFTs hardware provistos por
+//! el driver del sistema; Mamba no enlaza SDKs directos ni usa nombres comerciales fijos.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;

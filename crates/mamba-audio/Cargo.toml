@@ -16,6 +16,8 @@ fake-encoder = []
 workspace = true
 
 [dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
 mamba-common.workspace = true
 nnnoiseless.workspace = true
 regex.workspace = true

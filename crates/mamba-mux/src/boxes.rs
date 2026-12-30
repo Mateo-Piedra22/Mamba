@@ -303,9 +303,10 @@ fn escribir_udta_capitulos(dst: &mut Vec<u8>, chapters: &[ChapterBookmark]) {
         let start_hns = u64::try_from(cap.timestamp_hns.raw().max(0)).unwrap_or(0);
         chpl.extend_from_slice(&start_hns.to_be_bytes());
         let label_bytes = cap.label.as_bytes();
-        let len_u8 = u8::try_from(label_bytes.len().min(255)).unwrap_or(255);
-        chpl.push(len_u8);
-        chpl.extend_from_slice(&label_bytes[..usize::from(len_u8)]);
+        // El box `chpl` usa un byte de longitud por etiqueta: cortamos sin partir caracteres UTF-8.
+        let label_len = truncar_utf8_a_bytes(label_bytes, 255);
+        chpl.push(u8::try_from(label_len).unwrap_or(255));
+        chpl.extend_from_slice(&label_bytes[..label_len]);
     }
 
     let mut udta_body = Vec::with_capacity(chpl.len() + 8);
@@ -379,13 +380,10 @@ fn escribir_trak_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<()
     let track_id = mp4_track_id_para_audio(audio.track);
     let mut trak_body = Vec::with_capacity(448);
 
-    // Track 1 (Master Mix) habilitado por defecto (track_enabled | track_in_movie);
-    // Tracks 2..6 quedan en el mismo alternate_group como stems seleccionables.
-    let flags = if audio.track.is_master() {
-        0x0000_0003
-    } else {
-        0x0000_0002
-    };
+    // Track 1 (Master Mix) y stems 2..6 habilitados (track_enabled | track_in_movie) con
+    // `alternate_group = 0`: todos son seleccionables en el reproductor y ningún player los
+    // trata como alternativas mutuamente excluyentes.
+    let flags = 0x0000_0003;
     escribir_tkhd_audio(&mut trak_body, track_id, flags);
     escribir_mdia_audio(&mut trak_body, audio)?;
     escribir_box(dst, b"trak", &trak_body);
@@ -567,6 +565,7 @@ fn escribir_stbl_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<()
 
     let default_aac = aac_lc_48k_stereo_specific_config();
     let default_opus = opus_48k_stereo_dops_config();
+    let bitrate_bps = audio.bitrate_kbps.raw().saturating_mul(1_000);
     let fourcc: &[u8; 4] = match audio.codec {
         AudioCodec::AacLc => {
             let asc = if audio.codec_private_data.is_empty() {
@@ -574,12 +573,10 @@ fn escribir_stbl_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<()
             } else {
                 audio.codec_private_data.as_slice()
             };
-            let esds_body = construir_esds_aac(
-                mp4_track_id_para_audio(audio.track),
-                audio.bitrate_kbps.raw().saturating_mul(1_000),
-                asc,
-            )?;
+            let esds_body =
+                construir_esds_aac(mp4_track_id_para_audio(audio.track), bitrate_bps, asc)?;
             escribir_full_box(&mut sample_entry, b"esds", 0, 0, &esds_body);
+            escribir_btrt(&mut sample_entry, bitrate_bps);
             b"mp4a"
         }
         AudioCodec::Opus => {
@@ -589,6 +586,7 @@ fn escribir_stbl_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<()
                 default_opus.as_slice()
             };
             escribir_box(&mut sample_entry, b"dOps", dops);
+            escribir_btrt(&mut sample_entry, bitrate_bps);
             b"Opus"
         }
     };
@@ -603,35 +601,72 @@ fn escribir_stbl_audio(dst: &mut Vec<u8>, audio: &AudioTrackConfig) -> Result<()
     Ok(())
 }
 
+/// Escribe un box `btrt` estándar (bufferSizeDB = 0, maxBitrate = avgBitrate = `bitrate_bps`).
+fn escribir_btrt(dst: &mut Vec<u8>, bitrate_bps: u32) {
+    let mut btrt = Vec::with_capacity(12);
+    btrt.extend_from_slice(&0u32.to_be_bytes());
+    btrt.extend_from_slice(&bitrate_bps.to_be_bytes());
+    btrt.extend_from_slice(&bitrate_bps.to_be_bytes());
+    escribir_box(dst, b"btrt", &btrt);
+}
+
+/// Escribe una longitud de descriptor MPEG-4 con codificación variable (1..=4 bytes de 7 bits).
+fn escribir_longitud_descriptor(out: &mut Vec<u8>, len: usize) {
+    let mut bytes = [0u8; 4];
+    let mut n = 0usize;
+    let mut valor = len;
+    loop {
+        bytes[n] = u8::try_from(valor & 0x7F).unwrap_or(0);
+        valor >>= 7;
+        n += 1;
+        if valor == 0 || n == 4 {
+            break;
+        }
+    }
+    for i in (0..n).rev() {
+        let mut b = bytes[i];
+        if i != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+    }
+}
+
+/// Devuelve el mayor prefijo de `bytes` de longitud <= `max` que no parte un carácter UTF-8.
+fn truncar_utf8_a_bytes(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return bytes.len();
+    }
+    let mut len = max;
+    while len > 0 && (bytes[len] & 0xC0) == 0x80 {
+        len -= 1;
+    }
+    len
+}
+
 /// Construye el cuerpo `ES_Descriptor` (ISO/IEC 14496-1) para AAC-LC dentro del box `esds`.
 fn construir_esds_aac(
     es_id: u32,
     bitrate_bps: u32,
     audio_specific_config: &[u8],
 ) -> Result<Vec<u8>, MambaError> {
-    if audio_specific_config.len() > 64 {
+    if audio_specific_config.len() > 512 {
         return Err(MambaError::Muxer {
-            detalle: "AudioSpecificConfig AAC-LC excede el límite esperado de 64 bytes".to_owned(),
+            detalle: "AudioSpecificConfig AAC-LC excede el límite esperado de 512 bytes".to_owned(),
         });
     }
-    let asc_len = u8::try_from(audio_specific_config.len()).map_err(|_| MambaError::Muxer {
-        detalle: "longitud de AudioSpecificConfig fuera de u8".to_owned(),
-    })?;
 
     // DecoderSpecificInfo (tag 0x05)
-    let mut dec_spec = Vec::with_capacity(2 + audio_specific_config.len());
+    let mut dec_spec = Vec::with_capacity(5 + audio_specific_config.len());
     dec_spec.push(0x05);
-    dec_spec.push(asc_len);
+    escribir_longitud_descriptor(&mut dec_spec, audio_specific_config.len());
     dec_spec.extend_from_slice(audio_specific_config);
 
     // DecoderConfigDescriptor (tag 0x04)
     let dec_cfg_payload_len = 13 + dec_spec.len();
-    let dec_cfg_len_u8 = u8::try_from(dec_cfg_payload_len).map_err(|_| MambaError::Muxer {
-        detalle: "DecoderConfigDescriptor excede longitud de 1 byte".to_owned(),
-    })?;
-    let mut dec_cfg = Vec::with_capacity(2 + dec_cfg_payload_len);
+    let mut dec_cfg = Vec::with_capacity(5 + dec_cfg_payload_len);
     dec_cfg.push(0x04);
-    dec_cfg.push(dec_cfg_len_u8);
+    escribir_longitud_descriptor(&mut dec_cfg, dec_cfg_payload_len);
     dec_cfg.push(0x40); // objectTypeIndication = Audio ISO/IEC 14496-3 (MPEG-4 Audio)
     dec_cfg.push(0x15); // streamType = 0x05 (AudioStream) << 2 | upstream=0 | reserved=1
     dec_cfg.extend_from_slice(&[0x00, 0x00, 0x00]); // bufferSizeDB
@@ -644,13 +679,10 @@ fn construir_esds_aac(
 
     // ES_Descriptor (tag 0x03)
     let es_payload_len = 3 + dec_cfg.len() + sl_cfg.len();
-    let es_len_u8 = u8::try_from(es_payload_len).map_err(|_| MambaError::Muxer {
-        detalle: "ES_Descriptor excede longitud de 1 byte".to_owned(),
-    })?;
     let es_id_u16 = u16::try_from(es_id).unwrap_or(2);
-    let mut out = Vec::with_capacity(2 + es_payload_len);
+    let mut out = Vec::with_capacity(5 + es_payload_len);
     out.push(0x03);
-    out.push(es_len_u8);
+    escribir_longitud_descriptor(&mut out, es_payload_len);
     out.extend_from_slice(&es_id_u16.to_be_bytes());
     out.push(0x00); // flags
     out.extend_from_slice(&dec_cfg);

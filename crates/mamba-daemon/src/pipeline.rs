@@ -324,6 +324,27 @@ impl Fmp4PrefixValidator for MuxFmp4Validator {
             playable_duration_ms: Milliseconds(insp.playable_duration_ms()),
         })
     }
+
+    fn validar_archivo(&self, path: &std::path::Path) -> Result<ValidFmp4Prefix, MambaError> {
+        let archivo = std::fs::File::open(path).map_err(|source| MambaError::Io {
+            contexto: format!(
+                "abrir grabación parcial {} para validación streaming",
+                path.display()
+            ),
+            source,
+        })?;
+        let mut lector = mamba_mux::LectorFmp4Streaming::nuevo(archivo)?;
+        let validacion = lector.validar_prefijo_parcial()?;
+        let prefix =
+            usize::try_from(validacion.playable_prefix_bytes).map_err(|_| MambaError::Replay {
+                detalle: "el prefijo fMP4 recuperable excede el espacio de direcciones".to_owned(),
+            })?;
+        Ok(ValidFmp4Prefix {
+            playable_prefix_bytes: prefix,
+            complete_fragments: validacion.complete_fragments,
+            playable_duration_ms: Milliseconds(validacion.duration_ms),
+        })
+    }
 }
 
 /// Guarda RAII que libera la bandera global de sesión única al terminar o fallar.
@@ -436,7 +457,14 @@ impl ActiveRecordingSession {
         video_cfg.width = out_width;
         video_cfg.height = out_height;
 
-        let encode_cfg = VideoEncodingConfig::desde_video_config(&video_cfg);
+        let source_hdr = mamba_capture::sys::targets::objetivo_es_hdr(&target);
+        let decision_formato = mamba_common::media::CaptureFormatDecision::decidir(
+            source_hdr,
+            video_cfg.codec,
+            video_cfg.hdr_to_sdr,
+        );
+        let mut encode_cfg = VideoEncodingConfig::desde_video_config(&video_cfg);
+        encode_cfg.input_format = decision_formato.output_format;
         encode_cfg.validar()?;
         let target_fps = encode_cfg.fps;
 
@@ -448,8 +476,8 @@ impl ActiveRecordingSession {
             output_height: out_height,
             target_fps: encode_cfg.fps,
             stretch_4_3_to_16_9: video_cfg.stretch_4_3_to_16_9,
-            source_hdr: false,
-            hdr_to_sdr: video_cfg.hdr_to_sdr,
+            source_hdr: decision_formato.source_hdr,
+            hdr_to_sdr: decision_formato.tone_map_to_sdr || video_cfg.hdr_to_sdr,
             capture_cursor: video_cfg.capture_cursor,
             texture_pool_size: DEFAULT_GPU_TEXTURE_POOL_SIZE,
         };
@@ -983,11 +1011,42 @@ impl<E: VideoEncoder> GrabacionGuard<E> {
         self.cerrado = true;
         let mut causas: Vec<String> = Vec::new();
 
-        if let Some(audio) = self.audio.take()
-            && let Err(err) = audio.detener()
-        {
-            causas.push(format!("detener audio: {err}"));
-            error!(error = %err, "Error deteniendo sesión de audio al finalizar grabación");
+        if let Some(audio) = self.audio.take() {
+            match audio.detener() {
+                Ok(audio_stats) => {
+                    if audio_stats.capture_errors > 0
+                        || audio_stats.frames_dropped > 0
+                        || audio_stats.discontinuities > 0
+                        || audio_stats.exclusive_conflict
+                        || audio_stats.device_invalidated
+                    {
+                        warn!(
+                            blocks_mixed = audio_stats.blocks_mixed,
+                            packets_encoded = audio_stats.packets_encoded,
+                            rebinds = audio_stats.rebinds_performed,
+                            rebinds_failed = audio_stats.rebinds_failed,
+                            blocks_dropped_catchup = audio_stats.blocks_dropped_catchup,
+                            capture_errors = audio_stats.capture_errors,
+                            frames_dropped = audio_stats.frames_dropped,
+                            discontinuities = audio_stats.discontinuities,
+                            exclusive_conflict = audio_stats.exclusive_conflict,
+                            device_invalidated = audio_stats.device_invalidated,
+                            "Sesión de audio finalizada con incidencias de salud"
+                        );
+                    } else {
+                        info!(
+                            blocks_mixed = audio_stats.blocks_mixed,
+                            packets_encoded = audio_stats.packets_encoded,
+                            rebinds = audio_stats.rebinds_performed,
+                            "Sesión de audio finalizada sin incidencias"
+                        );
+                    }
+                }
+                Err(err) => {
+                    causas.push(format!("detener audio: {err}"));
+                    error!(error = %err, "Error deteniendo sesión de audio al finalizar grabación");
+                }
+            }
         }
 
         if let Some((mut estado, emisor)) = self.puente_audio.take()
@@ -1275,6 +1334,9 @@ fn ejecutar_hilo_grabacion_gpu(
     let mut mux_cfg_final = mux_cfg;
     mux_cfg_final.audio_tracks = audio_tracks_reales;
     mux_cfg_final.io_queue_capacity = usize::try_from(capacidad_cola).unwrap_or(24);
+    // El muxer declara HDR (`colr`) solo si el encoder negoció realmente P010 de 10 bits.
+    mux_cfg_final.is_hdr =
+        encoder.formato_entrada_efectivo() == mamba_common::media::VideoPixelFormat::P010;
 
     let muxer = match AsyncFmp4Muxer::crear_archivo(file_path, mux_cfg_final) {
         Ok(m) => m,
@@ -1390,6 +1452,7 @@ fn ejecutar_hilo_grabacion_gpu(
     // Bucle de captura + codificación Zero-Copy GPU (sin copias VRAM->CPU ni locks bloqueantes)
     let timeout_ms = (1_000 / encode_cfg.fps.max(1)).clamp(4, 16);
     let mut last_pts = Hns(-1);
+    let mut coalesced_drops_previos = 0u64;
     let resultado: Result<(), MambaError> = (|| {
         while !stop_flag.load(Ordering::Acquire) {
             if privacy_paused.load(Ordering::Acquire) {
@@ -1407,6 +1470,14 @@ fn ejecutar_hilo_grabacion_gpu(
             match source.next_frame(timeout_ms) {
                 Ok(Some(frame)) => {
                     telemetry.frames_captured.fetch_add(1, Ordering::Relaxed);
+                    // Propagamos los cuadros absorbidos por coalescing del backend (WGC/DXGI).
+                    let coalesced = source.coalesced_drops();
+                    if coalesced > coalesced_drops_previos {
+                        let delta = coalesced - coalesced_drops_previos;
+                        coalesced_drops_previos = coalesced;
+                        telemetry.dropped_frames.fetch_add(delta, Ordering::Relaxed);
+                        telemetry.video_dropped.fetch_add(delta, Ordering::Relaxed);
+                    }
                     // PTS no monótono: se descarta el cuadro, nunca se fabrica `last_pts + 1`.
                     if frame.pts <= last_pts {
                         registrar_descarte_pts(telemetry);
@@ -1983,7 +2054,23 @@ mod tests {
         std::thread::sleep(Duration::from_secs(10));
         let finished = session.detener()?;
 
-        assert_eq!(finished.stats.dropped_frames, 0);
+        println!(
+            "GPU 10s stats: captured={} encoded={} dropped={}",
+            finished.stats.frames_captured,
+            finished.stats.frames_encoded,
+            finished.stats.dropped_frames
+        );
+        // La contabilidad ahora incluye los cuadros absorbidos por coalescing de WGC; permitimos
+        // como máximo 1 cuadro de arranque y exigimos que todos los capturados se codifiquen.
+        assert!(
+            finished.stats.dropped_frames <= 1,
+            "coalescing excesivo en captura real 10 s: {}",
+            finished.stats.dropped_frames
+        );
+        assert_eq!(
+            finished.stats.frames_encoded, finished.stats.frames_captured,
+            "todos los cuadros capturados deben llegar al encoder"
+        );
         assert!(
             finished.stats.frames_encoded > 0,
             "la captura real de 10 s no entregó ningún cuadro"

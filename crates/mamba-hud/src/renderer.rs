@@ -134,19 +134,25 @@ impl HudController {
                 let mut renderer = match renderer_factory() {
                     Ok(r) => r,
                     Err(err) => {
-                        let _ = init_tx.send(Err(err));
+                        if let Err(send_err) = init_tx.send(Err(err)) {
+                            warn!(error = %send_err, "No se pudo notificar el fallo de creación del HUD");
+                        }
                         return;
                     }
                 };
                 let excluded = renderer.exclude_from_capture_applied();
                 if !excluded {
-                    let _ = init_tx.send(Err(MambaError::Hud {
+                    if let Err(send_err) = init_tx.send(Err(MambaError::Hud {
                         detalle: "WDA_EXCLUDEFROMCAPTURE no se pudo verificar; HUD abortado por seguridad".to_owned(),
-                    }));
+                    })) {
+                        warn!(error = %send_err, "No se pudo notificar el aborto de seguridad del HUD");
+                    }
                     renderer.close();
                     return;
                 }
-                let _ = init_tx.send(Ok(true));
+                if let Err(send_err) = init_tx.send(Ok(true)) {
+                    warn!(error = %send_err, "No se pudo confirmar la inicialización del HUD");
+                }
 
                 bucle_hud(initial_config, renderer, sound_player, rx);
             })
@@ -158,12 +164,18 @@ impl HudController {
         let exclude_from_capture = match init_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(flag)) => flag,
             Ok(Err(err)) => {
-                let _ = worker.join();
+                if let Err(panic) = worker.join() {
+                    warn!(error = ?panic, "El hilo HUD terminó con pánico al informar error de init");
+                }
                 return Err(err);
             }
             Err(_) => {
-                let _ = tx.try_send(HudCommand::Shutdown);
-                let _ = worker.join();
+                if let Err(err) = tx.try_send(HudCommand::Shutdown) {
+                    debug!(error = %err, "No se pudo encolar Shutdown durante timeout de init del HUD");
+                }
+                if let Err(panic) = worker.join() {
+                    warn!(error = ?panic, "El hilo HUD terminó con pánico durante timeout de init");
+                }
                 return Err(MambaError::Hud {
                     detalle: "tiempo de espera agotado al inicializar el HUD".to_owned(),
                 });
@@ -198,9 +210,13 @@ impl HudController {
 
     /// Detiene limpiamente el hilo HUD y destruye su ventana DirectComposition.
     pub fn detener(&mut self) {
-        let _ = self.tx.send(HudCommand::Shutdown);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let Err(err) = self.tx.send(HudCommand::Shutdown) {
+            debug!(error = %err, "Hilo HUD ya desconectado al solicitar detención");
+        }
+        if let Some(handle) = self.worker.take()
+            && let Err(panic) = handle.join()
+        {
+            warn!(error = ?panic, "El hilo HUD terminó con pánico durante detener()");
         }
     }
 }
@@ -225,79 +241,107 @@ fn bucle_hud(
         active_toast: None,
     };
     let mut toast_expires_at: Option<Instant> = None;
+    let mut ultimo_plan: Option<HudRenderPlan> = None;
 
     let plan_inicial = snapshot.calcular_plan();
     if let Err(err) = renderer.apply_plan(&plan_inicial) {
         warn!(error = %err, "Error renderizando estado inicial del HUD");
+    } else {
+        ultimo_plan = Some(plan_inicial);
     }
 
     loop {
-        let wait = match toast_expires_at {
-            Some(exp) => exp.saturating_duration_since(Instant::now()),
-            None => Duration::from_millis(250),
+        // Sin toast activo el hilo queda bloqueado en `recv()` (cero wakeups a 250 ms en idle).
+        let comando = match toast_expires_at {
+            Some(exp) => {
+                let wait = exp.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(cmd) => Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if Instant::now() >= exp {
+                            toast_expires_at = None;
+                            snapshot.active_toast = None;
+                            aplicar_plan_seguro(renderer.as_mut(), &snapshot, &mut ultimo_plan);
+                        }
+                        None
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            },
         };
 
-        match rx.recv_timeout(wait) {
-            Ok(HudCommand::Shutdown) => break,
-            Ok(HudCommand::UpdateConfig(cfg)) => {
+        let Some(cmd) = comando else {
+            continue;
+        };
+        match cmd {
+            HudCommand::Shutdown => break,
+            HudCommand::UpdateConfig(cfg) => {
                 snapshot.config = cfg;
-                aplicar_plan_seguro(renderer.as_mut(), &snapshot);
+                aplicar_plan_seguro(renderer.as_mut(), &snapshot, &mut ultimo_plan);
             }
-            Ok(HudCommand::SetState(state)) => {
+            HudCommand::SetState(state) => {
                 snapshot.state = state;
-                aplicar_plan_seguro(renderer.as_mut(), &snapshot);
+                aplicar_plan_seguro(renderer.as_mut(), &snapshot, &mut ultimo_plan);
             }
-            Ok(HudCommand::SetMicStatus {
+            HudCommand::SetMicStatus {
                 muted,
                 speaking_while_muted,
-            }) => {
+            } => {
                 let nueva_alerta = muted && speaking_while_muted && !snapshot.mic_muted_speaking;
                 snapshot.mic_muted = muted;
                 snapshot.mic_muted_speaking = speaking_while_muted;
-                aplicar_plan_seguro(renderer.as_mut(), &snapshot);
-                if nueva_alerta && snapshot.config.sound_feedback {
-                    let _ = sound_player.play(
+                aplicar_plan_seguro(renderer.as_mut(), &snapshot, &mut ultimo_plan);
+                if nueva_alerta
+                    && snapshot.config.sound_feedback
+                    && let Err(err) = sound_player.play(
                         HudSoundCue::MicMutedWarning,
                         snapshot.config.sound_volume_pct,
-                    );
+                    )
+                {
+                    warn!(error = %err, "No se pudo reproducir la alerta sonora de mic silenciado");
                 }
             }
-            Ok(HudCommand::ShowToast { kind, sound }) => {
+            HudCommand::ShowToast { kind, sound } => {
                 snapshot.active_toast = Some(HudToast::desde_tipo(kind));
                 toast_expires_at =
                     Some(Instant::now() + Duration::from_millis(HUD_TOAST_DURATION_MS));
-                aplicar_plan_seguro(renderer.as_mut(), &snapshot);
+                aplicar_plan_seguro(renderer.as_mut(), &snapshot, &mut ultimo_plan);
                 if let Some(cue) = sound
                     && snapshot.config.sound_feedback
+                    && let Err(err) = sound_player.play(cue, snapshot.config.sound_volume_pct)
                 {
-                    let _ = sound_player.play(cue, snapshot.config.sound_volume_pct);
+                    warn!(error = %err, "No se pudo reproducir la señal sonora del toast HUD");
                 }
             }
-            Ok(HudCommand::PlaySound(cue)) => {
-                if snapshot.config.sound_feedback {
-                    let _ = sound_player.play(cue, snapshot.config.sound_volume_pct);
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(exp) = toast_expires_at
-                    && Instant::now() >= exp
+            HudCommand::PlaySound(cue) => {
+                if snapshot.config.sound_feedback
+                    && let Err(err) = sound_player.play(cue, snapshot.config.sound_volume_pct)
                 {
-                    toast_expires_at = None;
-                    snapshot.active_toast = None;
-                    aplicar_plan_seguro(renderer.as_mut(), &snapshot);
+                    warn!(error = %err, "No se pudo reproducir la señal sonora del HUD");
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
     renderer.close();
 }
 
-fn aplicar_plan_seguro(renderer: &mut dyn HudRenderer, snapshot: &HudVisualSnapshot) {
+fn aplicar_plan_seguro(
+    renderer: &mut dyn HudRenderer,
+    snapshot: &HudVisualSnapshot,
+    ultimo_plan: &mut Option<HudRenderPlan>,
+) {
     let plan = snapshot.calcular_plan();
-    if let Err(err) = renderer.apply_plan(&plan) {
-        warn!(error = %err, "Error actualizando cápsula HUD DirectComposition");
+    if ultimo_plan.as_ref() == Some(&plan) {
+        return;
+    }
+    match renderer.apply_plan(&plan) {
+        Ok(()) => *ultimo_plan = Some(plan),
+        Err(err) => warn!(error = %err, "Error actualizando cápsula HUD DirectComposition"),
     }
 }
 
@@ -305,6 +349,7 @@ fn aplicar_plan_seguro(renderer: &mut dyn HudRenderer, snapshot: &HudVisualSnaps
 mod tests {
     use super::*;
     use crate::sound::FakeSoundPlayer;
+    use mamba_common::types::Milliseconds;
 
     #[test]
     fn controlador_hud_renderiza_estados_toasts_y_cues_sonoros() -> Result<(), MambaError> {
@@ -360,6 +405,32 @@ mod tests {
                 .iter()
                 .any(|(c, _)| *c == HudSoundCue::MicMutedWarning)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_hud_solo_se_renderiza_cuando_cambia() -> Result<(), MambaError> {
+        let fake_renderer = FakeHudRenderer::nuevo();
+        let renderer_probe = fake_renderer.clone();
+        let mut ctrl = HudController::iniciar(
+            HudConfig::default(),
+            move || Ok(Box::new(fake_renderer)),
+            Box::new(FakeSoundPlayer::nuevo()),
+        )?;
+        let estado_1 = HudPillState::Recording {
+            elapsed_ms: Milliseconds(1_000),
+            privacy_paused: false,
+        };
+        ctrl.enviar(HudCommand::SetState(estado_1.clone()));
+        ctrl.enviar(HudCommand::SetState(estado_1));
+        thread::sleep(Duration::from_millis(60));
+        ctrl.detener();
+        let planes = renderer_probe.historial();
+        let rec_1s = planes
+            .iter()
+            .filter(|p| p.primary_text.contains("REC 00:01"))
+            .count();
+        assert_eq!(rec_1s, 1, "un plan idéntico no debe re-renderizarse");
         Ok(())
     }
 }

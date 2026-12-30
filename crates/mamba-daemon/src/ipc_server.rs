@@ -1853,10 +1853,9 @@ impl DaemonContext {
                 }
             };
 
-            let audio_tracks = guard.audio.pistas_para_muxer(
+            let audio_tracks = guard.audio.pistas_para_muxer_activas(
                 guard.config.audio.codec,
                 guard.config.audio.track_bitrate_kbps,
-                guard.config.audio.active_tracks,
             )?;
 
             let game_name = params
@@ -2148,10 +2147,9 @@ impl DaemonContext {
                 });
             }
             guard.asegurar_hud();
-            let tracks = guard.audio.pistas_para_muxer(
+            let tracks = guard.audio.pistas_para_muxer_activas(
                 guard.config.audio.codec,
                 guard.config.audio.track_bitrate_kbps,
-                guard.config.audio.active_tracks,
             )?;
             let vu_sink: Option<Arc<dyn VuSharedSink>> = self
                 .vu_shm

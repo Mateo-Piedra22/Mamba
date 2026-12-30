@@ -58,24 +58,26 @@ pub struct GopSegment {
 }
 
 impl GopSegment {
-    /// Estima la huella total en RAM de este segmento GOP en bytes.
+    /// Estima la huella total en RAM de este segmento GOP en bytes (capacidades reales de `Vec`).
     #[must_use]
     pub fn ram_bytes(&self) -> usize {
         let mut total = core::mem::size_of::<Self>();
+        total = total
+            .saturating_add(self.video.capacity() * core::mem::size_of::<EncodedVideoPacket>());
+        total = total
+            .saturating_add(self.audio.capacity() * core::mem::size_of::<EncodedAudioPacket>());
         if let Some(priv_data) = &self.video_codec_private_data {
-            total = total.saturating_add(priv_data.len());
+            total = total.saturating_add(priv_data.capacity());
         }
         for pkt in &self.video {
             total = total
-                .saturating_add(core::mem::size_of::<EncodedVideoPacket>())
-                .saturating_add(pkt.data.len())
-                .saturating_add(pkt.codec_private_data.as_ref().map_or(0, Vec::len));
+                .saturating_add(pkt.data.capacity())
+                .saturating_add(pkt.codec_private_data.as_ref().map_or(0, Vec::capacity));
         }
         for pkt in &self.audio {
             total = total
-                .saturating_add(core::mem::size_of::<EncodedAudioPacket>())
-                .saturating_add(pkt.data.len())
-                .saturating_add(pkt.codec_private_data.as_ref().map_or(0, Vec::len));
+                .saturating_add(pkt.data.capacity())
+                .saturating_add(pkt.codec_private_data.as_ref().map_or(0, Vec::capacity));
         }
         total
     }
@@ -83,6 +85,27 @@ impl GopSegment {
     /// Serializa este segmento GOP a un formato binario compacto con verificación CRC-32
     /// para almacenamiento rotativo en `%LOCALAPPDATA%\Mamba\cache\replay\`.
     pub fn to_bytes(&self) -> Result<Vec<u8>, MambaError> {
+        if self.video.is_empty() || !self.video[0].is_keyframe {
+            return Err(MambaError::Replay {
+                detalle:
+                    "un segmento GOP siempre debe contener video y comenzar en un keyframe IDR"
+                        .to_owned(),
+            });
+        }
+        let payload_real = self
+            .video
+            .iter()
+            .map(|v| v.data.len())
+            .chain(self.audio.iter().map(|a| a.data.len()))
+            .fold(0usize, usize::saturating_add);
+        if self.meta.video_packets != self.video.len()
+            || self.meta.audio_packets != self.audio.len()
+            || self.meta.payload_bytes != payload_real
+        {
+            return Err(MambaError::Replay {
+                detalle: "metadatos inconsistentes con los paquetes del segmento GOP".to_owned(),
+            });
+        }
         let est = 64 + self.meta.payload_bytes + (self.video.len() + self.audio.len()) * 40;
         let mut out = Vec::with_capacity(est);
 
@@ -166,7 +189,16 @@ impl GopSegment {
         let video_codec_private_data = cursor.read_opt_bytes()?;
 
         let video_count = cursor.read_u32()? as usize;
-        let mut video = Vec::with_capacity(video_count.min(4_096));
+        // Cada paquete de video ocupa al menos 31 bytes en el formato `.mgop`; acotamos la
+        // reserva por los bytes realmente restantes para evitar OOM con archivos manipulados.
+        const MIN_BYTES_POR_VIDEO: usize = 8 + 8 + 8 + 1 + 1 + 4 + 1;
+        if video_count > cursor.restantes() / MIN_BYTES_POR_VIDEO {
+            return Err(MambaError::Replay {
+                detalle: "cantidad de paquetes de video incoherente con el tamaño del segmento GOP"
+                    .to_owned(),
+            });
+        }
+        let mut video = Vec::with_capacity(video_count);
         let mut payload_bytes = 0usize;
         for _ in 0..video_count {
             let pts = Hns(cursor.read_i64()?);
@@ -189,7 +221,14 @@ impl GopSegment {
         }
 
         let audio_count = cursor.read_u32()? as usize;
-        let mut audio = Vec::with_capacity(audio_count.min(16_384));
+        const MIN_BYTES_POR_AUDIO: usize = 1 + 1 + 8 + 8 + 4 + 1;
+        if audio_count > cursor.restantes() / MIN_BYTES_POR_AUDIO {
+            return Err(MambaError::Replay {
+                detalle: "cantidad de paquetes de audio incoherente con el tamaño del segmento GOP"
+                    .to_owned(),
+            });
+        }
+        let mut audio = Vec::with_capacity(audio_count);
         for _ in 0..audio_count {
             let track = TrackIndex::new(cursor.read_u8()?)?;
             let codec = decode_audio_codec(cursor.read_u8()?)?;
@@ -205,6 +244,21 @@ impl GopSegment {
                 codec,
                 data,
                 codec_private_data,
+            });
+        }
+
+        if cursor.restantes() != 0 {
+            return Err(MambaError::Replay {
+                detalle: format!(
+                    "segmento GOP con basura final: quedan {} bytes sin consumir",
+                    cursor.restantes()
+                ),
+            });
+        }
+        if video.is_empty() || !video[0].is_keyframe {
+            return Err(MambaError::Replay {
+                detalle: "segmento GOP inválido: debe tener video y comenzar con un keyframe IDR"
+                    .to_owned(),
             });
         }
 
@@ -343,18 +397,78 @@ impl<'a> ByteCursor<'a> {
             Ok(Some(self.read_bytes()?))
         }
     }
+
+    const fn restantes(&self) -> usize {
+        self.slice.len().saturating_sub(self.pos)
+    }
 }
 
 /// CRC-32 IEEE 802.3 usado para integridad de segmentos `.mgop` y chunks PNG.
 #[must_use]
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+    crc32fast::hash(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segmento_base() -> GopSegment {
+        let pkt = EncodedVideoPacket {
+            pts: Hns(1_000),
+            dts: Hns(1_000),
+            duration: Hns(2_000),
+            is_keyframe: true,
+            codec: VideoCodec::H264,
+            data: vec![0x65; 32],
+            codec_private_data: Some(vec![0, 0, 0, 1, 0x67]),
+        };
+        GopSegment {
+            meta: GopSegmentMeta {
+                sequence: 1,
+                start_pts: Hns(1_000),
+                end_pts: Hns(3_000),
+                duration_hns: Hns(2_000),
+                video_packets: 1,
+                audio_packets: 0,
+                payload_bytes: 32,
+            },
+            video_codec_private_data: Some(vec![0, 0, 0, 1, 0x67]),
+            video: vec![pkt],
+            audio: Vec::new(),
         }
     }
-    !crc
+
+    #[test]
+    fn roundtrip_mgop_valido_y_rechaza_corrupcion_y_basura() -> Result<(), MambaError> {
+        let seg = segmento_base();
+        let bytes = seg.to_bytes()?;
+        let parsed = GopSegment::from_bytes(&bytes)?;
+        assert_eq!(parsed.meta, seg.meta);
+        assert_eq!(parsed.video.len(), 1);
+        assert!(parsed.video[0].is_keyframe);
+
+        let mut corrupto = bytes.clone();
+        corrupto[20] ^= 0xFF;
+        assert!(GopSegment::from_bytes(&corrupto).is_err());
+
+        let mut con_basura = bytes;
+        con_basura.extend_from_slice(&[0xAA, 0xBB]);
+        assert!(GopSegment::from_bytes(&con_basura).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rechaza_mgop_sin_video_o_sin_idr() -> Result<(), MambaError> {
+        let mut sin_idr = segmento_base();
+        sin_idr.video[0].is_keyframe = false;
+        assert!(sin_idr.to_bytes().is_err());
+
+        let mut vacio = segmento_base();
+        vacio.meta.video_packets = 0;
+        vacio.meta.payload_bytes = 0;
+        vacio.video.clear();
+        assert!(vacio.to_bytes().is_err());
+        Ok(())
+    }
 }

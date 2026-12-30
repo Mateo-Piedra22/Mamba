@@ -25,6 +25,8 @@ pub struct ProcessSnapshot {
     pub parent_pid: Option<Pid>,
     /// Nombre del ejecutable (ej. `FiveM_b3095_GTAProcess.exe`).
     pub exe_name: String,
+    /// Ruta completa del ejecutable resuelta por el inspector (p. ej. para `path_contains`).
+    pub exe_path: Option<String>,
     /// Título de ventana opcional cuando está asociado.
     pub window_title: Option<String>,
 }
@@ -99,6 +101,41 @@ impl ProcessInspector for FakeProcessInspector {
     }
 }
 
+/// Regla declarativa de familia de procesos cargada del SSOT (`profiles/app_families.toml`).
+#[derive(Debug, Clone)]
+pub struct FamilyRuleWatcher {
+    /// Identificador estable de la familia (ej. `fivem-game`).
+    pub id: String,
+    /// Regex compilada del nombre de ejecutable.
+    pub exe_regex: Regex,
+    /// Subcadena opcional que debe aparecer en la ruta completa del ejecutable.
+    pub path_contains: Option<String>,
+    /// Modo de captura declarado (`include_tree` / `include_tree_root`).
+    pub mode: Option<String>,
+    /// Pista de audio sugerida (`1..=6`).
+    pub default_track: Option<u8>,
+    /// Volumen sugerido (`0..=100`).
+    pub default_volume_pct: Option<u8>,
+}
+
+impl FamilyRuleWatcher {
+    /// Evalúa si un proceso activo coincide con la regla (exe + `path_contains` si aplica).
+    #[must_use]
+    pub fn coincide(&self, proceso: &ProcessSnapshot) -> bool {
+        if !self.exe_regex.is_match(&proceso.exe_name) {
+            return false;
+        }
+        let Some(needle) = &self.path_contains else {
+            return true;
+        };
+        let Some(path) = &proceso.exe_path else {
+            return false;
+        };
+        path.to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    }
+}
+
 /// Patrones compilados de FiveM (`GTAProcess` + `ChromeBrowser`) y auto-exclusiones de Mamba,
 /// cargados directamente desde `profiles/app_families.toml` (SSOT).
 #[derive(Debug, Clone)]
@@ -109,10 +146,16 @@ pub struct FivemFamilyPatterns {
     pub fivem_nui_regex: Regex,
     /// Regex de los propios procesos de Mamba (`mamba-daemon.exe` / `mamba-ui.exe`).
     pub mamba_self_regex: Regex,
+    /// Todas las reglas de familia tipadas del SSOT (exe, path_contains, modo, track, volumen).
+    pub familias: Vec<FamilyRuleWatcher>,
+    /// Todas las regex de auto-exclusión de Mamba (se evalúan todas).
+    pub self_excludes: Vec<Regex>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AppFamiliesFile {
+    #[serde(default)]
+    version: Option<u32>,
     #[serde(default)]
     family: Vec<AppFamilyEntry>,
     #[serde(default)]
@@ -121,8 +164,17 @@ struct AppFamiliesFile {
 
 #[derive(Debug, Deserialize)]
 struct AppFamilyEntry {
+    #[serde(default)]
     id: String,
     exe_regex: String,
+    #[serde(default)]
+    path_contains: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    default_track: Option<u8>,
+    #[serde(default)]
+    default_volume_pct: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,11 +188,88 @@ impl FivemFamilyPatterns {
         Self::desde_toml(DEFAULT_APP_FAMILIES_TOML)
     }
 
-    /// Parsea los patrones de familia FiveM desde una cadena TOML en formato `app_families.toml`.
+    /// Parsea los patrones de familia desde una cadena TOML en formato `app_families.toml`.
     pub fn desde_toml(raw: &str) -> Result<Self, MambaError> {
         let parsed: AppFamiliesFile = toml::from_str(raw).map_err(|e| MambaError::Watcher {
             detalle: format!("error leyendo app_families.toml en mamba-watcher: {e}"),
         })?;
+
+        let version = parsed.version.unwrap_or(1);
+        if version != 1 {
+            return Err(MambaError::Validacion {
+                campo: "app_families.version".to_owned(),
+                detalle: format!(
+                    "versión de app_families.toml no soportada: {version} (se espera 1)"
+                ),
+            });
+        }
+
+        if parsed.family.is_empty() {
+            return Err(MambaError::Watcher {
+                detalle: "app_families.toml no declara ninguna [[family]]".to_owned(),
+            });
+        }
+
+        let mut familias = Vec::with_capacity(parsed.family.len());
+        for entry in &parsed.family {
+            if entry.id.trim().is_empty() {
+                return Err(MambaError::Validacion {
+                    campo: "app_families.family.id".to_owned(),
+                    detalle: "toda familia en app_families.toml debe tener un id no vacío"
+                        .to_owned(),
+                });
+            }
+            if entry.exe_regex.trim().is_empty() {
+                return Err(MambaError::Validacion {
+                    campo: "app_families.family.exe_regex".to_owned(),
+                    detalle: format!("la familia '{}' no define exe_regex", entry.id),
+                });
+            }
+            if let Some(modo) = &entry.mode
+                && !matches!(modo.as_str(), "include_tree" | "include_tree_root")
+            {
+                return Err(MambaError::Validacion {
+                    campo: "app_families.family.mode".to_owned(),
+                    detalle: format!(
+                        "modo de captura desconocido '{}' en familia '{}'",
+                        modo, entry.id
+                    ),
+                });
+            }
+            if let Some(track) = entry.default_track
+                && !(1..=6).contains(&track)
+            {
+                return Err(MambaError::Validacion {
+                    campo: "app_families.family.default_track".to_owned(),
+                    detalle: format!(
+                        "default_track {track} fuera de rango (1..=6) en familia '{}'",
+                        entry.id
+                    ),
+                });
+            }
+            if let Some(vol) = entry.default_volume_pct
+                && vol > 100
+            {
+                return Err(MambaError::Validacion {
+                    campo: "app_families.family.default_volume_pct".to_owned(),
+                    detalle: format!(
+                        "default_volume_pct {vol} fuera de rango (0..=100) en familia '{}'",
+                        entry.id
+                    ),
+                });
+            }
+            let regex = Regex::new(&entry.exe_regex).map_err(|e| MambaError::Watcher {
+                detalle: format!("regex inválida para familia '{}': {e}", entry.id),
+            })?;
+            familias.push(FamilyRuleWatcher {
+                id: entry.id.clone(),
+                exe_regex: regex,
+                path_contains: entry.path_contains.clone(),
+                mode: entry.mode.clone(),
+                default_track: entry.default_track,
+                default_volume_pct: entry.default_volume_pct,
+            });
+        }
 
         let game_pat = parsed
             .family
@@ -160,21 +289,38 @@ impl FivemFamilyPatterns {
                 detalle: "app_families.toml no define la familia 'fivem-nui'".to_owned(),
             })?;
 
-        let self_pat = parsed
-            .internal_exclude
+        let mut self_excludes = Vec::with_capacity(parsed.internal_exclude.len().max(1));
+        for excl in &parsed.internal_exclude {
+            let regex = Regex::new(&excl.exe_regex).map_err(|e| MambaError::Watcher {
+                detalle: format!("regex inválida para internal_exclude: {e}"),
+            })?;
+            self_excludes.push(regex);
+        }
+        if self_excludes.is_empty() {
+            let fallback =
+                Regex::new("(?i)^mamba-(daemon|ui)\\.exe$").map_err(|e| MambaError::Watcher {
+                    detalle: format!("regex por defecto de mamba-self inválida: {e}"),
+                })?;
+            self_excludes.push(fallback);
+        }
+
+        let fivem_game_regex = Regex::new(game_pat).map_err(|e| MambaError::Watcher {
+            detalle: format!("regex inválida para fivem-game: {e}"),
+        })?;
+        let fivem_nui_regex = Regex::new(nui_pat).map_err(|e| MambaError::Watcher {
+            detalle: format!("regex inválida para fivem-nui: {e}"),
+        })?;
+        let mamba_self_regex = self_excludes
             .first()
-            .map_or("(?i)^mamba-(daemon|ui)\\.exe$", |e| e.exe_regex.as_str());
+            .cloned()
+            .unwrap_or_else(|| fivem_nui_regex.clone());
 
         Ok(Self {
-            fivem_game_regex: Regex::new(game_pat).map_err(|e| MambaError::Watcher {
-                detalle: format!("regex inválida para fivem-game: {e}"),
-            })?,
-            fivem_nui_regex: Regex::new(nui_pat).map_err(|e| MambaError::Watcher {
-                detalle: format!("regex inválida para fivem-nui: {e}"),
-            })?,
-            mamba_self_regex: Regex::new(self_pat).map_err(|e| MambaError::Watcher {
-                detalle: format!("regex inválida para mamba-self: {e}"),
-            })?,
+            fivem_game_regex,
+            fivem_nui_regex,
+            mamba_self_regex,
+            familias,
+            self_excludes,
         })
     }
 }
@@ -302,6 +448,18 @@ impl GameProfileMatcher {
         self.global_privacy_on_alt_tab = enabled;
     }
 
+    fn es_proceso_fivem(&self, exe_name: &str) -> bool {
+        self.patterns.fivem_game_regex.is_match(exe_name)
+            || self.patterns.fivem_nui_regex.is_match(exe_name)
+    }
+
+    fn es_proceso_mamba(&self, exe_name: &str) -> bool {
+        self.patterns
+            .self_excludes
+            .iter()
+            .any(|regex| regex.is_match(exe_name))
+    }
+
     /// Evalúa la fotografía actual de procesos + ventana en foco.
     #[must_use]
     pub fn evaluar(
@@ -326,23 +484,30 @@ impl GameProfileMatcher {
             nui_pids: fivem_nui_pids.clone(),
         };
 
-        // 2. Emparejar perfil de mayor prioridad (FiveM tiene prioridad prioritaria si corre)
+        // 2. Emparejar perfil de mayor prioridad. Si FiveM está corriendo, NUNCA cae al bucle
+        // genérico (BUG-A7-016): un perfil genérico no puede robarle prioridad a FiveM cuando no
+        // hay una regla FiveM coincidente; se usa el reporte nativo de FiveM más abajo.
         let mut matched: Option<(&GameProfileRule, &ProcessSnapshot)> = None;
 
         if let Some(fivem_proc) = fivem_game_proc {
+            // Sólo reglas explícitamente FiveM (`fivem_mode.is_some()`) pueden emparejar a FiveM;
+            // un perfil genérico (p. ej. `*.exe`) nunca le roba prioridad (BUG-A7-016).
             let fivem_rule = self
                 .profiles
                 .iter()
-                .find(|cp| cp.regex.is_match(&fivem_proc.exe_name))
+                .find(|cp| cp.rule.fivem_mode.is_some() && cp.regex.is_match(&fivem_proc.exe_name))
                 .map(|cp| &cp.rule);
             if let Some(rule) = fivem_rule {
                 matched = Some((rule, fivem_proc));
             }
-        }
-
-        if matched.is_none() {
+        } else {
             'outer: for cp in &self.profiles {
                 for proc in processes {
+                    if self.es_proceso_fivem(&proc.exe_name)
+                        || self.es_proceso_mamba(&proc.exe_name)
+                    {
+                        continue;
+                    }
                     if cp.regex.is_match(&proc.exe_name) {
                         matched = Some((&cp.rule, proc));
                         break 'outer;
@@ -456,15 +621,17 @@ impl GameProfileMatcher {
         if !self.global_privacy_on_alt_tab || !profile_privacy_enabled {
             return false;
         }
+        // Sin ventana en foco (p. ej. escritorio/UAC/cierre de ventana): pausamos por seguridad
+        // para no exponer contenido privado en la grabación.
         let Some(fg) = foreground else {
-            return false;
+            return true;
         };
         if game_pids.contains(&fg.pid) {
             return false;
         }
         // Si el usuario tiene foco en la propia ventana de Mamba, no contamos como Alt-Tab privado
         if let Some(exe) = foreground_exe
-            && self.patterns.mamba_self_regex.is_match(exe)
+            && self.es_proceso_mamba(exe)
         {
             return false;
         }
@@ -506,6 +673,16 @@ fn compilar_patron_exe(pattern: &str) -> Result<Regex, MambaError> {
 mod tests {
     use super::*;
 
+    fn proc_fivem(pid: u32, exe: &str) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid: Pid(pid),
+            parent_pid: None,
+            exe_name: exe.to_owned(),
+            exe_path: Some(format!("C:\\FiveM\\{exe}")),
+            window_title: Some("FiveM - Ciudad RP".to_owned()),
+        }
+    }
+
     #[test]
     fn detecta_fivem_prioritario_con_pids_nui_y_pausa_privacidad_en_alt_tab()
     -> Result<(), MambaError> {
@@ -528,22 +705,19 @@ mod tests {
 
         let matcher = GameProfileMatcher::nuevo(vec![valorant, fivem], true)?;
         let procs = vec![
-            ProcessSnapshot {
-                pid: Pid(4000),
-                parent_pid: None,
-                exe_name: "FiveM_b3095_GTAProcess.exe".to_owned(),
-                window_title: Some("FiveM - Ciudad RP".to_owned()),
-            },
+            proc_fivem(4000, "FiveM_b3095_GTAProcess.exe"),
             ProcessSnapshot {
                 pid: Pid(4050),
                 parent_pid: Some(Pid(4000)),
                 exe_name: "FiveM_b3095_ChromeBrowser.exe".to_owned(),
+                exe_path: Some("C:\\FiveM\\FiveM_b3095_ChromeBrowser.exe".to_owned()),
                 window_title: None,
             },
             ProcessSnapshot {
                 pid: Pid(9000),
                 parent_pid: None,
                 exe_name: "chrome.exe".to_owned(),
+                exe_path: Some("C:\\Program Files\\Chrome\\chrome.exe".to_owned()),
                 window_title: Some("WhatsApp Web".to_owned()),
             },
         ];
@@ -576,9 +750,82 @@ mod tests {
         let res_alttab = matcher.evaluar(&procs, Some(&fg_chrome));
         assert!(res_alttab.privacy_paused);
 
+        // Sin foco (None) con perfil privado activo: también se pausa por seguridad.
+        let res_none = matcher.evaluar(&procs, None);
+        assert!(res_none.privacy_paused);
+
         // Vuelve a FiveM: se reanuda la captura
         let res_back = matcher.evaluar(&procs, Some(&fg_game));
         assert!(!res_back.privacy_paused);
+        Ok(())
+    }
+
+    #[test]
+    fn perfil_generico_no_roba_prioridad_a_fivem_sin_regla_fivem() -> Result<(), MambaError> {
+        let generico = GameProfileRule {
+            id: Some(1),
+            name: "Generico Chrome".to_owned(),
+            exe_pattern: "*.exe".to_owned(),
+            priority: 500,
+            width: Some(1280),
+            height: Some(720),
+            fps: Some(30),
+            bitrate_kbps: Some(BitrateKbps(4_000)),
+            cqp_level: Some(24),
+            video_codec: Some(VideoCodec::H264),
+            fivem_mode: None,
+            replay_duration_secs: Some(30),
+            privacy_pause_on_alt_tab: false,
+        };
+        let matcher = GameProfileMatcher::nuevo(vec![generico], true)?;
+        let procs = vec![
+            proc_fivem(4000, "FiveM_b3095_GTAProcess.exe"),
+            ProcessSnapshot {
+                pid: Pid(9000),
+                parent_pid: None,
+                exe_name: "chrome.exe".to_owned(),
+                exe_path: None,
+                window_title: Some("Chrome".to_owned()),
+            },
+        ];
+        let res = matcher.evaluar(&procs, None);
+        assert_eq!(
+            res.active_game_exe.as_deref(),
+            Some("FiveM_b3095_GTAProcess.exe")
+        );
+        assert!(res.matched_profile.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn familias_ssot_validan_version_y_path_contains() -> Result<(), MambaError> {
+        let patterns = FivemFamilyPatterns::cargar_ssot()?;
+        assert!(patterns.familias.iter().any(|f| f.id == "discord"));
+        let nui = patterns
+            .familias
+            .iter()
+            .find(|f| f.id == "fivem-nui")
+            .ok_or_else(|| MambaError::Watcher {
+                detalle: "falta familia fivem-nui en SSOT".to_owned(),
+            })?;
+        let proc_bien = ProcessSnapshot {
+            pid: Pid(10),
+            parent_pid: None,
+            exe_name: "FiveM_b3095_ChromeBrowser.exe".to_owned(),
+            exe_path: Some("C:\\FiveM\\FiveM_b3095_ChromeBrowser.exe".to_owned()),
+            window_title: None,
+        };
+        assert!(nui.coincide(&proc_bien));
+        let proc_mal = ProcessSnapshot {
+            exe_path: Some("C:\\OtraCarpeta\\ChromeBrowser.exe".to_owned()),
+            ..proc_bien
+        };
+        assert!(!nui.coincide(&proc_mal));
+
+        let mal_version = "version = 99\n[[family]]\nid = \"fivem-game\"\nexe_regex = \"x\"\n[[family]]\nid = \"fivem-nui\"\nexe_regex = \"y\"\n";
+        assert!(FivemFamilyPatterns::desde_toml(mal_version).is_err());
+        let mal_track = "version = 1\n[[family]]\nid = \"fivem-game\"\nexe_regex = \"x\"\ndefault_track = 9\n[[family]]\nid = \"fivem-nui\"\nexe_regex = \"y\"\n";
+        assert!(FivemFamilyPatterns::desde_toml(mal_track).is_err());
         Ok(())
     }
 }

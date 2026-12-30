@@ -32,21 +32,21 @@ impl HudColorRgba {
     }
 }
 
-/// Superficie base `--bg-surface` (`#0E1217`) con transparencia elegante.
+/// Superficie base `--mamba-bg-surface` (`#0E1217`) con transparencia elegante.
 pub const COLOR_SURFACE_OBSIDIAN: HudColorRgba = HudColorRgba::desde_rgb(0x0E, 0x12, 0x17, 0.92);
-/// Borde sutil `--border-strong` (`rgba(255,255,255,0.14)`).
-pub const COLOR_BORDER_SUBTLE: HudColorRgba = HudColorRgba::desde_rgb(0xFF, 0xFF, 0xFF, 0.14);
-/// Acento primario `--accent-venom` (`#00E676`).
+/// Borde sutil `--mamba-border-subtle` (`rgba(255,255,255,0.06)` exacto de `styles/tokens.css`).
+pub const COLOR_BORDER_SUBTLE: HudColorRgba = HudColorRgba::desde_rgb(0xFF, 0xFF, 0xFF, 0.06);
+/// Acento primario `--mamba-venom` (`#00E676`).
 pub const COLOR_ACCENT_VENOM: HudColorRgba = HudColorRgba::desde_rgb(0x00, 0xE6, 0x76, 1.0);
-/// Estado grabando `--status-rec` (`#FF3B5C`).
+/// Estado grabando `--mamba-rec` (`#FF3B5C`).
 pub const COLOR_STATUS_REC: HudColorRgba = HudColorRgba::desde_rgb(0xFF, 0x3B, 0x5C, 1.0);
-/// Advertencia `--status-warn` (`#FFB020`).
+/// Advertencia `--mamba-warn` (`#FFB020`).
 pub const COLOR_STATUS_WARN: HudColorRgba = HudColorRgba::desde_rgb(0xFF, 0xB0, 0x20, 1.0);
-/// Información `--status-info` (`#38BDF8`).
+/// Información `--mamba-info` (`#38BDF8`).
 pub const COLOR_STATUS_INFO: HudColorRgba = HudColorRgba::desde_rgb(0x38, 0xBD, 0xF8, 1.0);
-/// Texto principal `--text-primary` (`#F1F5F3`).
+/// Texto principal `--mamba-text-primary` (`#F1F5F3`).
 pub const COLOR_TEXT_PRIMARY: HudColorRgba = HudColorRgba::desde_rgb(0xF1, 0xF5, 0xF3, 1.0);
-/// Texto secundario `--text-secondary` (`#96A59F`).
+/// Texto secundario `--mamba-text-secondary` (`#96A59F`).
 pub const COLOR_TEXT_SECONDARY: HudColorRgba = HudColorRgba::desde_rgb(0x96, 0xA5, 0x9F, 1.0);
 
 /// Estado operativo principal proyectado en la cápsula HUD.
@@ -455,5 +455,42 @@ mod tests {
         let plan_mic = snap.calcular_plan();
         assert!(plan_mic.visible);
         assert_eq!(plan_mic.primary_text, "Mic silenciado mientras hablás");
+    }
+
+    #[test]
+    fn tokens_hud_coinciden_con_styles_tokens_css() {
+        let css = include_str!("../../../styles/tokens.css");
+        let esperados = [
+            ("--mamba-bg-surface: #0e1217", (0x0E, 0x12, 0x17)),
+            ("--mamba-venom: #00e676", (0x00, 0xE6, 0x76)),
+            ("--mamba-rec: #ff3b5c", (0xFF, 0x3B, 0x5C)),
+            ("--mamba-warn: #ffb020", (0xFF, 0xB0, 0x20)),
+            ("--mamba-info: #38bdf8", (0x38, 0xBD, 0xF8)),
+            ("--mamba-text-primary: #f1f5f3", (0xF1, 0xF5, 0xF3)),
+            ("--mamba-text-secondary: #96a59f", (0x96, 0xA5, 0x9F)),
+        ];
+        for (token, _) in esperados {
+            assert!(css.contains(token), "falta token en tokens.css: {token}");
+        }
+        assert!(
+            css.contains("--mamba-border-subtle: rgba(255, 255, 255, 0.06)"),
+            "tokens.css cambió --mamba-border-subtle; actualizar COLOR_BORDER_SUBTLE"
+        );
+
+        let rgb = |c: HudColorRgba| -> (u8, u8, u8) {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        assert_eq!(rgb(COLOR_SURFACE_OBSIDIAN), (0x0E, 0x12, 0x17));
+        assert_eq!(rgb(COLOR_ACCENT_VENOM), (0x00, 0xE6, 0x76));
+        assert_eq!(rgb(COLOR_STATUS_REC), (0xFF, 0x3B, 0x5C));
+        assert_eq!(rgb(COLOR_STATUS_WARN), (0xFF, 0xB0, 0x20));
+        assert_eq!(rgb(COLOR_STATUS_INFO), (0x38, 0xBD, 0xF8));
+        assert_eq!(rgb(COLOR_TEXT_PRIMARY), (0xF1, 0xF5, 0xF3));
+        assert_eq!(rgb(COLOR_TEXT_SECONDARY), (0x96, 0xA5, 0x9F));
+        assert!((COLOR_BORDER_SUBTLE.a - 0.06).abs() < 1e-6);
     }
 }

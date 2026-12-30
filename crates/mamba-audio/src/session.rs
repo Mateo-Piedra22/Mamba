@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 
 use crate::audio_encoder::AudioTrackEncoder;
 use crate::clock::{
-    AUDIO_BLOCK_HNS, AudioClock, DecisionPacing, RelojAudio, decidir_pacing, identidad_pid_coincide,
+    AudioClock, DecisionPacing, RelojAudio, decidir_pacing, identidad_pid_coincide,
 };
 use crate::dsp::MicDspChain;
 use crate::engine::{AudioPacketCallback, VuSharedSink};
@@ -132,7 +132,9 @@ impl AudioSessionHandle {
     /// Propaga un cambio de modo FiveM a la sesión activa (fuerza nuevo snapshot de topología).
     pub fn cambiar_modo_fivem(&self, mode: FivemAudioMode) {
         self.modo_fivem.store(modo_a_u8(mode), Ordering::Release);
-        let _ = self.comandos.try_send(ComandoSesion::ModoFivem(mode));
+        if let Err(err) = self.comandos.try_send(ComandoSesion::ModoFivem(mode)) {
+            debug!(error = %err, "No se pudo enviar el cambio de modo FiveM a la sesión de audio");
+        }
     }
 }
 
@@ -282,24 +284,32 @@ impl ActiveAudioRecording {
             )),
             Ok(Err(err)) => {
                 stop_flag.store(true, Ordering::Release);
-                let _ = worker.join();
+                if let Err(panic) = worker.join() {
+                    warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
+                }
                 #[cfg(windows)]
                 {
                     topologia_stop.store(true, Ordering::Release);
-                    if let Some(handle) = topologia_worker {
-                        let _ = handle.join();
+                    if let Some(handle) = topologia_worker
+                        && let Err(panic) = handle.join()
+                    {
+                        warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
                     }
                 }
                 Err(err)
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Release);
-                let _ = worker.join();
+                if let Err(panic) = worker.join() {
+                    warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
+                }
                 #[cfg(windows)]
                 {
                     topologia_stop.store(true, Ordering::Release);
-                    if let Some(handle) = topologia_worker {
-                        let _ = handle.join();
+                    if let Some(handle) = topologia_worker
+                        && let Err(panic) = handle.join()
+                    {
+                        warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
                     }
                 }
                 Err(MambaError::Audio {
@@ -322,8 +332,10 @@ impl ActiveAudioRecording {
             detalle: "el hilo de mezcla de audio terminó inesperadamente".to_owned(),
         })?;
         #[cfg(windows)]
-        if let Some(handle) = self.topologia_worker.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.topologia_worker.take()
+            && let Err(panic) = handle.join()
+        {
+            warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
         }
         resultado
     }
@@ -350,7 +362,9 @@ impl ActiveAudioRecording {
     /// Propaga un cambio de modo FiveM a la sesión activa (fuerza nuevo snapshot de topología).
     pub fn cambiar_modo_fivem(&self, mode: FivemAudioMode) {
         self.modo_fivem.store(modo_a_u8(mode), Ordering::Release);
-        let _ = self.comandos.try_send(ComandoSesion::ModoFivem(mode));
+        if let Err(err) = self.comandos.try_send(ComandoSesion::ModoFivem(mode)) {
+            debug!(error = %err, "No se pudo enviar el cambio de modo FiveM a la sesión de audio");
+        }
     }
 }
 
@@ -359,12 +373,16 @@ impl Drop for ActiveAudioRecording {
         self.stop_flag.store(true, Ordering::Release);
         #[cfg(windows)]
         self.topologia_stop.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.worker.take()
+            && let Err(panic) = handle.join()
+        {
+            warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
         }
         #[cfg(windows)]
-        if let Some(handle) = self.topologia_worker.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.topologia_worker.take()
+            && let Err(panic) = handle.join()
+        {
+            warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
         }
     }
 }
@@ -523,7 +541,6 @@ struct CapturaActivaDatos {
 #[allow(clippy::too_many_arguments)]
 fn reconciliar_capturas(
     instantanea: &InstantaneaTopologia,
-    resolver: &ProcessFamilyResolver,
     live_controls: &HashMap<String, Arc<AtomicChannelControl>>,
     channel_configs: &[AudioChannelConfig],
     topology_signals: &Arc<AudioTopologySignals>,
@@ -646,9 +663,19 @@ fn reconciliar_capturas(
             ))
         });
         ctrl.set_active_pids(1);
-        let target = WasapiCaptureTarget::ProcessLoopback {
-            pid,
-            mode: objetivo.mode,
+        // El modo de captura resuelto por las familias manda en el backend WASAPI: los modos
+        // de endpoint/micrófono NO deben abrirse como Process Loopback (BUG-A5-010).
+        let es_microfono_target = objetivo.mode == AudioCaptureMode::Microphone;
+        let es_render_default = objetivo.mode == AudioCaptureMode::DefaultOutputDevice;
+        let target = if es_microfono_target {
+            WasapiCaptureTarget::DefaultMicrophone
+        } else if es_render_default {
+            WasapiCaptureTarget::DefaultRenderLoopback
+        } else {
+            WasapiCaptureTarget::ProcessLoopback {
+                pid,
+                mode: objetivo.mode,
+            }
         };
         match agregar_captura(
             mixer,
@@ -660,7 +687,7 @@ fn reconciliar_capturas(
                 channel_id: channel_id.clone(),
                 pid: Some(pid),
                 creation_time: objetivo.creation_time,
-                es_microfono: false,
+                es_microfono: es_microfono_target,
                 es_desktop: false,
             },
         ) {
@@ -740,8 +767,6 @@ fn reconciliar_capturas(
         cap.handle.detener();
         mixer.quitar_fuente(cap.source_id);
     }
-
-    let _ = resolver;
 }
 
 #[cfg(windows)]
@@ -755,7 +780,7 @@ fn ejecutar_hilo_mezcla_y_encoding(
     modo_fivem: Arc<AtomicU8>,
     base_pts_hns: Hns,
     vu_sink: Option<Arc<dyn VuSharedSink>>,
-    resolver: Arc<ProcessFamilyResolver>,
+    _resolver: Arc<ProcessFamilyResolver>,
     topo_rx: mpsc::Receiver<InstantaneaTopologia>,
     cmd_rx: mpsc::Receiver<ComandoSesion>,
     topology_signals: Option<Arc<AudioTopologySignals>>,
@@ -787,7 +812,13 @@ fn ejecutar_hilo_mezcla_y_encoding(
 
     let topology_signals =
         topology_signals.unwrap_or_else(|| Arc::new(AudioTopologySignals::default()));
-    let _watcher = WasapiNotificationWatcher::registrar(Arc::clone(&topology_signals)).ok();
+    let _watcher = match WasapiNotificationWatcher::registrar(Arc::clone(&topology_signals)) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            warn!(error = %err, "No se pudo registrar el watcher de topología WASAPI; se sigue sin notificaciones en vivo");
+            None
+        }
+    };
 
     let base_ajustada = base_pts_hns
         .raw()
@@ -841,7 +872,6 @@ fn ejecutar_hilo_mezcla_y_encoding(
         .unwrap_or_default();
     reconciliar_capturas(
         &primera,
-        &resolver,
         &live_controls,
         &channel_configs,
         &topology_signals,
@@ -853,7 +883,9 @@ fn ejecutar_hilo_mezcla_y_encoding(
 
     let latencia_inicio = reloj.ahora_hns().raw().saturating_sub(inicio_llamada.raw());
     stats.startup_latency_hns = latencia_inicio;
-    let _ = init_tx.send(Ok(tracks_reales));
+    if let Err(err) = init_tx.send(Ok(tracks_reales)) {
+        warn!(error = %err, "No se pudo notificar las pistas reales al iniciar la sesión de audio");
+    }
 
     let mut track_snapshot = [[[0.0f32; 480]; 2]; 6];
     let origen_loop = reloj.ahora_hns();
@@ -865,7 +897,9 @@ fn ejecutar_hilo_mezcla_y_encoding(
         loop {
             match cmd_rx.try_recv() {
                 Ok(ComandoSesion::ActualizarDsp(cfg)) => {
-                    let _ = mixer.actualizar_dsp_canal("mic", &cfg);
+                    if !mixer.actualizar_dsp_canal("mic", &cfg) {
+                        warn!("No se pudo actualizar DSP del micrófono en vivo");
+                    }
                 }
                 Ok(ComandoSesion::ModoFivem(mode)) => {
                     modo_fivem.store(modo_a_u8(mode), Ordering::Release);
@@ -881,7 +915,6 @@ fn ejecutar_hilo_mezcla_y_encoding(
             if instantanea != ultima_instantanea {
                 reconciliar_capturas(
                     &instantanea,
-                    &resolver,
                     &live_controls,
                     &channel_configs,
                     &topology_signals,
@@ -959,12 +992,13 @@ fn ejecutar_hilo_mezcla_y_encoding(
         if let Ok(remaining) = enc.drain() {
             for pkt in remaining {
                 stats.packets_encoded = stats.packets_encoded.saturating_add(1);
-                let _ = on_packet(pkt);
+                if let Err(err) = on_packet(pkt) {
+                    warn!(error = %err, "El callback de paquetes de audio falló");
+                }
             }
         }
     }
 
-    let _ = AUDIO_BLOCK_HNS;
     Ok(stats)
 }
 
@@ -1029,7 +1063,9 @@ fn ejecutar_hilo_mezcla_sin_windows(
         .raw()
         .saturating_add(reloj.ahora_hns().raw().saturating_sub(inicio_llamada.raw()));
     let mut mixer = AudioMatrixMixer::nuevo(Hns(base_ajustada));
-    let _ = init_tx.send(Ok(tracks_reales));
+    if let Err(err) = init_tx.send(Ok(tracks_reales)) {
+        warn!(error = %err, "No se pudo notificar las pistas reales al iniciar la sesión de audio");
+    }
     let mut stats = AudioSessionStats::default();
     let mut track_snapshot = [[[0.0f32; 480]; 2]; 6];
     while !stop_flag.load(Ordering::Acquire) {
@@ -1046,7 +1082,9 @@ fn ejecutar_hilo_mezcla_sin_windows(
             {
                 for pkt in pkts {
                     stats.packets_encoded = stats.packets_encoded.saturating_add(1);
-                    let _ = on_packet(pkt);
+                    if let Err(err) = on_packet(pkt) {
+                        warn!(error = %err, "El callback de paquetes de audio falló");
+                    }
                 }
             }
         }
@@ -1063,7 +1101,9 @@ fn ejecutar_hilo_mezcla_sin_windows(
         if let Ok(restantes) = enc.drain() {
             for pkt in restantes {
                 stats.packets_encoded = stats.packets_encoded.saturating_add(1);
-                let _ = on_packet(pkt);
+                if let Err(err) = on_packet(pkt) {
+                    warn!(error = %err, "El callback de paquetes de audio falló");
+                }
             }
         }
     }

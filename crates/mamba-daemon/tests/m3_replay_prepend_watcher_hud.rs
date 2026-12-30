@@ -494,12 +494,14 @@ fn watcher_perfiles_fivem_privacidad_alt_tab_y_restauracion() -> Result<(), Mamb
             pid: Pid(5001),
             parent_pid: None,
             exe_name: "FiveM_b3095_GTAProcess.exe".to_owned(),
+            exe_path: Some("C:\\FiveM\\FiveM_b3095_GTAProcess.exe".to_owned()),
             window_title: Some("FiveM - Servidor RP".to_owned()),
         },
         ProcessSnapshot {
             pid: Pid(5002),
             parent_pid: Some(Pid(5001)),
             exe_name: "FiveM_b3095_ChromeBrowser.exe".to_owned(),
+            exe_path: Some("C:\\FiveM\\FiveM_b3095_ChromeBrowser.exe".to_owned()),
             window_title: None,
         },
     ]);

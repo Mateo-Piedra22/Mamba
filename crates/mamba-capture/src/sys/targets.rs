@@ -14,8 +14,11 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
+    MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -28,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY,
     WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Interface, PWSTR};
 
 static DPI_AWARENESS: Once = Once::new();
 
@@ -56,6 +59,62 @@ impl Drop for ProcessHandleGuard {
             if let Err(err) = unsafe { CloseHandle(self.0) } {
                 warn!(error = %err, "No se pudo cerrar handle de proceso Win32");
             }
+        }
+    }
+}
+
+/// Determina si el `HMONITOR` indicado está en un espacio de color HDR (no SDR Rec.709 gamma 2.2)
+/// consultando `IDXGIOutput6::GetDesc1`. Ante cualquier error se asume SDR (degradación segura).
+pub fn monitor_es_hdr(hmonitor: HMONITOR) -> bool {
+    if hmonitor.is_invalid() {
+        return false;
+    }
+    // SAFETY: `CreateDXGIFactory1` crea una fábrica DXGI válida sin efectos sobre el sistema.
+    let Ok(factory): Result<IDXGIFactory1, _> = (unsafe { CreateDXGIFactory1() }) else {
+        return false;
+    };
+    for adapter_idx in 0..64u32 {
+        // SAFETY: enumera adaptadores hasta `DXGI_ERROR_NOT_FOUND`.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+            break;
+        };
+        let mut out_idx = 0u32;
+        loop {
+            // SAFETY: enumera salidas del adaptador hasta `DXGI_ERROR_NOT_FOUND`.
+            let Ok(output) = (unsafe { adapter.EnumOutputs(out_idx) }) else {
+                break;
+            };
+            out_idx = out_idx.saturating_add(1);
+            // SAFETY: lectura de metadatos de la salida DXGI.
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if desc.Monitor != hmonitor {
+                continue;
+            }
+            if let Ok(output6) = output.cast::<IDXGIOutput6>() {
+                // SAFETY: `GetDesc1` devuelve el `ColorSpace` real del monitor en DXGI 1.6.
+                if let Ok(desc1) = unsafe { output6.GetDesc1() } {
+                    return desc1.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+/// Indica si el objetivo de captura (monitor o ventana) corresponde a un monitor HDR real.
+pub fn objetivo_es_hdr(target: &CaptureTarget) -> bool {
+    match target.kind {
+        CaptureTargetKind::Monitor => monitor_es_hdr(HMONITOR(
+            target.handle_raw as usize as *mut core::ffi::c_void,
+        )),
+        CaptureTargetKind::Window => {
+            let hwnd = HWND(target.handle_raw as usize as *mut core::ffi::c_void);
+            // SAFETY: obtiene el `HMONITOR` más cercano para un `HWND` válido o nulo.
+            let hm = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            monitor_es_hdr(hm)
         }
     }
 }

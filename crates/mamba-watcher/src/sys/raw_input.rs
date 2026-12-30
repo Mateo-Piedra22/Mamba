@@ -7,8 +7,8 @@ use core::ffi::c_void;
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -27,20 +27,39 @@ const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
 const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
 
+/// Resultado detallado del intento de registro de hotkeys y Raw Input (para UI/diagnóstico).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotkeyRegistrationReport {
+    /// IDs de hotkeys globales registrados efectivamente con `RegisterHotKey`.
+    pub registered_ids: Vec<i32>,
+    /// Hotkeys que no pudieron registrarse junto con el mensaje de error Win32.
+    pub failed: Vec<(i32, String)>,
+    /// Indica si Raw Input de mouse quedó registrado.
+    pub raw_mouse_registered: bool,
+    /// Indica si Raw Input de teclado quedó registrado.
+    pub raw_keyboard_registered: bool,
+    /// Error de `RegisterRawInputDevices` si el registro falló.
+    pub raw_input_error: Option<String>,
+}
+
 /// Guarda RAII que registra los atajos globales (`RegisterHotKey` + `Raw Input`) sobre `hwnd`
 /// y los desregistra limpiamente al destruirse.
 pub struct WindowsHotkeysAndRawInputGuard {
     hwnd: HWND,
     registered_ids: Vec<i32>,
-    raw_input_registered: bool,
+    raw_mouse_registered: bool,
+    raw_keyboard_registered: bool,
 }
 
 impl WindowsHotkeysAndRawInputGuard {
     /// Registra las combinaciones de teclado con `RegisterHotKey` y habilita `Raw Input`
     /// (`RIDEV_INPUTSINK`) para botones de mouse y Push-to-Talk sin interferir con el juego.
-    #[must_use]
-    pub fn registrar(hwnd: HWND, bindings: &HotkeyBindings) -> Self {
+    ///
+    /// Devuelve el guard RAII junto con un [`HotkeyRegistrationReport`] con el detalle de cada
+    /// registro fallido, para que el daemon pueda exponerlo/diagnosticarlo.
+    pub fn registrar(hwnd: HWND, bindings: &HotkeyBindings) -> (Self, HotkeyRegistrationReport) {
         let mut registered_ids = Vec::new();
+        let mut report = HotkeyRegistrationReport::default();
         for entry in &bindings.actions {
             if let HotkeyTrigger::Keyboard { modifiers, vk } = entry.trigger {
                 let mods = convertir_modificadores(modifiers) | MOD_NOREPEAT;
@@ -48,6 +67,7 @@ impl WindowsHotkeysAndRawInputGuard {
                 match unsafe { RegisterHotKey(Some(hwnd), entry.register_id, mods, vk) } {
                     Ok(()) => {
                         registered_ids.push(entry.register_id);
+                        report.registered_ids.push(entry.register_id);
                         info!(atajo = %entry.label, "Hotkey global registrado (RegisterHotKey)");
                     }
                     Err(err) => {
@@ -56,18 +76,15 @@ impl WindowsHotkeysAndRawInputGuard {
                             error = %err,
                             "No se pudo registrar hotkey global (posiblemente ocupado por otra app)"
                         );
+                        report.failed.push((entry.register_id, err.to_string()));
                     }
                 }
             }
         }
 
-        // Registramos Raw Input para mouse + teclado (si hay PTT o hotkeys de mouse configurados)
-        let necesita_raw_mouse = bindings
-            .actions
-            .iter()
-            .any(|e| matches!(e.trigger, HotkeyTrigger::Mouse(_)))
-            || matches!(bindings.push_to_talk, Some(HotkeyTrigger::Mouse(_)));
-        let necesita_raw_kb = matches!(bindings.push_to_talk, Some(HotkeyTrigger::Keyboard { .. }));
+        // Registramos Raw Input sólo para los dispositivos realmente necesarios.
+        let necesita_raw_mouse = bindings.requiere_raw_mouse();
+        let necesita_raw_kb = bindings.requiere_raw_teclado();
 
         let mut devices = Vec::with_capacity(2);
         if necesita_raw_mouse {
@@ -87,32 +104,39 @@ impl WindowsHotkeysAndRawInputGuard {
             });
         }
 
-        let raw_input_registered = if devices.is_empty() {
-            false
-        } else {
+        let mut raw_mouse_registered = false;
+        let mut raw_keyboard_registered = false;
+        if !devices.is_empty() {
             let elem_size = u32::try_from(core::mem::size_of::<RAWINPUTDEVICE>()).unwrap_or(0);
             // SAFETY: `devices` apunta a estructuras `RAWINPUTDEVICE` válidas y `hwnd` pertenece a este hilo.
             match unsafe { RegisterRawInputDevices(&devices, elem_size) } {
                 Ok(()) => {
+                    raw_mouse_registered = necesita_raw_mouse;
+                    raw_keyboard_registered = necesita_raw_kb;
                     info!(
                         mouse = necesita_raw_mouse,
                         teclado_ptt = necesita_raw_kb,
                         "Raw Input (RIDEV_INPUTSINK) habilitado sin hooks intrusivos"
                     );
-                    true
                 }
                 Err(err) => {
                     warn!(error = %err, "No se pudo registrar Raw Input; los hotkeys de teclado seguirán activos");
-                    false
+                    report.raw_input_error = Some(err.to_string());
                 }
             }
-        };
-
-        Self {
-            hwnd,
-            registered_ids,
-            raw_input_registered,
         }
+        report.raw_mouse_registered = raw_mouse_registered;
+        report.raw_keyboard_registered = raw_keyboard_registered;
+
+        (
+            Self {
+                hwnd,
+                registered_ids,
+                raw_mouse_registered,
+                raw_keyboard_registered,
+            },
+            report,
+        )
     }
 }
 
@@ -124,24 +148,30 @@ impl Drop for WindowsHotkeysAndRawInputGuard {
                 warn!(id, error = %err, "Error desregistrando hotkey global");
             }
         }
-        if self.raw_input_registered {
-            let remove_devices = [
-                RAWINPUTDEVICE {
+        // Desregistramos únicamente los dispositivos que efectivamente registramos.
+        if self.raw_mouse_registered || self.raw_keyboard_registered {
+            let mut remove_devices = Vec::with_capacity(2);
+            if self.raw_mouse_registered {
+                remove_devices.push(RAWINPUTDEVICE {
                     usUsagePage: HID_USAGE_PAGE_GENERIC,
                     usUsage: HID_USAGE_GENERIC_MOUSE,
                     dwFlags: RIDEV_REMOVE,
                     hwndTarget: HWND::default(),
-                },
-                RAWINPUTDEVICE {
+                });
+            }
+            if self.raw_keyboard_registered {
+                remove_devices.push(RAWINPUTDEVICE {
                     usUsagePage: HID_USAGE_PAGE_GENERIC,
                     usUsage: HID_USAGE_GENERIC_KEYBOARD,
                     dwFlags: RIDEV_REMOVE,
                     hwndTarget: HWND::default(),
-                },
-            ];
+                });
+            }
             let elem_size = u32::try_from(core::mem::size_of::<RAWINPUTDEVICE>()).unwrap_or(0);
             // SAFETY: `RIDEV_REMOVE` con `hwndTarget = NULL` desregistra limpiamente Raw Input.
-            let _ = unsafe { RegisterRawInputDevices(&remove_devices, elem_size) };
+            if let Err(err) = unsafe { RegisterRawInputDevices(&remove_devices, elem_size) } {
+                warn!(error = %err, "Error desregistrando Raw Input en Drop");
+            }
         }
     }
 }
@@ -150,6 +180,10 @@ impl Drop for WindowsHotkeysAndRawInputGuard {
 /// y retorna la acción disparada si coincide con `bindings`.
 #[must_use]
 pub fn decodificar_wm_input(lparam_raw: isize, bindings: &HotkeyBindings) -> Option<HotkeyAction> {
+    // Filtro temprano: si no hay Mouse ni PTT de teclado configurados no pedimos Raw Input al SO.
+    if !bindings.requiere_raw_mouse() && !bindings.requiere_raw_teclado() {
+        return None;
+    }
     let hraw = HRAWINPUT(lparam_raw as *mut c_void);
     let mut raw = RAWINPUT::default();
     let mut size = u32::try_from(core::mem::size_of::<RAWINPUT>()).unwrap_or(0);
@@ -171,6 +205,9 @@ pub fn decodificar_wm_input(lparam_raw: isize, bindings: &HotkeyBindings) -> Opt
 
     let kind = raw.header.dwType;
     if kind == RIM_TYPEMOUSE.0 {
+        if !bindings.requiere_raw_mouse() {
+            return None;
+        }
         // SAFETY: `dwType == RIM_TYPEMOUSE` garantiza que el campo `mouse` de la unión está activo.
         let flags = unsafe { u32::from(raw.data.mouse.Anonymous.Anonymous.usButtonFlags) };
         if (flags & RI_MOUSE_BUTTON_4_DOWN) != 0 {
@@ -192,6 +229,9 @@ pub fn decodificar_wm_input(lparam_raw: isize, bindings: &HotkeyBindings) -> Opt
             return bindings.evaluar_mouse_raw(MouseHotkeyButton::MouseMiddle, false);
         }
     } else if kind == RIM_TYPEKEYBOARD.0 {
+        if !bindings.requiere_raw_teclado() {
+            return None;
+        }
         // SAFETY: `dwType == RIM_TYPEKEYBOARD` garantiza que el campo `keyboard` de la unión está activo.
         let (vk, flags) = unsafe {
             (
@@ -200,10 +240,28 @@ pub fn decodificar_wm_input(lparam_raw: isize, bindings: &HotkeyBindings) -> Opt
             )
         };
         let pressed = (flags & RI_KEY_BREAK) == 0;
-        return bindings.evaluar_tecla_ptt_raw(vk, pressed);
+        let mods_ok = match bindings.push_to_talk {
+            Some(HotkeyTrigger::Keyboard { modifiers, .. }) => modificadores_activos() == modifiers,
+            _ => false,
+        };
+        return bindings.evaluar_tecla_ptt_raw_con_modificadores(vk, pressed, mods_ok);
     }
 
     None
+}
+
+fn modificadores_activos() -> HotkeyModifiers {
+    let activa = |vk: VIRTUAL_KEY| -> bool {
+        // SAFETY: `GetAsyncKeyState` consulta pública del estado del teclado sin efectos colaterales.
+        let estado = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
+        (estado as u16 & 0x8000) != 0
+    };
+    HotkeyModifiers {
+        alt: activa(VK_MENU),
+        ctrl: activa(VK_CONTROL),
+        shift: activa(VK_SHIFT),
+        win: activa(VK_LWIN) || activa(VK_RWIN),
+    }
 }
 
 fn convertir_modificadores(mods: HotkeyModifiers) -> HOT_KEY_MODIFIERS {

@@ -5,8 +5,9 @@
 //! (`audio.list_sessions`, `audio.set_channel`, `audio.set_fivem_mode`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use mamba_common::audio::{
     AudioCaptureMode, AudioChannelConfig, AudioCodec, AudioDspConfig, AudioSessionInfo,
@@ -21,7 +22,7 @@ use mamba_common::ipc::{
 };
 use mamba_common::types::{BitrateKbps, Decibels, TrackIndex};
 use mamba_common::vu::VuSharedBlock;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::families::{
     FIVEM_GAME_FAMILY_ID, FIVEM_NUI_FAMILY_ID, FIVEM_UNIFIED_CHANNEL_ID, ProcessFamilyResolver,
@@ -84,6 +85,7 @@ impl AudioSessionEnumerator for FakeAudioSessionEnumerator {
             .collect();
 
         let mut out = Vec::with_capacity(self.sessions.len());
+        let clasificaciones = resolver.clasificar_procesos(&snaps);
         for s in &self.sessions {
             let snap = ProcessSnapshot {
                 pid: s.pid,
@@ -91,7 +93,10 @@ impl AudioSessionEnumerator for FakeAudioSessionEnumerator {
                 exe_name: s.exe_name.clone(),
                 exe_path: s.exe_path.clone(),
             };
-            let matched = resolver.clasificar_proceso(&snap, &snaps);
+            let matched = match clasificaciones.get(&snap.pid) {
+                Some(cached) => cached.clone(),
+                None => resolver.clasificar_proceso(&snap, &snaps),
+            };
             let mut copy = s.clone();
             copy.is_internal_excluded = resolver.es_exclusion_interna(&s.exe_name);
             copy.matched_family = matched.as_ref().map(|m| m.family_id.clone());
@@ -108,9 +113,13 @@ pub type AudioPacketCallback = Box<dyn FnMut(EncodedAudioPacket) -> Result<(), M
 /// Estado vivo y controlador principal del motor de audio dentro de `mamba-daemon`.
 pub struct AudioEngine {
     resolver: Arc<ProcessFamilyResolver>,
+    base_families_path: Option<PathBuf>,
+    user_families_path: Option<PathBuf>,
+    familias_mtime: Option<SystemTime>,
     fivem_mode: FivemAudioMode,
     channels: BTreeMap<String, AudioChannelConfig>,
     live_controls: HashMap<String, Arc<AtomicChannelControl>>,
+    fivem_params: BTreeMap<String, (Decibels, bool)>,
     process_loopback_supported: bool,
     #[cfg(windows)]
     icon_cache: ExeIconCache,
@@ -128,6 +137,8 @@ impl AudioEngine {
             base_families_path,
             user_families_path,
         )?;
+        let familias_mtime =
+            user_families_path.and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
 
         #[cfg(windows)]
         let process_loopback_supported = soporta_process_loopback();
@@ -136,9 +147,13 @@ impl AudioEngine {
 
         let mut engine = Self {
             resolver: Arc::new(resolver),
+            base_families_path: base_families_path.map(Path::to_path_buf),
+            user_families_path: user_families_path.map(Path::to_path_buf),
+            familias_mtime,
             fivem_mode,
             channels: BTreeMap::new(),
             live_controls: HashMap::new(),
+            fivem_params: BTreeMap::new(),
             process_loopback_supported,
             #[cfg(windows)]
             icon_cache: ExeIconCache::nuevo(),
@@ -152,9 +167,13 @@ impl AudioEngine {
     pub fn fallback_sin_reglas(fivem_mode: FivemAudioMode, mic_rnnoise_enabled: bool) -> Self {
         let mut engine = Self {
             resolver: Arc::new(ProcessFamilyResolver::vacio()),
+            base_families_path: None,
+            user_families_path: None,
+            familias_mtime: None,
             fivem_mode,
             channels: BTreeMap::new(),
             live_controls: HashMap::new(),
+            fivem_params: BTreeMap::new(),
             process_loopback_supported: false,
             #[cfg(windows)]
             icon_cache: ExeIconCache::nuevo(),
@@ -226,15 +245,37 @@ impl AudioEngine {
 
     fn aplicar_canales_fivem(&mut self, mode: FivemAudioMode) {
         self.fivem_mode = mode;
+        // Al cambiar de modo retiramos canales Y sus controles atómicos lock-free, guardando los
+        // parámetros configurados por el usuario para restaurarlos al volver al modo previo.
+        for id in [
+            FIVEM_UNIFIED_CHANNEL_ID,
+            FIVEM_GAME_FAMILY_ID,
+            FIVEM_NUI_FAMILY_ID,
+        ] {
+            if let Some(cfg) = self.channels.remove(id) {
+                self.fivem_params
+                    .insert(id.to_owned(), (cfg.volume_db, cfg.muted));
+            }
+            self.live_controls.remove(id);
+        }
+        let params =
+            |mapa: &BTreeMap<String, (Decibels, bool)>,
+             id: &str,
+             vol_def: Decibels|
+             -> (Decibels, bool) { mapa.get(id).copied().unwrap_or((vol_def, false)) };
+
         match mode {
             FivemAudioMode::Unified => {
-                self.channels.remove(FIVEM_GAME_FAMILY_ID);
-                self.channels.remove(FIVEM_NUI_FAMILY_ID);
+                let (volume_db, muted) = params(
+                    &self.fivem_params,
+                    FIVEM_UNIFIED_CHANNEL_ID,
+                    Decibels::UNITY,
+                );
                 self.registrar_canal(AudioChannelConfig {
                     channel_id: FIVEM_UNIFIED_CHANNEL_ID.to_owned(),
                     display_name: "FiveM (Juego + NUI)".to_owned(),
-                    volume_db: Decibels::UNITY,
-                    muted: false,
+                    volume_db,
+                    muted,
                     tracks: vec![1, 2],
                     mode: AudioCaptureMode::IncludeTree,
                     dsp: None,
@@ -243,23 +284,26 @@ impl AudioEngine {
                 });
             }
             FivemAudioMode::ProSplit => {
-                self.channels.remove(FIVEM_UNIFIED_CHANNEL_ID);
+                let (game_vol, game_muted) =
+                    params(&self.fivem_params, FIVEM_GAME_FAMILY_ID, Decibels::UNITY);
                 self.registrar_canal(AudioChannelConfig {
                     channel_id: FIVEM_GAME_FAMILY_ID.to_owned(),
                     display_name: "FiveM · Juego y Voz".to_owned(),
-                    volume_db: Decibels::UNITY,
-                    muted: false,
+                    volume_db: game_vol,
+                    muted: game_muted,
                     tracks: vec![1, 2],
                     mode: AudioCaptureMode::IncludeTree,
                     dsp: None,
                     source_exe: None,
                     device_id: None,
                 });
+                let (nui_vol, nui_muted) =
+                    params(&self.fivem_params, FIVEM_NUI_FAMILY_ID, Decibels(-1.9));
                 self.registrar_canal(AudioChannelConfig {
                     channel_id: FIVEM_NUI_FAMILY_ID.to_owned(),
                     display_name: "FiveM · NUI / Radios".to_owned(),
-                    volume_db: Decibels(-1.9),
-                    muted: false,
+                    volume_db: nui_vol,
+                    muted: nui_muted,
                     tracks: vec![1, 3],
                     mode: AudioCaptureMode::IncludeTree,
                     dsp: None,
@@ -282,6 +326,56 @@ impl AudioEngine {
         Arc::clone(&self.resolver)
     }
 
+    /// Recarga desde disco las familias personalizadas del usuario si el archivo cambió (`mtime`).
+    /// Devuelve `true` si efectivamente se reemplazó el resolvedor.
+    pub fn recargar_familias_si_cambio(&mut self) -> bool {
+        let Some(user_path) = self.user_families_path.clone() else {
+            return false;
+        };
+        let mtime = std::fs::metadata(&user_path)
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime == self.familias_mtime {
+            return false;
+        }
+        match ProcessFamilyResolver::cargar_con_personalizadas(
+            self.base_families_path.as_deref(),
+            Some(user_path.as_path()),
+        ) {
+            Ok(resolver) => {
+                self.resolver = Arc::new(resolver);
+                self.familias_mtime = mtime;
+                info!(
+                    archivo = %user_path.display(),
+                    "Familias personalizadas del usuario recargadas en caliente"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    archivo = %user_path.display(),
+                    error = %err,
+                    "No se pudieron recargar las familias personalizadas; se conserva el resolvedor vigente"
+                );
+                false
+            }
+        }
+    }
+
+    /// Fuerza una recarga completa del resolvedor de familias (base + overrides del usuario).
+    pub fn recargar_familias_usuario(&mut self) -> Result<(), MambaError> {
+        let resolver = ProcessFamilyResolver::cargar_con_personalizadas(
+            self.base_families_path.as_deref(),
+            self.user_families_path.as_deref(),
+        )?;
+        self.familias_mtime = self
+            .user_families_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        self.resolver = Arc::new(resolver);
+        Ok(())
+    }
+
     /// Devuelve el modo actual de FiveM (`Unified` o `ProSplit`).
     #[must_use]
     pub const fn fivem_mode(&self) -> FivemAudioMode {
@@ -296,6 +390,7 @@ impl AudioEngine {
 
     /// Enumera sesiones de audio activas de Windows vía WASAPI con actividad en vivo e íconos cacheados.
     pub fn listar_sesiones(&mut self) -> Result<ListAudioSessionsResult, MambaError> {
+        let _recargado = self.recargar_familias_si_cambio();
         let mut warnings = Vec::new();
         if !self.process_loopback_supported {
             warnings.push(
@@ -403,6 +498,8 @@ impl AudioEngine {
 
     /// Construye la lista ordenada de pistas (`1..=active_tracks`, siempre incluyendo Track 1 Master Mix)
     /// para declarar en el segmento inicial `moov` de `mamba-mux`.
+    ///
+    /// API histórica: para respetar los canales configurados usar [`Self::pistas_para_muxer_activas`].
     pub fn pistas_para_muxer(
         &self,
         codec: AudioCodec,
@@ -418,6 +515,36 @@ impl AudioEngine {
                 .copied()
                 .unwrap_or("Audio");
             tracks.push(AudioTrackConfig::estandar(idx, name, codec, bitrate_kbps));
+        }
+        Ok(tracks)
+    }
+
+    /// Deriva el conjunto real de pistas a declarar en `mamba-mux` desde los canales activos del
+    /// mezclador (unión de sus `tracks`) garantizando siempre Track 1 Master Mix, en vez de asumir
+    /// una secuencia `1..=N` que podía declarar pistas sin canal o omitir stems configurados.
+    pub fn pistas_para_muxer_activas(
+        &self,
+        codec: AudioCodec,
+        bitrate_kbps: BitrateKbps,
+    ) -> Result<Vec<AudioTrackConfig>, MambaError> {
+        let mut mascara: u32 = 1; // Track 1 (Master Mix) siempre presente
+        for canal in self.channels.values() {
+            for &track in &canal.tracks {
+                if (1..=MAX_AUDIO_TRACK).contains(&track) {
+                    mascara |= 1u32 << (track - 1);
+                }
+            }
+        }
+        let mut tracks = Vec::new();
+        for num in 1..=MAX_AUDIO_TRACK {
+            if (mascara & (1u32 << (num - 1))) != 0 {
+                let idx = TrackIndex::new(num)?;
+                let name = DEFAULT_TRACK_NAMES
+                    .get(usize::from(num - 1))
+                    .copied()
+                    .unwrap_or("Audio");
+                tracks.push(AudioTrackConfig::estandar(idx, name, codec, bitrate_kbps));
+            }
         }
         Ok(tracks)
     }
@@ -475,5 +602,54 @@ impl AudioEngine {
     #[must_use]
     pub fn clonar_controles_vivos(&self) -> HashMap<String, Arc<AtomicChannelControl>> {
         self.live_controls.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pistas_activas_derivan_de_canales_y_respetan_eliminacion() -> Result<(), MambaError> {
+        let mut engine = AudioEngine::fallback_sin_reglas(FivemAudioMode::ProSplit, false);
+        let activas = engine.pistas_para_muxer_activas(AudioCodec::AacLc, BitrateKbps(128))?;
+        let numeros: Vec<u8> = activas.iter().map(|t| t.track.raw()).collect();
+        assert_eq!(numeros, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(activas[0].name, "Master Mix");
+
+        assert!(engine.eliminar_canal("discord"));
+        let sin_discord = engine.pistas_para_muxer_activas(AudioCodec::AacLc, BitrateKbps(128))?;
+        let numeros_sin: Vec<u8> = sin_discord.iter().map(|t| t.track.raw()).collect();
+        assert_eq!(numeros_sin, vec![1, 2, 3, 4, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn cambio_modo_fivem_limpia_controles_y_preserva_parametros_configurados()
+    -> Result<(), MambaError> {
+        let mut engine = AudioEngine::fallback_sin_reglas(FivemAudioMode::ProSplit, false);
+        if let Some(canal) = engine.channels.get_mut(FIVEM_GAME_FAMILY_ID) {
+            canal.volume_db = Decibels(-10.0);
+            canal.muted = true;
+        }
+        let _control = engine.control_canal(FIVEM_GAME_FAMILY_ID);
+        assert!(engine.live_controls.contains_key(FIVEM_GAME_FAMILY_ID));
+
+        engine.cambiar_modo_fivem(FivemAudioMode::Unified);
+
+        assert!(!engine.live_controls.contains_key(FIVEM_GAME_FAMILY_ID));
+        assert!(!engine.live_controls.contains_key(FIVEM_NUI_FAMILY_ID));
+        assert!(engine.channels.contains_key(FIVEM_UNIFIED_CHANNEL_ID));
+
+        engine.cambiar_modo_fivem(FivemAudioMode::ProSplit);
+        let game = engine
+            .channels
+            .get(FIVEM_GAME_FAMILY_ID)
+            .ok_or_else(|| MambaError::Audio {
+                detalle: "canal fivem-game ausente tras restaurar ProSplit".to_owned(),
+            })?;
+        assert!((game.volume_db.raw() + 10.0).abs() < f32::EPSILON);
+        assert!(game.muted);
+        Ok(())
     }
 }

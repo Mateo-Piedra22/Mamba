@@ -269,7 +269,17 @@ pub fn ejecutar_tray_y_hotkeys(
         }
     }
 
-    let _hotkeys_guard = WindowsHotkeysAndRawInputGuard::registrar(hwnd, &bindings_for_reg);
+    let (_hotkeys_guard, reporte_hotkeys) =
+        WindowsHotkeysAndRawInputGuard::registrar(hwnd, &bindings_for_reg);
+    if !reporte_hotkeys.failed.is_empty() || reporte_hotkeys.raw_input_error.is_some() {
+        warn!(
+            fallidos = reporte_hotkeys.failed.len(),
+            raw_mouse = reporte_hotkeys.raw_mouse_registered,
+            raw_teclado = reporte_hotkeys.raw_keyboard_registered,
+            error_raw = ?reporte_hotkeys.raw_input_error,
+            "Registro parcial de hotkeys/Raw Input; se continúa con los atajos disponibles"
+        );
+    }
     al_iniciar(TrayController::desde_hwnd(hwnd, Arc::clone(&tray_ok)));
 
     let mut msg = MSG::default();

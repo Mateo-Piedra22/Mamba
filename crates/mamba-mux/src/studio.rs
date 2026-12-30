@@ -60,6 +60,17 @@ pub struct StudioEditResultStreaming {
     pub tracks_count: u8,
 }
 
+/// Resultado de validar un prefijo `fMP4` reproducible en streaming (recuperación crash-safe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidacionPrefijoStreaming {
+    /// Bytes desde el inicio del archivo que conforman boxes completos reproducibles.
+    pub playable_prefix_bytes: u64,
+    /// Fragmentos `moof`+`mdat` completos reparables.
+    pub complete_fragments: u32,
+    /// Duración real en milisegundos calculada desde `tfdt`/`trun`.
+    pub duration_ms: u64,
+}
+
 struct BoxHeader {
     fourcc: [u8; 4],
     size: u64,
@@ -339,6 +350,52 @@ impl<R: Read + Seek> LectorFmp4Streaming<R> {
         }
     }
 
+    /// Valida en streaming el prefijo `fMP4` reproducible de un archivo parcial (corte abrupto).
+    ///
+    /// Lee fragmento por fragmento sin cargar el archivo completo en memoria. Un fragmento final
+    /// truncado se reporta como fin del prefijo reproducible; si el segmento inicial o el primer
+    /// fragmento ya están corruptos, devuelve el error.
+    pub fn validar_prefijo_parcial(&mut self) -> Result<ValidacionPrefijoStreaming, MambaError> {
+        let mut fragmentos = 0u32;
+        let mut ultimo_fin = self.pos;
+        let mut inicio_ms: Option<u64> = None;
+        let mut fin_ms = 0u64;
+
+        loop {
+            match self.siguiente_fragmento() {
+                Ok(Some(fragmento)) => {
+                    if fragmentos == 0 {
+                        inicio_ms = Some(fragmento.video_start_ms());
+                    }
+                    fin_ms = fin_ms.max(fragmento.video_end_ms());
+                    fragmentos = fragmentos.saturating_add(1);
+                    ultimo_fin = self.pos;
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    self.pending_moof = None;
+                    if fragmentos == 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if fragmentos == 0 {
+            return Ok(ValidacionPrefijoStreaming {
+                playable_prefix_bytes: 0,
+                complete_fragments: 0,
+                duration_ms: 0,
+            });
+        }
+        Ok(ValidacionPrefijoStreaming {
+            playable_prefix_bytes: ultimo_fin,
+            complete_fragments: fragmentos,
+            duration_ms: fin_ms.saturating_sub(inicio_ms.unwrap_or(0)),
+        })
+    }
+
     /// Cuenta muestras por pista y obtiene la duración de la primera muestra de video
     /// leyendo únicamente cabeceras `moof` (sin payloads de `mdat`).
     fn conteo_muestras_y_fps(&mut self) -> Result<(BTreeMap<u8, usize>, Option<u32>), MambaError> {
@@ -447,10 +504,26 @@ pub fn recortar_fmp4_lossless_streaming<R: Read + Seek, W: Write>(
     let mut bytes_written = u64::try_from(init_segment.len()).unwrap_or(0);
     let mut seq = 1u32;
     let mut total_video_ticks = 0u64;
+    let mut primer_fragmento = true;
 
     while let Some(frag) = lector.siguiente_fragmento()? {
         if frag.video_end_ms() <= in_ms.raw() || frag.video_start_ms() >= out_ms.raw() {
             continue;
+        }
+        // Un recorte stream-copy solo es reproducible si su primer fragmento arranca en IDR:
+        // la granularidad es por fragmento/GOP, no por muestra exacta.
+        if primer_fragmento {
+            let arranca_en_idr = frag
+                .video_traf()
+                .and_then(|traf| traf.samples.first())
+                .is_some_and(|sample| sample.is_keyframe);
+            if !arranca_en_idr {
+                return Err(MambaError::Validacion {
+                    campo: "in_ms".to_owned(),
+                    detalle: "el recorte lossless debe iniciar en un fragmento que comience con keyframe IDR; re-encodeá o mové el punto de inicio al keyframe anterior".to_owned(),
+                });
+            }
+            primer_fragmento = false;
         }
         let mut owned_tracks: Vec<(u32, u64, &[FragmentSample])> =
             Vec::with_capacity(frag.trafs.len());
@@ -1468,7 +1541,7 @@ mod tests {
                 })?;
             }
         }
-        let _ = muxer.finalizar()?;
+        let (_escritor, _stats) = muxer.finalizar()?;
         Ok(buf)
     }
 

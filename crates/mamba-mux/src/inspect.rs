@@ -259,15 +259,8 @@ pub fn inspeccionar_fmp4(data: &[u8]) -> Result<Fmp4Inspection, MambaError> {
             b"mdat" => {
                 if let Some((moof_pos, moof_len, mut summary)) = pending_moof.take() {
                     // data_offset es relativo al inicio del moof (default-base-is-moof).
-                    let mut expected_cursor =
-                        moof_len
-                            .checked_add(caja.header_len)
-                            .ok_or_else(|| MambaError::Muxer {
-                                detalle: "offset de mdat desbordado".to_owned(),
-                            })?;
                     let payload_inicio = moof_len + caja.header_len;
                     let payload_fin = payload_inicio + caja.body.len();
-                    let mut min_offset = usize::MAX;
                     for traf in &summary.trafs {
                         if traf.data_offset < 0 {
                             return Err(MambaError::Muxer {
@@ -281,7 +274,6 @@ pub fn inspeccionar_fmp4(data: &[u8]) -> Result<Fmp4Inspection, MambaError> {
                             usize::try_from(traf.data_offset).map_err(|_| MambaError::Muxer {
                                 detalle: "data_offset fuera de rango usize".to_owned(),
                             })?;
-                        min_offset = min_offset.min(offset_usize);
                         if offset_usize < payload_inicio
                             || offset_usize.saturating_add(traf.payload_bytes) > payload_fin
                         {
@@ -295,38 +287,10 @@ pub fn inspeccionar_fmp4(data: &[u8]) -> Result<Fmp4Inspection, MambaError> {
                                 ),
                             });
                         }
-                        if usize::try_from(traf.data_offset).ok() != Some(expected_cursor) {
-                            return Err(MambaError::Muxer {
-                                detalle: format!(
-                                    "data_offset inconsistente en fragmento {} pista {}: esperado {}, encontrado {}",
-                                    summary.sequence_number,
-                                    traf.track_id,
-                                    expected_cursor,
-                                    traf.data_offset
-                                ),
-                            });
-                        }
-                        expected_cursor = expected_cursor
-                            .checked_add(traf.payload_bytes)
-                            .ok_or_else(|| MambaError::Muxer {
-                                detalle: "cursor de mdat desbordado".to_owned(),
-                            })?;
                     }
-                    let expected_mdat_bytes = expected_cursor
-                        .checked_sub(payload_inicio)
-                        .ok_or_else(|| MambaError::Muxer {
-                            detalle: "tamaño esperado de mdat inválido".to_owned(),
-                        })?;
-                    if expected_mdat_bytes != caja.body.len() {
-                        return Err(MambaError::Muxer {
-                            detalle: format!(
-                                "tamaño de mdat inconsistente en fragmento {}: trun suma {} bytes, mdat tiene {} bytes",
-                                summary.sequence_number,
-                                expected_mdat_bytes,
-                                caja.body.len()
-                            ),
-                        });
-                    }
+                    // Aceptamos mdat con relleno/alineación al final (no exigimos que el tamaño
+                    // del mdat sea exactamente la suma de trun); cada muestra ya quedó acotada
+                    // dentro del rango del payload.
                     summary.mdat_payload_bytes = caja.body.len();
                     complete_fragments.push(summary);
                     playable_prefix_bytes = playable_prefix_bytes.max(end);

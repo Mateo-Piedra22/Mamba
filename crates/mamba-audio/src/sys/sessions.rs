@@ -14,10 +14,11 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::{MAX_PATH, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE, EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2,
-    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    AudioSessionStateExpired, DEVICE_STATE, EDataFlow, ERole, IAudioSessionControl,
+    IAudioSessionControl2, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, eCapture, eCommunications, eConsole,
+    eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -169,7 +170,9 @@ impl WasapiNotificationWatcher {
             // SAFETY: `client` implementa `IAudioSessionNotification` y se desregistra en `Drop`.
             if unsafe { mgr.RegisterSessionNotification(&client) }.is_ok() {
                 // Es necesario enumerar una vez para que WASAPI active las notificaciones de sesión.
-                let _ = unsafe { mgr.GetSessionEnumerator() };
+                if let Err(err) = unsafe { mgr.GetSessionEnumerator() } {
+                    warn!(error = %err, "No se pudo activar el enumerador de sesiones WASAPI");
+                }
                 session_manager = Some(mgr);
                 session_client = Some(client);
                 info!(
@@ -192,19 +195,63 @@ impl WasapiNotificationWatcher {
     pub fn signals(&self) -> &Arc<AudioTopologySignals> {
         &self.signals
     }
+
+    /// Re-registra `IAudioSessionNotification` sobre el endpoint de salida por defecto actual
+    /// (llamar tras detectar un cambio de `default_device_generation` por hot-swap de auriculares).
+    pub fn re_registrar_notificacion_sesiones(&mut self) -> Result<(), MambaError> {
+        if let (Some(mgr), Some(client)) = (&self.session_manager, &self.session_client) {
+            // SAFETY: ambos objetos fueron registrados previamente en este watcher.
+            if let Err(err) = unsafe { mgr.UnregisterSessionNotification(client) } {
+                warn!(error = %err, "No se pudo desregistrar IAudioSessionNotification previo");
+            }
+        }
+        self.session_manager = None;
+        self.session_client = None;
+
+        // SAFETY: consulta el endpoint de salida por defecto actual.
+        let device = unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .map_err(|e| MambaError::Audio {
+                detalle: format!("GetDefaultAudioEndpoint falló al re-registrar sesiones: {e}"),
+            })?;
+        // SAFETY: activa IAudioSessionManager2 sobre el endpoint válido.
+        let mgr: IAudioSessionManager2 =
+            unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| MambaError::Audio {
+                detalle: format!("IAudioSessionManager2 no disponible al re-registrar: {e}"),
+            })?;
+        let client: IAudioSessionNotification = MambaSessionNotificationClient {
+            signals: Arc::clone(&self.signals),
+        }
+        .into();
+        // SAFETY: `client` implementa la interfaz COM y se conserva en `self` hasta el Drop.
+        unsafe { mgr.RegisterSessionNotification(&client) }.map_err(|e| MambaError::Audio {
+            detalle: format!("RegisterSessionNotification falló al re-registrar: {e}"),
+        })?;
+        // SAFETY: enumerar una vez activa las notificaciones de sesión en este manager.
+        if let Err(err) = unsafe { mgr.GetSessionEnumerator() } {
+            warn!(error = %err, "No se pudo activar el enumerador de sesiones al re-registrar");
+        }
+        self.session_manager = Some(mgr);
+        self.session_client = Some(client);
+        info!("IAudioSessionNotification re-registrado tras cambio de dispositivo por defecto");
+        Ok(())
+    }
 }
 
 impl Drop for WasapiNotificationWatcher {
     fn drop(&mut self) {
         if let (Some(mgr), Some(client)) = (&self.session_manager, &self.session_client) {
             // SAFETY: desregistra la notificación registrada previamente en `registrar`.
-            let _ = unsafe { mgr.UnregisterSessionNotification(client) };
+            if let Err(err) = unsafe { mgr.UnregisterSessionNotification(client) } {
+                warn!(error = %err, "Error desregistrando IAudioSessionNotification en Drop");
+            }
         }
         // SAFETY: desregistra el cliente de dispositivos registrado previamente en `registrar`.
-        let _ = unsafe {
+        if let Err(err) = unsafe {
             self.enumerator
                 .UnregisterEndpointNotificationCallback(&self.device_client)
-        };
+        } {
+            warn!(error = %err, "Error desregistrando IMMNotificationClient en Drop");
+        }
     }
 }
 
@@ -328,6 +375,9 @@ pub fn enumerar_sesiones_wasapi(
         by_pid_idx.insert(p.pid, idx);
     }
 
+    // Pre-clasificamos una sola vez con índice y caché O(N) reutilizados para todas las sesiones.
+    let clasificaciones = resolver.clasificar_procesos(&procesos);
+
     // SAFETY: instancia estándar de `MMDeviceEnumerator` en hilo con COM inicializado.
     let enumerator: IMMDeviceEnumerator = unsafe {
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -368,6 +418,12 @@ pub fn enumerar_sesiones_wasapi(
         let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
             continue;
         };
+        // SAFETY: consulta el estado de la sesión; descartamos sesiones expiradas/colgadas.
+        if let Ok(estado) = unsafe { ctrl.GetState() }
+            && estado == AudioSessionStateExpired
+        {
+            continue;
+        }
         // Nota: `IsSystemSoundsSession` devuelve S_OK (sistema) o S_FALSE (normal), y windows-rs
         // mapea ambos a `Ok`, por lo que filtrar por `.is_ok()` descartaba TODAS las sesiones.
         // Los sonidos del sistema tienen PID 0: alcanza con descartar ese caso.
@@ -434,11 +490,15 @@ pub fn enumerar_sesiones_wasapi(
             });
 
         let is_internal_excluded = resolver.es_exclusion_interna(&snap.exe_name);
-        let matched = resolver.clasificar_proceso(&snap, &procesos);
+        let matched = match clasificaciones.get(&snap.pid) {
+            Some(cached) => cached.clone(),
+            None => resolver.clasificar_proceso(&snap, &procesos),
+        };
         let icon_b64 = snap
             .exe_path
             .as_deref()
-            .and_then(|p| icon_cache.obtener_o_extraer(p));
+            .and_then(|p| icon_cache.obtener_o_extraer(p))
+            .map(|arc| arc.to_string());
 
         let display_name = matched
             .as_ref()

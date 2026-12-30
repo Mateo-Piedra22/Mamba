@@ -16,15 +16,23 @@ use mamba_common::constants::{HNS_PER_MILLISECOND, HNS_PER_SECOND};
 use mamba_common::error::MambaError;
 use mamba_common::media::{ChapterBookmark, EncodedVideoPacket};
 use mamba_common::types::{Hns, Milliseconds};
+use tracing::warn;
 
 use crate::gop::{GopSegment, GopSegmentMeta, ReplayBookmark};
-use crate::storage::{DiskRingStorage, RamRingStorage, ReplayRingStorage};
+use crate::storage::{DiskRingStorage, RamRingStorage, ReplayRingStorage, validar_session_prefix};
 
 /// Duración mínima permitida del buffer de Instant Replay en segundos (15 s).
 pub const MIN_REPLAY_DURATION_SECS: u32 = 15;
 
 /// Duración máxima permitida del buffer de Instant Replay en segundos (15 min = 900 s).
 pub const MAX_REPLAY_DURATION_SECS: u32 = 900;
+
+/// Presupuesto por defecto de RAM para el ring en memoria (340 MiB).
+pub const DEFAULT_MAX_RAM_BYTES: usize = 340 * 1024 * 1024;
+/// Presupuesto por defecto de disco para el Hybrid Disk Ring (2 GiB).
+pub const DEFAULT_MAX_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Tope por defecto para materializar un snapshot completo en RAM (256 MiB).
+pub const DEFAULT_MAX_DUMP_BYTES: usize = 256 * 1024 * 1024;
 
 /// Configuración del [`ReplayRingBuffer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,8 +43,14 @@ pub struct ReplayBufferConfig {
     pub storage_mode: ReplayStorageMode,
     /// Carpeta local para modo `Disk` (`%LOCALAPPDATA%\Mamba\cache\replay\`).
     pub disk_cache_dir: Option<PathBuf>,
-    /// Prefijo de sesión para aislar archivos temporales `.mgop`.
+    /// Prefijo de sesión para aislar archivos temporales `.mgop` (`[A-Za-z0-9_-]`).
     pub session_prefix: String,
+    /// Presupuesto máximo de bytes en RAM antes de evictar GOPs antiguos.
+    pub max_ram_bytes: usize,
+    /// Presupuesto máximo de bytes en disco antes de evictar GOPs antiguos.
+    pub max_disk_bytes: u64,
+    /// Tope máximo de bytes que un snapshot puede materializar en RAM.
+    pub max_dump_bytes: usize,
 }
 
 impl ReplayBufferConfig {
@@ -48,6 +62,9 @@ impl ReplayBufferConfig {
             storage_mode: ReplayStorageMode::Ram,
             disk_cache_dir: None,
             session_prefix: format!("mamba_ram_{}", std::process::id()),
+            max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
+            max_disk_bytes: DEFAULT_MAX_DISK_BYTES,
+            max_dump_bytes: DEFAULT_MAX_DUMP_BYTES,
         }
     }
 
@@ -59,6 +76,9 @@ impl ReplayBufferConfig {
             storage_mode: ReplayStorageMode::Disk,
             disk_cache_dir: Some(cache_dir),
             session_prefix: session_prefix.into(),
+            max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
+            max_disk_bytes: DEFAULT_MAX_DISK_BYTES,
+            max_dump_bytes: DEFAULT_MAX_DUMP_BYTES,
         }
     }
 
@@ -77,6 +97,13 @@ impl ReplayBufferConfig {
             return Err(MambaError::Validacion {
                 campo: "replay.disk_cache_dir".to_owned(),
                 detalle: "el modo Hybrid Disk Ring requiere una carpeta local de caché".to_owned(),
+            });
+        }
+        validar_session_prefix(&self.session_prefix)?;
+        if self.max_ram_bytes == 0 || self.max_disk_bytes == 0 || self.max_dump_bytes == 0 {
+            return Err(MambaError::Validacion {
+                campo: "replay.budget".to_owned(),
+                detalle: "los presupuestos de bytes de Replay deben ser mayores a cero".to_owned(),
             });
         }
         Ok(())
@@ -102,6 +129,8 @@ pub struct ReplayStats {
     pub gops_evicted: u64,
     /// Cantidad de marcadores activos dentro de la ventana.
     pub bookmarks_in_window: usize,
+    /// Paquetes descartados por llegar sin un GOP abierto o tras un fallo de storage.
+    pub discarded_packets: u64,
 }
 
 /// Fotografía inmutable lista para volcar a `.mp4` sin recodificar o anteponer (Prepend).
@@ -176,9 +205,29 @@ impl OpenGopBuilder {
     }
 
     fn ram_bytes(&self) -> usize {
-        self.payload_bytes
+        core::mem::size_of::<Self>()
+            .saturating_add(self.payload_bytes)
             .saturating_add(self.video.len() * core::mem::size_of::<EncodedVideoPacket>())
             .saturating_add(self.audio.len() * core::mem::size_of::<EncodedAudioPacket>())
+            .saturating_add(
+                self.video_codec_private_data
+                    .as_ref()
+                    .map_or(0, Vec::capacity),
+            )
+    }
+
+    /// Reconstruye un GOP abierto a partir de un segmento ya sellado (para no perder el GOP
+    /// activo si el almacenamiento falla al intentar persistirlo).
+    fn desde_segmento(segmento: GopSegment) -> Self {
+        Self {
+            sequence: segmento.meta.sequence,
+            start_pts: segmento.meta.start_pts,
+            end_pts: segmento.meta.end_pts,
+            video_codec_private_data: segmento.video_codec_private_data,
+            video: segmento.video,
+            audio: segmento.audio,
+            payload_bytes: segmento.meta.payload_bytes,
+        }
     }
 
     fn sellar(self) -> GopSegment {
@@ -204,6 +253,12 @@ impl OpenGopBuilder {
 }
 
 /// Motor principal del GOP Circular Ring Buffer de Instant Replay.
+///
+/// Modelo de concurrencia: el buffer es de **propiedad única** (todas las operaciones requieren
+/// `&mut self`) y el daemon lo protege en su Composition Root; el almacenamiento Disk desacopla
+/// la E/S en su propio hilo, por lo que el hilo de captura sólo paga serialización/encolado y
+/// nunca bloqueos de disco. No se expone `Sync` deliberadamente para evitar accesos concurrentes
+/// no coordinados sobre `current_gop`.
 pub struct ReplayRingBuffer {
     config: ReplayBufferConfig,
     storage: Box<dyn ReplayRingStorage>,
@@ -212,6 +267,7 @@ pub struct ReplayRingBuffer {
     last_codec_private_data: Option<Vec<u8>>,
     latest_pts: Hns,
     gops_evicted: u64,
+    discarded_packets: u64,
     bookmarks: VecDeque<ReplayBookmark>,
     next_bookmark_id: u64,
 }
@@ -247,6 +303,7 @@ impl ReplayRingBuffer {
             last_codec_private_data: None,
             latest_pts: Hns::ZERO,
             gops_evicted: 0,
+            discarded_packets: 0,
             bookmarks: VecDeque::new(),
             next_bookmark_id: 1,
         }
@@ -290,15 +347,16 @@ impl ReplayRingBuffer {
             .pts
             .checked_add(packet.duration)
             .unwrap_or(packet.pts);
-        if pkt_end > self.latest_pts {
-            self.latest_pts = pkt_end;
-        }
 
         if packet.is_keyframe {
             if let Some(open) = self.current_gop.take() {
                 let gop = open.sellar();
-                self.storage.push_gop(gop)?;
-                self.rotar_excedentes()?;
+                if let Err(err) = self.storage.push_gop(&gop) {
+                    // Conservamos el GOP abierto para seguir aceptando P-frames y reintentar en
+                    // el próximo keyframe; nunca se descarta el GOP completo por un error de E/S.
+                    self.current_gop = Some(OpenGopBuilder::desde_segmento(gop));
+                    return Err(err);
+                }
             }
             let seq = self.next_sequence;
             self.next_sequence = self.next_sequence.saturating_add(1);
@@ -307,8 +365,17 @@ impl ReplayRingBuffer {
                 .clone()
                 .or_else(|| self.last_codec_private_data.clone());
             self.current_gop = Some(OpenGopBuilder::nuevo(seq, packet, priv_data));
+            if pkt_end > self.latest_pts {
+                self.latest_pts = pkt_end;
+            }
+            self.rotar_excedentes()?;
         } else if let Some(open) = &mut self.current_gop {
             open.push_video(packet);
+            if pkt_end > self.latest_pts {
+                self.latest_pts = pkt_end;
+            }
+        } else {
+            self.discarded_packets = self.discarded_packets.saturating_add(1);
         }
 
         Ok(())
@@ -320,11 +387,14 @@ impl ReplayRingBuffer {
             .pts
             .checked_add(packet.duration)
             .unwrap_or(packet.pts);
-        if pkt_end > self.latest_pts {
-            self.latest_pts = pkt_end;
-        }
         if let Some(open) = &mut self.current_gop {
             open.push_audio(packet);
+            if pkt_end > self.latest_pts {
+                self.latest_pts = pkt_end;
+            }
+        } else {
+            // Audio previo al primer keyframe (no decodificable): se descarta y no mueve el reloj.
+            self.discarded_packets = self.discarded_packets.saturating_add(1);
         }
         Ok(())
     }
@@ -356,6 +426,9 @@ impl ReplayRingBuffer {
     /// Devuelve estadísticas en vivo (llenado, RAM, disco, escrituras y bookmarks activos).
     #[must_use]
     pub fn stats(&self) -> ReplayStats {
+        if let Err(err) = self.storage.flush() {
+            warn!(error = %err, "No se pudo sincronizar el almacenamiento de Replay al consultar stats");
+        }
         let open_dur = self
             .current_gop
             .as_ref()
@@ -384,11 +457,16 @@ impl ReplayRingBuffer {
             disk_writes: self.storage.disk_writes_count(),
             gops_evicted: self.gops_evicted,
             bookmarks_in_window: self.bookmarks.len(),
+            discarded_packets: self.discarded_packets,
         }
     }
 
     /// Genera una fotografía inmutable de los últimos `requested_duration_secs` (o la ventana
     /// completa configurada), alineada limpiamente a Keyframe IDR y con timestamps re-basados a `0`.
+    ///
+    /// El snapshot se acota a `config.max_dump_bytes` (descartando GOPs completos más antiguos
+    /// antes de clonarlos en RAM). Para clips extensos preferí [`Self::dump_stream`], que recorre
+    /// los GOPs de a uno sin materializar el snapshot completo.
     pub fn snapshot_for_dump(
         &self,
         requested_duration_secs: Option<u32>,
@@ -426,15 +504,53 @@ impl ReplayRingBuffer {
 
         if gops.is_empty() {
             return Err(MambaError::Replay {
-                detalle: "el buffer de Instant Replay aún no contiene un Keyframe IDR completo para guardar".to_owned(),
+                detalle:
+                    "el buffer de Instant Replay aún no contiene un Keyframe IDR completo para guardar"
+                        .to_owned(),
             });
         }
 
-        // Aseguramos que el primer GOP comience en Keyframe IDR con codec_private_data vigente
-        let first_gop = &gops[0];
-        let origin_pts = first_gop.meta.start_pts;
+        // Acotamos el snapshot a `max_dump_bytes` descartando GOPs completos antiguos.
+        let mut bytes_gops = gops
+            .iter()
+            .map(GopSegment::ram_bytes)
+            .fold(0usize, usize::saturating_add);
+        while gops.len() > 1 && bytes_gops > self.config.max_dump_bytes {
+            let removed = gops.remove(0);
+            bytes_gops = bytes_gops.saturating_sub(removed.ram_bytes());
+        }
+        if bytes_gops > self.config.max_dump_bytes {
+            return Err(MambaError::Replay {
+                detalle: format!(
+                    "el snapshot de Replay requiere {bytes_gops} bytes y excede el tope configurado de {} bytes",
+                    self.config.max_dump_bytes
+                ),
+            });
+        }
+
+        // El primer GOP debe comenzar en un Keyframe IDR genuino; nunca forzamos `is_keyframe`.
+        let Some(first_pkt) = gops[0].video.first() else {
+            return Err(MambaError::Replay {
+                detalle: "el primer segmento GOP no contiene paquetes de video".to_owned(),
+            });
+        };
+        if !first_pkt.is_keyframe {
+            return Err(MambaError::Replay {
+                detalle: "el primer segmento GOP no comienza en un Keyframe IDR".to_owned(),
+            });
+        }
+        let origin_pts = if first_pkt.dts < first_pkt.pts {
+            first_pkt.dts
+        } else {
+            first_pkt.pts
+        };
         let end_pts = gops.last().map_or(origin_pts, |g| g.meta.end_pts);
-        let total_duration_hns = end_pts.checked_sub(origin_pts).unwrap_or(Hns::ZERO);
+        let total_duration_hns = end_pts
+            .checked_sub(origin_pts)
+            .unwrap_or(Hns::ZERO)
+            .raw()
+            .max(0);
+        let total_duration_hns = Hns(total_duration_hns);
 
         let total_video: usize = gops.iter().map(|g| g.video.len()).sum();
         let total_audio: usize = gops.iter().map(|g| g.audio.len()).sum();
@@ -447,14 +563,21 @@ impl ReplayRingBuffer {
                 .or_else(|| self.last_codec_private_data.clone());
 
             for (pkt_idx, mut v) in gop.video.into_iter().enumerate() {
-                if gop_idx == 0 && pkt_idx == 0 {
-                    v.is_keyframe = true;
-                    if v.codec_private_data.is_none() {
-                        v.codec_private_data = fallback_priv.clone();
-                    }
+                if gop_idx == 0 && pkt_idx == 0 && v.codec_private_data.is_none() {
+                    v.codec_private_data = fallback_priv.clone();
                 }
-                v.pts = v.pts.checked_sub(origin_pts).unwrap_or(Hns::ZERO);
-                v.dts = v.dts.checked_sub(origin_pts).unwrap_or(Hns::ZERO);
+                v.pts = Hns(v
+                    .pts
+                    .checked_sub(origin_pts)
+                    .unwrap_or(Hns::ZERO)
+                    .raw()
+                    .max(0));
+                v.dts = Hns(v
+                    .dts
+                    .checked_sub(origin_pts)
+                    .unwrap_or(Hns::ZERO)
+                    .raw()
+                    .max(0));
                 video.push(v);
             }
 
@@ -492,18 +615,121 @@ impl ReplayRingBuffer {
         })
     }
 
-    /// Vacía completamente el buffer (memoria y archivos temporales) sin perder la configuración.
+    /// Recorre en **streaming** los GOPs de la ventana solicitada (sin materializar un
+    /// [`ReplaySnapshot`] completo en RAM) entregando cada GOP ya re-basado al origen del primer
+    /// Keyframe IDR. Devuelve el origen absoluto utilizado para el re-base.
+    pub fn dump_stream(
+        &self,
+        requested_duration_secs: Option<u32>,
+        visit: &mut dyn FnMut(GopSegment) -> Result<(), MambaError>,
+    ) -> Result<Hns, MambaError> {
+        let window_secs = requested_duration_secs
+            .unwrap_or(self.config.duration_secs)
+            .clamp(1, self.config.duration_secs);
+        let window_hns = i64::from(window_secs).saturating_mul(HNS_PER_SECOND);
+        let min_start_pts = Hns(self.latest_pts.raw().saturating_sub(window_hns));
+
+        let mut origen: Option<Hns> = None;
+        let mut bytes_acumulados = 0usize;
+        let mut visitados = 0usize;
+
+        {
+            let mut visitar = |mut gop: GopSegment| -> Result<(), MambaError> {
+                if gop.video.is_empty() || !gop.video[0].is_keyframe {
+                    return Err(MambaError::Replay {
+                        detalle: "el buffer contiene un GOP sin Keyframe IDR inicial".to_owned(),
+                    });
+                }
+                let origin = match origen {
+                    Some(actual) => actual,
+                    None => {
+                        let first = &gop.video[0];
+                        let nuevo = if first.dts < first.pts {
+                            first.dts
+                        } else {
+                            first.pts
+                        };
+                        origen = Some(nuevo);
+                        nuevo
+                    }
+                };
+                bytes_acumulados = bytes_acumulados.saturating_add(gop.ram_bytes());
+                if bytes_acumulados > self.config.max_dump_bytes {
+                    return Err(MambaError::Replay {
+                        detalle: format!(
+                            "el volcado streaming de Replay supera el tope de {} bytes",
+                            self.config.max_dump_bytes
+                        ),
+                    });
+                }
+                rebasar_gop(&mut gop, origin, self.last_codec_private_data.as_ref());
+                visitados = visitados.saturating_add(1);
+                visit(gop)
+            };
+
+            self.storage
+                .for_each_gop_since(min_start_pts, &mut visitar)?;
+
+            if let Some(open) = &self.current_gop
+                && open.end_pts >= min_start_pts
+            {
+                let duration_hns = open
+                    .end_pts
+                    .checked_sub(open.start_pts)
+                    .unwrap_or(Hns::ZERO);
+                let gop = GopSegment {
+                    meta: GopSegmentMeta {
+                        sequence: open.sequence,
+                        start_pts: open.start_pts,
+                        end_pts: open.end_pts,
+                        duration_hns,
+                        video_packets: open.video.len(),
+                        audio_packets: open.audio.len(),
+                        payload_bytes: open.payload_bytes,
+                    },
+                    video_codec_private_data: open.video_codec_private_data.clone(),
+                    video: open.video.clone(),
+                    audio: open.audio.clone(),
+                };
+                visitar(gop)?;
+            }
+        }
+
+        if visitados == 0 {
+            return Err(MambaError::Replay {
+                detalle: "el buffer de Instant Replay no contiene GOPs completos en la ventana"
+                    .to_owned(),
+            });
+        }
+        Ok(origen.unwrap_or(Hns::ZERO))
+    }
+
+    /// Vacía completamente el buffer (memoria y archivos temporales) sin perder la configuración,
+    /// reiniciando el reloj y la secuencia para que el próximo snapshot arranque limpio en `0`.
     pub fn clear(&mut self) -> Result<(), MambaError> {
         self.current_gop = None;
+        self.next_sequence = 1;
+        self.last_codec_private_data = None;
+        self.latest_pts = Hns::ZERO;
+        self.gops_evicted = 0;
+        self.discarded_packets = 0;
         self.bookmarks.clear();
+        self.next_bookmark_id = 1;
         self.storage.clear()
     }
 
     fn rotar_excedentes(&mut self) -> Result<(), MambaError> {
         let max_window_hns = i64::from(self.config.duration_secs).saturating_mul(HNS_PER_SECOND);
+        let (presupuesto_bytes, es_ram) = match self.config.storage_mode {
+            ReplayStorageMode::Ram => (
+                u64::try_from(self.config.max_ram_bytes).unwrap_or(u64::MAX),
+                true,
+            ),
+            ReplayStorageMode::Disk => (self.config.max_disk_bytes, false),
+        };
 
-        // Retenemos suficientes GOPs para cubrir al menos `max_window_hns`: solo expulsamos el más
-        // antiguo si los GOPs restantes aún cubren la ventana completa (o si excede 1 GOP extra).
+        // Retenemos suficientes GOPs para cubrir al menos `max_window_hns`, y además respetamos
+        // estrictamente los presupuestos de bytes configurados (RAM o disco).
         while self.storage.len() > 1 {
             let Some(oldest) = self.storage.oldest_meta() else {
                 break;
@@ -513,10 +739,22 @@ impl ReplayRingBuffer {
                 .total_duration_hns()
                 .raw()
                 .saturating_sub(oldest.duration_hns.raw().max(0));
-            if dur_sin_mas_viejo >= max_window_hns {
-                if self.storage.pop_oldest()?.is_some() {
-                    self.gops_evicted = self.gops_evicted.saturating_add(1);
-                }
+            let bytes_actuales = if es_ram {
+                let open_bytes = self
+                    .current_gop
+                    .as_ref()
+                    .map_or(0, OpenGopBuilder::ram_bytes);
+                u64::try_from(self.storage.ram_bytes().saturating_add(open_bytes))
+                    .unwrap_or(u64::MAX)
+            } else {
+                self.storage.disk_bytes()
+            };
+            let excede_presupuesto = bytes_actuales > presupuesto_bytes;
+            if dur_sin_mas_viejo < max_window_hns && !excede_presupuesto {
+                break;
+            }
+            if self.storage.pop_oldest()?.is_some() {
+                self.gops_evicted = self.gops_evicted.saturating_add(1);
             } else {
                 break;
             }
@@ -541,6 +779,41 @@ impl ReplayRingBuffer {
 
         Ok(())
     }
+}
+
+/// Re-basa un segmento GOP completo a `origin` (asegurando timestamps no negativos y audio
+/// recortado al inicio del video) sin tocar el flag `is_keyframe`.
+fn rebasar_gop(gop: &mut GopSegment, origin: Hns, fallback_priv: Option<&Vec<u8>>) {
+    let fallback = gop
+        .video_codec_private_data
+        .clone()
+        .or_else(|| fallback_priv.cloned());
+    for (idx, v) in gop.video.iter_mut().enumerate() {
+        if idx == 0 && v.codec_private_data.is_none() {
+            v.codec_private_data = fallback.clone();
+        }
+        v.pts = Hns(v.pts.checked_sub(origin).unwrap_or(Hns::ZERO).raw().max(0));
+        v.dts = Hns(v.dts.checked_sub(origin).unwrap_or(Hns::ZERO).raw().max(0));
+    }
+    gop.audio.retain(|a| a.pts >= origin);
+    for a in &mut gop.audio {
+        a.pts = Hns(a.pts.checked_sub(origin).unwrap_or(Hns::ZERO).raw().max(0));
+    }
+    gop.audio.sort_by_key(|a| (a.pts.raw(), a.track.raw()));
+    gop.meta.start_pts = Hns(gop
+        .meta
+        .start_pts
+        .checked_sub(origin)
+        .unwrap_or(Hns::ZERO)
+        .raw()
+        .max(0));
+    gop.meta.end_pts = Hns(gop
+        .meta
+        .end_pts
+        .checked_sub(origin)
+        .unwrap_or(Hns::ZERO)
+        .raw()
+        .max(0));
 }
 
 #[cfg(test)]
@@ -678,6 +951,196 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+        Ok(())
+    }
+
+    struct StorageConFalla {
+        inner: RamRingStorage,
+        fallar: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ReplayRingStorage for StorageConFalla {
+        fn push_gop(&mut self, gop: &GopSegment) -> Result<(), MambaError> {
+            if self.fallar.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(MambaError::Replay {
+                    detalle: "fallo simulado de storage".to_owned(),
+                });
+            }
+            self.inner.push_gop(gop)
+        }
+        fn pop_oldest(&mut self) -> Result<Option<GopSegmentMeta>, MambaError> {
+            self.inner.pop_oldest()
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn oldest_meta(&self) -> Option<&GopSegmentMeta> {
+            self.inner.oldest_meta()
+        }
+        fn newest_meta(&self) -> Option<&GopSegmentMeta> {
+            self.inner.newest_meta()
+        }
+        fn total_duration_hns(&self) -> Hns {
+            self.inner.total_duration_hns()
+        }
+        fn ram_bytes(&self) -> usize {
+            self.inner.ram_bytes()
+        }
+        fn disk_bytes(&self) -> u64 {
+            0
+        }
+        fn disk_writes_count(&self) -> u64 {
+            0
+        }
+        fn read_gops_since(&self, min_start_pts: Hns) -> Result<Vec<GopSegment>, MambaError> {
+            self.inner.read_gops_since(min_start_pts)
+        }
+        fn read_all_gops(&self) -> Result<Vec<GopSegment>, MambaError> {
+            self.inner.read_all_gops()
+        }
+        fn clear(&mut self) -> Result<(), MambaError> {
+            self.inner.clear()
+        }
+    }
+
+    #[test]
+    fn clear_reinicia_pts_secuencia_y_contadores() -> Result<(), MambaError> {
+        let mut ring = ReplayRingBuffer::nuevo(ReplayBufferConfig::ram(15))?;
+        for frame in 0..(40 * 30) {
+            ring.push_video(crear_video_pkt(frame, 30, 30, 512))?;
+        }
+        ring.add_bookmark(Some("marca".to_owned()));
+        ring.push_audio(crear_audio_pkt(1, 10)?)?;
+        ring.clear()?;
+        let stats = ring.stats();
+        assert_eq!(stats.gops_stored, 0);
+        assert_eq!(stats.gops_evicted, 0);
+        assert_eq!(stats.ram_bytes, 0);
+        assert_eq!(stats.bookmarks_in_window, 0);
+        assert_eq!(ring.latest_pts(), Hns::ZERO);
+        assert!(ring.snapshot_for_dump(Some(15)).is_err());
+
+        // Tras clear, el primer keyframe vuelve a abrir un GOP limpio desde PTS 0.
+        ring.push_video(crear_video_pkt(0, 30, 30, 256))?;
+        let snap = ring.snapshot_for_dump(Some(15))?;
+        assert_eq!(snap.video[0].pts, Hns::ZERO);
+        assert!(snap.video[0].is_keyframe);
+        Ok(())
+    }
+
+    #[test]
+    fn fallo_de_push_gop_conserva_el_gop_abierto_y_no_descarta_p_frames() -> Result<(), MambaError>
+    {
+        let fallar = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let storage = StorageConFalla {
+            inner: RamRingStorage::nuevo(),
+            fallar: std::sync::Arc::clone(&fallar),
+        };
+        let mut ring =
+            ReplayRingBuffer::con_estrategia(ReplayBufferConfig::ram(15), Box::new(storage));
+        ring.push_video(crear_video_pkt(0, 30, 30, 128))?;
+        ring.push_video(crear_video_pkt(1, 30, 30, 128))?;
+        fallar.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(ring.push_video(crear_video_pkt(30, 30, 30, 128)).is_err());
+        // El P-frame posterior al fallo entra en el GOP restaurado, no se descarta.
+        ring.push_video(crear_video_pkt(31, 30, 30, 128))?;
+        assert_eq!(ring.stats().discarded_packets, 0);
+        fallar.store(false, std::sync::atomic::Ordering::Relaxed);
+        ring.push_video(crear_video_pkt(60, 30, 30, 128))?;
+        let snap = ring.snapshot_for_dump(Some(15))?;
+        assert!(snap.video[0].is_keyframe);
+        assert!(snap.video.iter().any(|v| v.pts.raw() > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn presupuesto_de_bytes_evicta_gops_aunque_sobre_duracion() -> Result<(), MambaError> {
+        let mut cfg = ReplayBufferConfig::ram(15);
+        cfg.max_ram_bytes = 10_000;
+        cfg.validar()?;
+        let mut ring = ReplayRingBuffer::nuevo(cfg)?;
+        for frame in 0..(10 * 30) {
+            ring.push_video(crear_video_pkt(frame, 30, 30, 4096))?;
+        }
+        let stats = ring.stats();
+        assert!(
+            stats.gops_stored <= 2,
+            "gops retenidos: {}",
+            stats.gops_stored
+        );
+        assert!(stats.gops_evicted >= 5);
+        Ok(())
+    }
+
+    #[test]
+    fn dump_stream_recorre_gops_rebasados_sin_snapshot() -> Result<(), MambaError> {
+        let mut ring = ReplayRingBuffer::nuevo(ReplayBufferConfig::ram(15))?;
+        for frame in 0..(35 * 30) {
+            ring.push_video(crear_video_pkt(frame, 30, 30, 512))?;
+            if frame.is_multiple_of(15) {
+                ring.push_audio(crear_audio_pkt(1, frame / 15)?)?;
+            }
+        }
+        let mut gops = 0usize;
+        let mut primer_video_pts: Option<Hns> = None;
+        let origin = ring.dump_stream(Some(15), &mut |gop| {
+            gops += 1;
+            if primer_video_pts.is_none() {
+                primer_video_pts = gop.video.first().map(|v| v.pts);
+            }
+            assert!(!gop.video.is_empty());
+            assert!(gop.video[0].is_keyframe);
+            for a in &gop.audio {
+                assert!(a.pts.raw() >= 0);
+            }
+            Ok(())
+        })?;
+        assert!(gops >= 1);
+        assert_eq!(primer_video_pts, Some(Hns::ZERO));
+        assert!(origin.raw() >= 0);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_ring_omite_mgop_corrupto_y_valida_prefijo() -> Result<(), MambaError> {
+        let dir = std::env::temp_dir().join(format!("mamba_replay_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(validar_session_prefix("../escape").is_err());
+        let cfg_bad = ReplayBufferConfig::disk(15, dir.clone(), "../escape");
+        assert!(cfg_bad.validar().is_err());
+        assert!(ReplayRingBuffer::nuevo(cfg_bad).is_err());
+
+        let cfg = ReplayBufferConfig::disk(15, dir.clone(), "prefijo_ok");
+        let mut ring = ReplayRingBuffer::nuevo(cfg)?;
+        for frame in 0..90 {
+            ring.push_video(crear_video_pkt(frame, 30, 30, 256))?;
+        }
+        let _ = ring.stats();
+        let mut corrupto = None;
+        if let Ok(lectura) = std::fs::read_dir(&dir) {
+            for entry in lectura.flatten() {
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("mgop") {
+                    corrupto = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        let Some(ruta_corrupta) = corrupto else {
+            return Err(MambaError::Replay {
+                detalle: "no se generó ningún .mgop para el test".to_owned(),
+            });
+        };
+        std::fs::write(&ruta_corrupta, b"basura que no es un GOP").map_err(|source| {
+            MambaError::Io {
+                contexto: "corromper .mgop de prueba".to_owned(),
+                source,
+            }
+        })?;
+        // El snapshot sigue funcionando porque el .mgop corrupto se omite con log.
+        let snap = ring.snapshot_for_dump(Some(15))?;
+        assert!(snap.video[0].is_keyframe);
+        drop(ring);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

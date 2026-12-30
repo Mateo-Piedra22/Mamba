@@ -1901,6 +1901,8 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "mamba-audio"
 version = "1.0.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "mamba-common",
  "nnnoiseless",
  "regex",
@@ -1989,6 +1991,8 @@ dependencies = [
 name = "mamba-replay"
 version = "1.0.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "mamba-common",
  "serde",
  "tracing",

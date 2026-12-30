@@ -138,31 +138,55 @@ impl MfHardwareEncoder {
             }
         })?;
 
+        let mut cfg_efectivo = cfg;
         let mut ultimo_error = String::new();
-        for (info, activate) in candidatos {
-            match inicializar_mft(&activate, &manager, &cfg, info.clone()) {
-                Ok(mut enc_state) => {
-                    enc_state.com = Some(com);
-                    enc_state.mf = Some(mf);
-                    return enc_state.finalizar(manager);
-                }
-                Err(err) => {
-                    warn!(
-                        encoder = %info.name,
-                        error = %err,
-                        "Candidato HW MFT rechazó la configuración; probando siguiente"
-                    );
-                    ultimo_error = err.to_string();
+        loop {
+            for (info, activate) in &candidatos {
+                match inicializar_mft(activate, &manager, &cfg_efectivo, info.clone()) {
+                    Ok(mut enc_state) => {
+                        enc_state.com = Some(com);
+                        enc_state.mf = Some(mf);
+                        return enc_state.finalizar(manager);
+                    }
+                    Err(err) => {
+                        warn!(
+                            encoder = %info.name,
+                            error = %err,
+                            "Candidato HW MFT rechazó la configuración; probando siguiente"
+                        );
+                        ultimo_error = err.to_string();
+                    }
                 }
             }
+            // Si la fuente HDR/P010 fue rechazada por todos los MFT, degradamos explícitamente a
+            // NV12 8-bit para no perder la grabación (se registra el formato efectivo en el encoder).
+            if cfg_efectivo.input_format == VideoPixelFormat::P010 {
+                cfg_efectivo.input_format = VideoPixelFormat::Nv12;
+                warn!(
+                    codec = ?cfg_efectivo.codec,
+                    "Ningún MFT aceptó entrada P010; reintentando la negociación en NV12 8-bit"
+                );
+                continue;
+            }
+            break;
         }
 
         Err(MambaError::Encoder {
             detalle: format!(
                 "ningún codificador hardware aceptó {:?} {}x{}@{} FPS: {}",
-                cfg.codec, cfg.width, cfg.height, cfg.fps, ultimo_error
+                cfg_efectivo.codec,
+                cfg_efectivo.width,
+                cfg_efectivo.height,
+                cfg_efectivo.fps,
+                ultimo_error
             ),
         })
+    }
+
+    /// Formato de superficie de entrada realmente negociado con el MFT (`P010` o `NV12`).
+    #[must_use]
+    pub const fn formato_entrada_efectivo(&self) -> VideoPixelFormat {
+        self.cfg.input_format
     }
 
     /// Configura los timeouts de espera de eventos y de drenado (útil en pruebas).
@@ -287,7 +311,8 @@ impl MfHardwareEncoder {
 
     fn liberar_lease_consumido(&mut self) {
         drop(self.leases_pendientes.pop_front());
-        let _ = self.metadatos_pendientes.pop_front();
+        // Descarte explícito de la entrada de metadatos correlacionada con el lienzo consumido.
+        let _metadatos_descartados = self.metadatos_pendientes.pop_front();
     }
 
     fn procesar_un_output(&mut self) -> Result<ResultadoOutput, MambaError> {
@@ -613,7 +638,7 @@ impl VideoEncoder for MfHardwareEncoder {
 
         if let Err(err) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
             drop(self.leases_pendientes.pop_back());
-            let _ = self.metadatos_pendientes.pop_back();
+            let _metadatos_descartados = self.metadatos_pendientes.pop_back();
             return Err(MambaError::Encoder {
                 detalle: format!("IMFTransform::ProcessInput hardware falló: {err}"),
             });

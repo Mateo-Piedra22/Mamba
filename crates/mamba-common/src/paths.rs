@@ -200,24 +200,46 @@ impl MambaPaths {
 }
 
 /// Verifica que una ruta de almacenamiento activo (DB o caché Replay) no resida dentro de OneDrive.
+///
+/// Realiza canonicalización de mejor esfuerzo (resolviendo symlinks/junctions y ancestros
+/// existentes aunque el destino todavía no exista) y complementa con las raíces de OneDrive del
+/// entorno cuando no se inyectan explícitamente.
 pub fn validar_fuera_de_onedrive(
     ruta: &Path,
     onedrive_roots: &[PathBuf],
 ) -> Result<(), MambaError> {
-    let normalizada = normalizar_para_comparacion(ruta);
+    let mut roots: Vec<PathBuf> = onedrive_roots.to_vec();
+    if roots.is_empty() {
+        for key in ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                roots.push(PathBuf::from(val));
+            }
+        }
+    }
 
-    for root in onedrive_roots {
-        let root_norm = normalizar_para_comparacion(root);
-        if !root_norm.is_empty()
-            && (normalizada == root_norm || normalizada.starts_with(&format!("{root_norm}/")))
-        {
+    let canonica = canonicalizar_mejor_esfuerzo(ruta);
+    let normalizada = normalizar_para_comparacion(&canonica);
+    let normalizada_literal = normalizar_para_comparacion(ruta);
+
+    for root in &roots {
+        let root_canonica = canonicalizar_mejor_esfuerzo(root);
+        let root_norm = normalizar_para_comparacion(&root_canonica);
+        let root_literal = normalizar_para_comparacion(root);
+        if !root_norm.is_empty() && pertenece_a(&normalizada, &root_norm) {
+            return Err(MambaError::RutaEnOneDrive {
+                ruta: ruta.to_path_buf(),
+            });
+        }
+        if !root_literal.is_empty() && pertenece_a(&normalizada_literal, &root_literal) {
             return Err(MambaError::RutaEnOneDrive {
                 ruta: ruta.to_path_buf(),
             });
         }
     }
 
-    for comp in ruta.components() {
+    for comp in canonica.components().chain(ruta.components()) {
         if let Component::Normal(seg) = comp {
             let texto = seg.to_string_lossy().to_ascii_lowercase();
             if texto == "onedrive" || texto.starts_with("onedrive - ") {
@@ -229,6 +251,46 @@ pub fn validar_fuera_de_onedrive(
     }
 
     Ok(())
+}
+
+fn pertenece_a(ruta_norm: &str, root_norm: &str) -> bool {
+    ruta_norm == root_norm || ruta_norm.starts_with(&format!("{root_norm}/"))
+}
+
+fn canonicalizar_mejor_esfuerzo(ruta: &Path) -> PathBuf {
+    if let Ok(canonica) = std::fs::canonicalize(ruta) {
+        return limpiar_verbatim(&canonica);
+    }
+    let mut existente = ruta.to_path_buf();
+    let mut sufijo = Vec::new();
+    while !existente.exists() {
+        let Some(nombre) = existente.file_name().map(std::ffi::OsString::from) else {
+            break;
+        };
+        sufijo.push(nombre);
+        if !existente.pop() {
+            break;
+        }
+    }
+    if let Ok(canonica) = std::fs::canonicalize(&existente) {
+        let mut resultado = limpiar_verbatim(&canonica);
+        for parte in sufijo.into_iter().rev() {
+            resultado.push(parte);
+        }
+        return resultado;
+    }
+    ruta.to_path_buf()
+}
+
+fn limpiar_verbatim(ruta: &Path) -> PathBuf {
+    let texto = ruta.to_string_lossy();
+    if let Some(resto) = texto.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{resto}"))
+    } else if let Some(resto) = texto.strip_prefix(r"\\?\") {
+        PathBuf::from(resto)
+    } else {
+        ruta.to_path_buf()
+    }
 }
 
 fn normalizar_para_comparacion(ruta: &Path) -> String {
@@ -303,5 +365,29 @@ mod tests {
             &[],
         );
         assert!(matches!(res, Err(MambaError::RutaEnOneDrive { .. })));
+    }
+
+    #[test]
+    fn rechaza_subcarpeta_real_y_no_existente_de_raiz_onedrive() -> Result<(), MambaError> {
+        let base =
+            std::env::temp_dir().join(format!("mamba_onedrive_canon_test_{}", std::process::id()));
+        let root = base.join("SyncCloud");
+        let dentro = root.join("Mamba");
+        std::fs::create_dir_all(&dentro).map_err(|source| MambaError::Io {
+            contexto: "crear carpeta OneDrive simulada".to_owned(),
+            source,
+        })?;
+        assert!(validar_fuera_de_onedrive(&dentro, std::slice::from_ref(&root)).is_err());
+        let inexistente = root.join("nueva").join("Mamba");
+        assert!(validar_fuera_de_onedrive(&inexistente, std::slice::from_ref(&root)).is_err());
+
+        let fuera = base.join("Local").join("Mamba");
+        std::fs::create_dir_all(&fuera).map_err(|source| MambaError::Io {
+            contexto: "crear carpeta local simulada".to_owned(),
+            source,
+        })?;
+        assert!(validar_fuera_de_onedrive(&fuera, std::slice::from_ref(&root)).is_ok());
+        let _resultado_limpieza = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }

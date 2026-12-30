@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
 mamba-common.workspace = true
 serde.workspace = true
 tracing.workspace = true

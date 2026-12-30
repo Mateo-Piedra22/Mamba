@@ -18,7 +18,7 @@ use mamba_common::constants::HNS_PER_SECOND;
 use mamba_common::error::MambaError;
 use mamba_common::media::{ChapterBookmark, EncodedVideoPacket};
 use mamba_common::types::{Hns, Milliseconds, TrackIndex};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use crate::boxes::{
     FragmentSample, TrackFragmentData, VIDEO_TIMESCALE, VIDEO_TRACK_ID,
@@ -31,6 +31,8 @@ use crate::nal::{CodecInitData, ParameterSetCollector, normalizar_paquete};
 const MAX_AUDIO_PENDIENTE_POR_PISTA: usize = 2048;
 /// Cota dura de cuadros de video pendientes dentro de un mismo GOP.
 const MAX_VIDEO_PENDIENTE: usize = 10_000;
+/// Cota dura de bytes de payload pendientes en un fragmento antes de exigir un keyframe/flush.
+const MAX_FRAGMENT_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 /// Escritor de archivo que sincroniza a disco (`sync_data`) en cada `flush`.
 struct EscritorDurable(BufWriter<File>);
@@ -165,6 +167,7 @@ pub struct Fmp4Muxer<W: Write> {
     fragment_duration_ticks: u64,
     next_sequence_number: u32,
     pending_samples: Vec<FragmentSample>,
+    pending_payload_bytes: usize,
     audio_tracks: Vec<PendingAudioTrack>,
     chapters: Vec<ChapterBookmark>,
     stats: MuxStats,
@@ -221,6 +224,7 @@ impl<W: Write> Fmp4Muxer<W> {
             fragment_duration_ticks: 0,
             next_sequence_number: 1,
             pending_samples: Vec::with_capacity(128),
+            pending_payload_bytes: 0,
             audio_tracks,
             chapters: Vec::new(),
             stats: MuxStats::default(),
@@ -286,6 +290,18 @@ impl<W: Write> Fmp4Muxer<W> {
                     .to_owned(),
             });
         }
+        let payload_len = normalizado.payload.len();
+        if self.pending_payload_bytes.saturating_add(payload_len) > MAX_FRAGMENT_PAYLOAD_BYTES {
+            if normalizado.is_keyframe && !self.pending_samples.is_empty() {
+                // Un keyframe puede cerrar el fragmento actual e iniciar uno nuevo dentro de cota.
+                self.volcar_fragmento_pendiente()?;
+            } else {
+                return Err(MambaError::Muxer {
+                    detalle: "el fragmento fMP4 excede la cota de 512 MiB sin llegar a un keyframe"
+                        .to_owned(),
+                });
+            }
+        }
 
         // Un fragmento crash-safe solo puede cerrarse en un keyframe: nunca a mitad de GOP.
         if !self.pending_samples.is_empty() && normalizado.is_keyframe {
@@ -301,6 +317,7 @@ impl<W: Write> Fmp4Muxer<W> {
         self.fragment_duration_ticks = self
             .fragment_duration_ticks
             .saturating_add(u64::from(duration_ticks));
+        self.pending_payload_bytes = self.pending_payload_bytes.saturating_add(payload_len);
 
         self.pending_samples.push(FragmentSample {
             duration_ticks,
@@ -340,6 +357,7 @@ impl<W: Write> Fmp4Muxer<W> {
             })?;
         let max_frag_ticks = hns_a_ticks(self.cfg.max_fragment_duration).max(1);
         if self.pending_samples.is_empty()
+            && self.init_data.is_some()
             && self
                 .audio_tracks
                 .iter()
@@ -397,6 +415,14 @@ impl<W: Write> Fmp4Muxer<W> {
                 raw_pts_ticks
             };
 
+        if self.pending_payload_bytes.saturating_add(packet.data.len()) > MAX_FRAGMENT_PAYLOAD_BYTES
+        {
+            return Err(MambaError::Muxer {
+                detalle:
+                    "el fragmento fMP4 excede la cota de 512 MiB en paquetes de audio pendientes"
+                        .to_owned(),
+            });
+        }
         if track_state.pending_samples.is_empty() {
             track_state.fragment_base_ticks = pts_ticks;
         }
@@ -404,6 +430,7 @@ impl<W: Write> Fmp4Muxer<W> {
         track_state.pending_duration_ticks = track_state
             .pending_duration_ticks
             .saturating_add(u64::from(dur_ticks));
+        self.pending_payload_bytes = self.pending_payload_bytes.saturating_add(packet.data.len());
         track_state.pending_samples.push(FragmentSample {
             duration_ticks: dur_ticks,
             cts_offset_ticks: 0,
@@ -416,6 +443,17 @@ impl<W: Write> Fmp4Muxer<W> {
 
     /// Fuerza el volcado inmediato de las muestras pendientes (video y audio) y sincroniza el destino.
     pub fn finalizar(mut self) -> Result<(W, MuxStats), MambaError> {
+        if self.stats.frames_written == 0
+            && self.pending_samples.is_empty()
+            && self
+                .audio_tracks
+                .iter()
+                .any(|t| t.samples_written > 0 || !t.pending_samples.is_empty())
+        {
+            return Err(MambaError::Muxer {
+                detalle: "el muxer fMP4 requiere al menos un cuadro de video; no se admite finalizar un archivo solo de audio".to_owned(),
+            });
+        }
         if self.tiene_muestras_pendientes() {
             self.volcar_fragmento_pendiente()?;
         }
@@ -562,6 +600,7 @@ impl<W: Write> Fmp4Muxer<W> {
 
         self.next_sequence_number = self.next_sequence_number.saturating_add(1);
         self.pending_samples.clear();
+        self.pending_payload_bytes = 0;
         self.fragment_duration_ticks = 0;
         Ok(())
     }
@@ -597,16 +636,23 @@ impl AsyncFmp4Muxer {
                 source,
             })?;
         }
-        let mut parte_os = OsString::from(path.as_os_str());
-        parte_os.push(".mamba.part");
-        let parte = PathBuf::from(parte_os);
+        // Si la ruta ya termina en `.mamba.part` (pipeline que ya construyó el temporal), no
+        // volvemos a anexar el sufijo: se escribe directamente ahí y la publicación final la hace
+        // el llamador. Así el nombre en disco coincide con el que espera la recuperación.
+        let (parte, final_path) = if path.as_os_str().to_string_lossy().ends_with(".mamba.part") {
+            (path.to_path_buf(), path.to_path_buf())
+        } else {
+            let mut parte_os = OsString::from(path.as_os_str());
+            parte_os.push(".mamba.part");
+            (PathBuf::from(parte_os), path.to_path_buf())
+        };
         let file = File::create(&parte).map_err(|source| MambaError::Io {
             contexto: format!("crear archivo temporal fMP4 {}", parte.display()),
             source,
         })?;
         let writer = EscritorDurable(BufWriter::with_capacity(256 * 1024, file));
         let mut muxer = Self::con_writer(writer, cfg)?;
-        muxer.rutas = Some((parte, path.to_path_buf()));
+        muxer.rutas = Some((parte, final_path));
         Ok(muxer)
     }
 
@@ -715,8 +761,10 @@ impl AsyncFmp4Muxer {
 
     /// Finaliza el archivo, espera el vaciado completo del hilo de disco y devuelve las métricas.
     pub fn finalizar(mut self) -> Result<MuxStats, MambaError> {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(IoCommand::Finish);
+        if let Some(tx) = self.tx.take()
+            && let Err(err) = tx.send(IoCommand::Finish)
+        {
+            warn!(error = %err, "No se pudo enviar la orden de cierre al hilo I/O fMP4");
         }
         let handle = self.worker.take().ok_or_else(|| MambaError::Muxer {
             detalle: "el hilo del muxer ya fue unido".to_owned(),
@@ -724,7 +772,9 @@ impl AsyncFmp4Muxer {
         let stats = handle.join().map_err(|_| MambaError::Muxer {
             detalle: "fallo inesperado al esperar la finalizacion del hilo I/O fMP4".to_owned(),
         })??;
-        if let Some((parte, final_path)) = self.rutas.take() {
+        if let Some((parte, final_path)) = self.rutas.take()
+            && parte != final_path
+        {
             std::fs::rename(&parte, &final_path).map_err(|source| MambaError::Io {
                 contexto: format!(
                     "renombrar {} a {} tras sincronizar",
@@ -768,11 +818,15 @@ impl AsyncAudioPacketSender {
 
 impl Drop for AsyncFmp4Muxer {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(IoCommand::Finish);
+        if let Some(tx) = self.tx.take()
+            && let Err(err) = tx.send(IoCommand::Finish)
+        {
+            warn!(error = %err, "No se pudo pedir cierre ordenado del muxer fMP4 en Drop");
         }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.worker.take()
+            && let Err(panic) = handle.join()
+        {
+            warn!(error = ?panic, "El hilo I/O fMP4 terminó con pánico al soltar el muxer");
         }
     }
 }
@@ -926,7 +980,8 @@ mod tests {
         assert!(audio_tracks[0].enabled);
         assert_eq!(&audio_tracks[0].codec_fourcc, b"mp4a");
         assert_eq!(&audio_tracks[5].codec_fourcc, b"Opus");
-        assert!(!audio_tracks[1].enabled);
+        // Los stems 2..6 están habilitados y con alternate_group 0 para ser seleccionables.
+        assert!(audio_tracks[1].enabled);
         assert!(insp.timestamps_monotonicos());
         // Cada fragmento debe tener 1 traf de video + 6 trafs de audio = 7 trafs
         assert_eq!(insp.complete_fragments.len(), 2);
@@ -1040,6 +1095,58 @@ mod tests {
         assert!(insp.timestamps_monotonicos());
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn muxer_asincrono_respeta_ruta_part_existente_sin_duplicar_sufijo() -> Result<(), MambaError> {
+        let dir =
+            std::env::temp_dir().join(format!("mamba_mux_doble_part_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parte = dir.join("clip.mp4.mamba.part");
+        let doble = dir.join("clip.mp4.mamba.part.mamba.part");
+        let cfg = Fmp4MuxerConfig::estandar(1280, 720, 60, VideoCodec::H264);
+        let muxer = AsyncFmp4Muxer::crear_archivo(&parte, cfg)?;
+        for pkt in generar_paquetes_h264(120, 60, 2) {
+            muxer.enviar_bloqueante(pkt)?;
+        }
+        let _stats = muxer.finalizar()?;
+        assert!(
+            parte.exists(),
+            "el .mamba.part debe quedar en la ruta indicada"
+        );
+        assert!(!doble.exists(), "no debe anexarse un segundo .mamba.part");
+        let bytes = std::fs::read(&parte).map_err(|source| MambaError::Io {
+            contexto: "leer .mamba.part sin sufijo duplicado".to_owned(),
+            source,
+        })?;
+        let insp = inspeccionar_fmp4(&bytes)?;
+        assert!(insp.has_ftyp && insp.has_moov);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rechaza_finalizar_fmp4_solo_con_audio() -> Result<(), MambaError> {
+        let pistas = vec![AudioTrackConfig::estandar(
+            TrackIndex::new(1)?,
+            "Master Mix",
+            AudioCodec::AacLc,
+            BitrateKbps(128),
+        )];
+        let cfg =
+            Fmp4MuxerConfig::estandar(1280, 720, 60, VideoCodec::H264).con_pistas_audio(pistas)?;
+        let mut muxer = Fmp4Muxer::nuevo(Cursor::new(Vec::new()), cfg)?;
+        muxer.escribir_paquete_audio(&EncodedAudioPacket {
+            track: TrackIndex::new(1)?,
+            pts: Hns::ZERO,
+            duration: Hns(213_333),
+            codec: AudioCodec::AacLc,
+            data: vec![0xAA, 0xBB, 0xCC],
+            codec_private_data: None,
+        })?;
+        let res = muxer.finalizar();
+        assert!(matches!(res, Err(MambaError::Muxer { .. })));
         Ok(())
     }
 }

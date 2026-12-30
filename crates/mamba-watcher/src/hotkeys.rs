@@ -5,8 +5,12 @@
 //! - Botones laterales de mouse (`Mouse4`/`Mouse5`/`MouseMiddle`) y Push-to-Talk (KeyDown/KeyUp)
 //!   vía Windows Raw Input (`RIDEV_INPUTSINK`) en la ventana de mensajes oculta del daemon.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use mamba_common::config::HotkeysConfig;
 use mamba_common::error::MambaError;
+use tracing::warn;
 
 /// Acciones disparables por hotkeys globales o Raw Input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,6 +98,8 @@ pub struct HotkeyBindings {
     pub actions: Vec<HotkeyBindingEntry>,
     /// Disparador opcional de Push-to-Talk (siempre procesado vía Raw Input para KeyDown + KeyUp).
     pub push_to_talk: Option<HotkeyTrigger>,
+    /// Estado interno del PTT para ignorar auto-repeticiones del teclado y exigir un KeyUp real.
+    ptt_pressed: Arc<AtomicBool>,
 }
 
 impl HotkeyBindings {
@@ -150,7 +156,23 @@ impl HotkeyBindings {
         Ok(Self {
             actions,
             push_to_talk,
+            ptt_pressed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Indica si hace falta registrar Raw Input de mouse (hotkeys de mouse o PTT de mouse).
+    #[must_use]
+    pub fn requiere_raw_mouse(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|e| matches!(e.trigger, HotkeyTrigger::Mouse(_)))
+            || matches!(self.push_to_talk, Some(HotkeyTrigger::Mouse(_)))
+    }
+
+    /// Indica si hace falta registrar Raw Input de teclado (sólo cuando hay PTT de teclado).
+    #[must_use]
+    pub fn requiere_raw_teclado(&self) -> bool {
+        matches!(self.push_to_talk, Some(HotkeyTrigger::Keyboard { .. }))
     }
 
     /// Busca la acción asociada a un `register_id` recibido en `WM_HOTKEY`.
@@ -182,12 +204,42 @@ impl HotkeyBindings {
         None
     }
 
-    /// Evalúa una tecla de Raw Input para Push-to-Talk (detecta bajada y subida sin bloquear la tecla).
+    /// Evalúa una tecla de Raw Input para Push-to-Talk (sin comprobar modificadores).
+    ///
+    /// Implementa una máquina de estados KeyDown/KeyUp: ignora auto-repeticiones repetidas del
+    /// sistema y requiere un KeyUp real antes de volver a disparar.
     #[must_use]
     pub fn evaluar_tecla_ptt_raw(&self, vk: u32, pressed: bool) -> Option<HotkeyAction> {
+        self.evaluar_tecla_ptt_raw_con_modificadores(vk, pressed, true)
+    }
+
+    /// Evalúa una tecla de Raw Input para PTT verificando que los modificadores activos coincidan
+    /// exactamente con los configurados y aplicando la máquina de estados KeyDown/KeyUp.
+    #[must_use]
+    pub fn evaluar_tecla_ptt_raw_con_modificadores(
+        &self,
+        vk: u32,
+        pressed: bool,
+        modificadores_ok: bool,
+    ) -> Option<HotkeyAction> {
         match self.push_to_talk {
             Some(HotkeyTrigger::Keyboard { vk: target_vk, .. }) if target_vk == vk => {
-                Some(HotkeyAction::PushToTalk { pressed })
+                if pressed {
+                    if !modificadores_ok {
+                        return None;
+                    }
+                    if self.ptt_pressed.swap(true, Ordering::AcqRel) {
+                        // Auto-repetición del teclado mientras la tecla sigue presionada.
+                        return None;
+                    }
+                    Some(HotkeyAction::PushToTalk { pressed: true })
+                } else {
+                    let estaba_presionada = self.ptt_pressed.swap(false, Ordering::AcqRel);
+                    if !estaba_presionada {
+                        return None;
+                    }
+                    Some(HotkeyAction::PushToTalk { pressed: false })
+                }
             }
             _ => None,
         }
@@ -248,6 +300,30 @@ pub fn parse_hotkey_binding(raw: &str) -> Result<HotkeyTrigger, MambaError> {
         campo: "hotkey".to_owned(),
         detalle: format!("tecla desconocida '{token}' en el atajo '{trimmed}'"),
     })?;
+
+    // Combinaciones reservadas por Windows que cierran el juego o el escritorio: se rechazan
+    // con error de validación para no dejar al usuario sin ventana o sin foco del juego.
+    let reservada = matches!(
+        (modifiers.alt, modifiers.ctrl, modifiers.win, vk),
+        (true, _, _, 0x73)      // Alt+F4
+            | (true, _, _, 0x09) // Alt+Tab
+            | (_, _, true, 0x4C) // Win+L
+            | (true, true, _, 0x2E) // Ctrl+Alt+Del
+    );
+    if reservada {
+        return Err(MambaError::Validacion {
+            campo: "hotkey".to_owned(),
+            detalle: format!(
+                "la combinación '{trimmed}' está reservada por Windows y puede cerrar el juego o bloquear el escritorio"
+            ),
+        });
+    }
+    if modifiers.is_empty() {
+        warn!(
+            atajo = %trimmed,
+            "Atajo global sin modificadores: puede interferir con teclas usadas por el juego"
+        );
+    }
 
     Ok(HotkeyTrigger::Keyboard { modifiers, vk })
 }
@@ -335,6 +411,48 @@ mod tests {
         assert_eq!(
             b2.evaluar_tecla_ptt_raw(u32::from(b'N'), true),
             Some(HotkeyAction::PushToTalk { pressed: true })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rechaza_combos_reservadas_y_ptt_ignora_repeticiones_hasta_keyup() -> Result<(), MambaError> {
+        assert!(parse_hotkey_binding("Alt+F4").is_err());
+        assert!(parse_hotkey_binding("Alt+Tab").is_err());
+        assert!(parse_hotkey_binding("Win+L").is_err());
+        assert!(parse_hotkey_binding("Ctrl+Alt+Del").is_err());
+
+        let cfg = HotkeysConfig {
+            push_to_talk: Some("Ctrl+N".to_owned()),
+            ..HotkeysConfig::default()
+        };
+        let bindings = HotkeyBindings::desde_config(&cfg)?;
+        let vk = u32::from(b'N');
+        assert_eq!(
+            bindings.evaluar_tecla_ptt_raw_con_modificadores(vk, true, false),
+            None
+        );
+        assert_eq!(
+            bindings.evaluar_tecla_ptt_raw_con_modificadores(vk, true, true),
+            Some(HotkeyAction::PushToTalk { pressed: true })
+        );
+        // Auto-repetición de keydown mientras sigue presionada se ignora.
+        assert_eq!(
+            bindings.evaluar_tecla_ptt_raw_con_modificadores(vk, true, true),
+            None
+        );
+        assert_eq!(
+            bindings.evaluar_tecla_ptt_raw_con_modificadores(vk, false, false),
+            Some(HotkeyAction::PushToTalk { pressed: false })
+        );
+        assert_eq!(
+            bindings.evaluar_tecla_ptt_raw_con_modificadores(vk, false, false),
+            None
+        );
+        // Nuevo press sin modificadores correctos no dispara PTT.
+        assert_eq!(
+            bindings.evaluar_tecla_ptt_raw_con_modificadores(vk, true, false),
+            None
         );
         Ok(())
     }

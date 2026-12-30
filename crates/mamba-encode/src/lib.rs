@@ -6,7 +6,7 @@
 //! - Todo código `unsafe` Win32/COM/Media Foundation vive exclusivamente bajo [`sys`] con
 //!   comentarios `// SAFETY:` y guardas RAII (`ComGuard`, `MfGuard`, `MfBufferLockGuard`).
 //! - Ingesta directa de `ID3D11Texture2D` (NV12/P010 en VRAM) vía `IMFDXGIDeviceManager` +
-//!   Media Foundation Async MFT para NVIDIA NVENC, AMD AMF e Intel QSV.
+//!   Media Foundation Async MFT provisto por el driver (NVIDIA/AMD/Intel); sin SDKs directos.
 
 #![warn(missing_docs)]
 
@@ -58,7 +58,8 @@ pub trait VideoEncoder {
 
 /// Puerto hexagonal para detectar los codificadores hardware disponibles en el sistema.
 pub trait EncoderDetector {
-    /// Lista todos los codificadores hardware disponibles (NVENC / AMF / QSV) por codec.
+    /// Lista todos los codificadores hardware disponibles expuestos por Media Foundation
+    /// (NVENC/AMF/QSV como MFTs del driver) por codec.
     fn detectar_encoders_hardware(&self) -> Result<Vec<EncoderInfo>, MambaError>;
 }
 

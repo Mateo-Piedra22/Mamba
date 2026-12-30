@@ -5,6 +5,7 @@
 //! - El juego detectado se cierra (para restaurar el perfil base).
 //! - El usuario hace Alt-Tab fuera/dentro del juego (protección de privacidad).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
@@ -13,6 +14,7 @@ use std::time::Duration;
 
 use mamba_common::error::MambaError;
 use mamba_common::ipc::GameDetectedEvent;
+use mamba_common::types::Pid;
 use tracing::{debug, info, warn};
 
 use crate::profiles::{
@@ -92,6 +94,7 @@ pub struct GameWatcherEvaluator {
     last_game_title: Option<String>,
     last_profile_name: Option<String>,
     last_fivem_nui_count: usize,
+    last_game_pids: Vec<Pid>,
     last_privacy_paused: bool,
 }
 
@@ -110,6 +113,7 @@ impl GameWatcherEvaluator {
             last_game_title: None,
             last_profile_name: None,
             last_fivem_nui_count: 0,
+            last_game_pids: Vec::new(),
             last_privacy_paused: false,
         })
     }
@@ -117,6 +121,11 @@ impl GameWatcherEvaluator {
     /// Reemplaza las reglas de perfiles activas sin recrear el evaluador.
     pub fn actualizar_reglas(&mut self, rules: Vec<GameProfileRule>) -> Result<(), MambaError> {
         self.matcher.actualizar_perfiles(rules)
+    }
+
+    /// Restablece el estado de privacidad tras una caída del watcher (fail-open seguro).
+    pub fn restablecer_privacidad(&mut self) {
+        self.last_privacy_paused = false;
     }
 
     /// Ejecuta un ciclo de evaluación y devuelve únicamente los eventos que representan cambios.
@@ -132,6 +141,7 @@ impl GameWatcherEvaluator {
         let new_game_exe = outcome.active_game_exe.clone();
         let new_profile_name = outcome.matched_profile.as_ref().map(|p| p.name.clone());
         let new_nui_count = outcome.fivem_pids.nui_pids.len();
+        let new_game_pids = outcome.game_pids.clone();
 
         // 1. Transición de entrada / cambio / salida de juego
         match (&self.last_game_exe, &new_game_exe) {
@@ -148,13 +158,15 @@ impl GameWatcherEvaluator {
                 }
                 self.last_profile_name = None;
                 self.last_fivem_nui_count = 0;
+                self.last_game_pids.clear();
             }
             (_, Some(cur_exe)) => {
                 let changed_game = self.last_game_exe.as_deref() != Some(cur_exe.as_str());
                 let changed_profile = self.last_profile_name != new_profile_name;
                 let changed_nui = self.last_fivem_nui_count != new_nui_count;
+                let changed_pids = self.last_game_pids != new_game_pids;
 
-                if changed_game || changed_profile || changed_nui {
+                if changed_game || changed_profile || changed_nui || changed_pids {
                     let title = outcome
                         .active_game_title
                         .clone()
@@ -168,16 +180,21 @@ impl GameWatcherEvaluator {
                     }));
                     self.last_game_title = Some(title);
                     self.last_fivem_nui_count = new_nui_count;
+                    self.last_game_pids = new_game_pids;
                 }
 
+                // El nombre de perfil visto se actualiza SIEMPRE para no reemitir eventos en
+                // cada ciclo cuando `auto_switch_profiles` está desactivado (BUG-A7-019).
                 if self.auto_switch_profiles && changed_profile {
                     events.push(WatcherEvent::ProfileSwitched {
                         profile: outcome.matched_profile.clone(),
                     });
-                    self.last_profile_name = new_profile_name;
                 }
+                self.last_profile_name = new_profile_name;
             }
-            (None, None) => {}
+            (None, None) => {
+                self.last_game_pids.clear();
+            }
         }
 
         // 2. Transición de privacidad Alt-Tab
@@ -222,13 +239,20 @@ impl GameWatcherService {
 
         let stop_worker = Arc::clone(&stop_flag);
         let privacy_worker = Arc::clone(&privacy_paused);
-        let poll = Duration::from_millis(u64::from(config.poll_interval_ms.clamp(100, 5_000)));
+        let poll_base_ms = u64::from(config.poll_interval_ms.clamp(100, 5_000));
 
         let worker = thread::Builder::new()
             .name("mamba-game-watcher".to_owned())
             .spawn(move || {
-                info!(poll_ms = poll.as_millis(), "Game Watcher iniciado");
+                info!(poll_ms = poll_base_ms, "Game Watcher iniciado");
+                let mut pendientes: VecDeque<WatcherEvent> = VecDeque::new();
+                let mut errores_consecutivos: u32 = 0;
+                let mut ultimo_activo = false;
+
                 while !stop_worker.load(Ordering::Acquire) {
+                    if !drenar_pendientes(&tx, &mut pendientes) {
+                        break;
+                    }
                     while let Ok(reglas) = rx_reglas.try_recv() {
                         match evaluator.actualizar_reglas(reglas) {
                             Ok(()) => info!("Reglas de perfiles del Game Watcher recargadas en caliente"),
@@ -237,29 +261,48 @@ impl GameWatcherService {
                     }
                     match evaluator.evaluar_ciclo(inspector.as_ref()) {
                         Ok((outcome, events)) => {
+                            errores_consecutivos = 0;
                             privacy_worker.store(outcome.privacy_paused, Ordering::Release);
+                            ultimo_activo = outcome.active_game_exe.is_some();
                             for ev in events {
-                                match tx.try_send(ev) {
-                                    Ok(()) => {}
-                                    Err(TrySendError::Full(_)) => {
-                                        warn!(
-                                            "Canal acotado de Game Watcher lleno; evento descartado"
-                                        );
-                                    }
-                                    Err(TrySendError::Disconnected(_)) => {
-                                        debug!(
-                                            "Receptor de Game Watcher desconectado; deteniendo hilo"
-                                        );
-                                        return;
-                                    }
+                                pendientes.push_back(ev);
+                                if pendientes.len() > 256
+                                    && let Some(_descartado) = pendientes.pop_front()
+                                {
+                                    warn!(
+                                        "Cola de eventos del Game Watcher excedió el tope; se descartó el evento más antiguo"
+                                    );
                                 }
+                            }
+                            if !drenar_pendientes(&tx, &mut pendientes) {
+                                break;
                             }
                         }
                         Err(err) => {
-                            warn!(error = %err, "Error en ciclo de sondeo de Game Watcher");
+                            errores_consecutivos = errores_consecutivos.saturating_add(1);
+                            warn!(
+                                error = %err,
+                                errores = errores_consecutivos,
+                                "Error en ciclo de sondeo de Game Watcher"
+                            );
+                            if errores_consecutivos >= 5 {
+                                // Fail-open seguro (PRB-A7-021): si el inspector falla de forma
+                                // persistente, no dejamos la captura congelada indefinidamente.
+                                privacy_worker.store(false, Ordering::Release);
+                                evaluator.restablecer_privacidad();
+                                warn!(
+                                    "Game Watcher falló 5 ciclos consecutivos; pausa de privacidad restablecida"
+                                );
+                            }
                         }
                     }
 
+                    // Polling adaptativo (PRB-A7-019): 150 ms con juego activo, intervalo base en reposo.
+                    let poll = if ultimo_activo {
+                        Duration::from_millis(poll_base_ms.clamp(100, 150))
+                    } else {
+                        Duration::from_millis(poll_base_ms)
+                    };
                     // Espera cooperativa en pasos cortos para responder rápido a `detener()`
                     let mut restante = poll;
                     while !restante.is_zero() && !stop_worker.load(Ordering::Acquire) {
@@ -268,6 +311,7 @@ impl GameWatcherService {
                         restante = restante.saturating_sub(paso);
                     }
                 }
+                privacy_worker.store(false, Ordering::Release);
                 info!("Game Watcher detenido limpiamente");
             })
             .map_err(|source| MambaError::Io {
@@ -304,11 +348,47 @@ impl GameWatcherService {
         self.privacy_paused.load(Ordering::Acquire)
     }
 
-    /// Detiene el hilo del watcher de forma determinista.
+    /// Detiene el hilo del watcher de forma determinista y restablece la pausa de privacidad.
     pub fn detener(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        self.privacy_paused.store(false, Ordering::Release);
+        if let Some(handle) = self.worker.take()
+            && let Err(panic) = handle.join()
+        {
+            warn!(
+                error = ?panic,
+                "El hilo del Game Watcher terminó con pánico"
+            );
+        }
+        self.privacy_paused.store(false, Ordering::Release);
+    }
+}
+
+/// Vacía la cola local de eventos pendientes hacia el canal acotado. Devuelve `false` si el
+/// receptor se desconectó (el hilo debe detenerse).
+fn drenar_pendientes(
+    tx: &SyncSender<WatcherEvent>,
+    pendientes: &mut VecDeque<WatcherEvent>,
+) -> bool {
+    loop {
+        let Some(ev) = pendientes.front().cloned() else {
+            return true;
+        };
+        match tx.try_send(ev) {
+            Ok(()) => {
+                pendientes.pop_front();
+            }
+            Err(TrySendError::Full(_)) => {
+                debug!(
+                    pendientes = pendientes.len(),
+                    "Canal acotado de Game Watcher lleno; eventos quedan en cola para reintento"
+                );
+                return true;
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                debug!("Receptor de Game Watcher desconectado; deteniendo hilo");
+                return false;
+            }
         }
     }
 }
@@ -341,12 +421,14 @@ mod tests {
                 pid: Pid(100),
                 parent_pid: None,
                 exe_name: "FiveM_b3258_GTAProcess.exe".to_owned(),
+                exe_path: Some("C:\\FiveM\\FiveM_b3258_GTAProcess.exe".to_owned()),
                 window_title: Some("FiveM".to_owned()),
             },
             ProcessSnapshot {
                 pid: Pid(101),
                 parent_pid: Some(Pid(100)),
                 exe_name: "FiveM_b3258_ChromeBrowser.exe".to_owned(),
+                exe_path: Some("C:\\FiveM\\FiveM_b3258_ChromeBrowser.exe".to_owned()),
                 window_title: None,
             },
         ]);
@@ -392,6 +474,89 @@ mod tests {
             ev3.iter()
                 .any(|e| matches!(e, WatcherEvent::PrivacyPauseChanged { paused: false, .. }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_switch_desactivado_no_reemite_y_detecta_cambio_de_pid() -> Result<(), MambaError> {
+        let inspector = FakeProcessInspector::nuevo();
+        let mut eval = GameWatcherEvaluator::nuevo(
+            vec![GameProfileRule::fivem_predeterminado()],
+            false,
+            true,
+        )?;
+        inspector.set_processes(vec![ProcessSnapshot {
+            pid: Pid(100),
+            parent_pid: None,
+            exe_name: "FiveM_b3258_GTAProcess.exe".to_owned(),
+            exe_path: Some("C:\\FiveM\\FiveM_b3258_GTAProcess.exe".to_owned()),
+            window_title: Some("FiveM".to_owned()),
+        }]);
+        let (_out1, ev1) = eval.evaluar_ciclo(&inspector)?;
+        assert!(
+            ev1.iter()
+                .any(|e| matches!(e, WatcherEvent::GameDetected(_)))
+        );
+        assert!(
+            !ev1.iter()
+                .any(|e| matches!(e, WatcherEvent::ProfileSwitched { .. }))
+        );
+
+        // Segundo ciclo sin cambios: no debe reemitir nada (BUG-A7-019).
+        let (_out2, ev2) = eval.evaluar_ciclo(&inspector)?;
+        assert!(ev2.is_empty());
+
+        // Mismo ejecutable pero PID distinto (reinicio del proceso): emite GameDetected.
+        inspector.set_processes(vec![ProcessSnapshot {
+            pid: Pid(102),
+            parent_pid: None,
+            exe_name: "FiveM_b3258_GTAProcess.exe".to_owned(),
+            exe_path: Some("C:\\FiveM\\FiveM_b3258_GTAProcess.exe".to_owned()),
+            window_title: Some("FiveM".to_owned()),
+        }]);
+        let (_out3, ev3) = eval.evaluar_ciclo(&inspector)?;
+        assert!(
+            ev3.iter()
+                .any(|e| matches!(e, WatcherEvent::GameDetected(_)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn detener_limpia_pausa_privacidad() -> Result<(), MambaError> {
+        let fake = Arc::new(FakeProcessInspector::nuevo());
+        fake.set_processes(vec![ProcessSnapshot {
+            pid: Pid(200),
+            parent_pid: None,
+            exe_name: "FiveM_b3258_GTAProcess.exe".to_owned(),
+            exe_path: Some("C:\\FiveM\\FiveM_b3258_GTAProcess.exe".to_owned()),
+            window_title: Some("FiveM".to_owned()),
+        }]);
+        fake.set_foreground(Some(ForegroundWindowInfo {
+            pid: Pid(999),
+            title: "Discord".to_owned(),
+            exe_name: Some("Discord.exe".to_owned()),
+        }));
+        let inspector: Arc<dyn ProcessInspector> = fake.clone();
+        let (mut servicio, _rx) = GameWatcherService::iniciar(
+            inspector,
+            vec![GameProfileRule::fivem_predeterminado()],
+            GameWatcherConfig {
+                poll_interval_ms: 100,
+                auto_switch_profiles: true,
+                privacy_pause_on_alt_tab: true,
+            },
+        )?;
+        let flag = servicio.privacy_paused_flag();
+        for _ in 0..40 {
+            if flag.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(servicio.is_privacy_paused());
+        servicio.detener();
+        assert!(!servicio.is_privacy_paused());
         Ok(())
     }
 }

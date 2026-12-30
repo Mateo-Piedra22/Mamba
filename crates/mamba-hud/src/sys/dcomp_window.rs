@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -94,6 +94,11 @@ pub struct DirectCompositionHudRenderer {
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
+    brush_fondo: ID2D1SolidColorBrush,
+    brush_borde: ID2D1SolidColorBrush,
+    brush_punto: ID2D1SolidColorBrush,
+    brush_texto: ID2D1SolidColorBrush,
+    brush_badge: ID2D1SolidColorBrush,
 }
 
 impl DirectCompositionHudRenderer {
@@ -229,6 +234,50 @@ impl DirectCompositionHudRenderer {
                 },
             )?;
 
+        // Cacheamos los brushes por color base; se actualizan con `SetColor` en cada dibujo
+        // (cero recreación de recursos D2D por frame, PRB-A7-030).
+        let color_base = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        // SAFETY: El contexto y el color base son válidos para crear brushes persistentes.
+        let brush_fondo =
+            unsafe { d2d_context.CreateSolidColorBrush(&color_base, None) }.map_err(|e| {
+                MambaError::Hud {
+                    detalle: format!("error creando brush de fondo HUD: {e}"),
+                }
+            })?;
+        // SAFETY: Ídem brush persistente de borde.
+        let brush_borde =
+            unsafe { d2d_context.CreateSolidColorBrush(&color_base, None) }.map_err(|e| {
+                MambaError::Hud {
+                    detalle: format!("error creando brush de borde HUD: {e}"),
+                }
+            })?;
+        // SAFETY: Ídem brush persistente de punto indicador.
+        let brush_punto =
+            unsafe { d2d_context.CreateSolidColorBrush(&color_base, None) }.map_err(|e| {
+                MambaError::Hud {
+                    detalle: format!("error creando brush de punto HUD: {e}"),
+                }
+            })?;
+        // SAFETY: Ídem brush persistente de texto principal.
+        let brush_texto =
+            unsafe { d2d_context.CreateSolidColorBrush(&color_base, None) }.map_err(|e| {
+                MambaError::Hud {
+                    detalle: format!("error creando brush de texto HUD: {e}"),
+                }
+            })?;
+        // SAFETY: Ídem brush persistente de badge secundario.
+        let brush_badge =
+            unsafe { d2d_context.CreateSolidColorBrush(&color_base, None) }.map_err(|e| {
+                MambaError::Hud {
+                    detalle: format!("error creando brush de badge HUD: {e}"),
+                }
+            })?;
+
         // SAFETY: Obtiene el backbuffer DXGI como `IDXGISurface` para enlazarlo al contexto D2D.
         let backbuffer: IDXGISurface =
             unsafe { swap_chain.GetBuffer(0) }.map_err(|e| MambaError::Hud {
@@ -338,6 +387,11 @@ impl DirectCompositionHudRenderer {
             dcomp_device,
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
+            brush_fondo,
+            brush_borde,
+            brush_punto,
+            brush_texto,
+            brush_badge,
         })
     }
 
@@ -393,30 +447,12 @@ impl DirectCompositionHudRenderer {
                 a: 0.0,
             }));
 
-            let bg_brush = self
-                .d2d_context
-                .CreateSolidColorBrush(&bg_color, None)
-                .map_err(|e| MambaError::Hud {
-                    detalle: format!("error creando brush de fondo HUD: {e}"),
-                })?;
-            let border_brush = self
-                .d2d_context
-                .CreateSolidColorBrush(&border_color, None)
-                .map_err(|e| MambaError::Hud {
-                    detalle: format!("error creando brush de borde HUD: {e}"),
-                })?;
-            let dot_brush = self
-                .d2d_context
-                .CreateSolidColorBrush(&dot_color, None)
-                .map_err(|e| MambaError::Hud {
-                    detalle: format!("error creando brush de punto HUD: {e}"),
-                })?;
-            let text_brush = self
-                .d2d_context
-                .CreateSolidColorBrush(&text_color, None)
-                .map_err(|e| MambaError::Hud {
-                    detalle: format!("error creando brush de texto HUD: {e}"),
-                })?;
+            // Reutilizamos los brushes persistentes actualizando sólo su color (cero allocs).
+            self.brush_fondo.SetColor(&bg_color);
+            self.brush_borde.SetColor(&border_color);
+            self.brush_punto.SetColor(&dot_color);
+            self.brush_texto.SetColor(&text_color);
+            self.brush_badge.SetColor(&badge_color);
 
             let pill = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -428,9 +464,10 @@ impl DirectCompositionHudRenderer {
                 radiusX: h * 0.45,
                 radiusY: h * 0.45,
             };
-            self.d2d_context.FillRoundedRectangle(&pill, &bg_brush);
             self.d2d_context
-                .DrawRoundedRectangle(&pill, &border_brush, 1.25, None);
+                .FillRoundedRectangle(&pill, &self.brush_fondo);
+            self.d2d_context
+                .DrawRoundedRectangle(&pill, &self.brush_borde, 1.25, None);
 
             // Indicador circular luminoso (Venom / REC / Warn) como círculo redondeado exacto
             let r = 5.0_f32;
@@ -446,7 +483,8 @@ impl DirectCompositionHudRenderer {
                 radiusX: r,
                 radiusY: r,
             };
-            self.d2d_context.FillRoundedRectangle(&dot, &dot_brush);
+            self.d2d_context
+                .FillRoundedRectangle(&dot, &self.brush_punto);
 
             // Texto principal
             let mut label = plan.primary_text.clone();
@@ -462,17 +500,15 @@ impl DirectCompositionHudRenderer {
                 bottom: h,
             };
             let brush_to_use = if plan.secondary_badge.is_some() && plan.primary_text.is_empty() {
-                self.d2d_context
-                    .CreateSolidColorBrush(&badge_color, None)
-                    .unwrap_or(text_brush)
+                &self.brush_badge
             } else {
-                text_brush
+                &self.brush_texto
             };
             self.d2d_context.DrawText(
                 &wide,
                 &self.text_format,
                 &layout_rect,
-                &brush_to_use,
+                brush_to_use,
                 Default::default(),
                 Default::default(),
             );

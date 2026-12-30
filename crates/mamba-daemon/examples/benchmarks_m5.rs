@@ -4,7 +4,7 @@
 //! - **Test 2**: Replay Ring Disk 1080p60 2 min con payloads de bitrate realista (~8 Mbps) y
 //!   audio triple FiveM, sin descartes y con RAM de índice bajo presupuesto.
 //! - **Test 3**: Audio Multi-Track 60 min completos (360 000 bloques de 10 ms) con resampler
-//!   anti-drift + DSP RNNoise en TODOS los bloques y `fMP4` 5 pistas con paquetes reales.
+//!   anti-drift + DSP RNNoise en TODOS los bloques y `fMP4` 6 pistas con paquetes AAC reales.
 //! - **Test 4**: Recuperación crash-safe de un fragmento `moof`+`mdat` truncado a mitad.
 //! - **Test 6**: Compresor 1-Click Discord sobre clip > 10 MB: verifica que NUNCA se corte la
 //!   duración en silencio, mide el resultado real y construye el payload `CF_HDROP`.
@@ -18,9 +18,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use mamba_audio::dsp::{DSP_FRAME_SIZE, MicDspChain};
-use mamba_audio::resampler::{
-    AntiDriftResampler, DEFAULT_TARGET_FILL_FRAMES, RESAMPLER_BLOCK_FRAMES,
-};
+use mamba_audio::resampler::{AntiDriftResampler, RESAMPLER_BLOCK_FRAMES, target_fill_frames_for};
 use mamba_common::audio::{AudioCodec, AudioDspConfig, AudioTrackConfig, EncodedAudioPacket};
 use mamba_common::config::{MambaConfig, VideoCodec};
 use mamba_common::costos::calcular_bitrate_discord;
@@ -74,6 +72,38 @@ fn ejecutar_todos() -> Result<(), String> {
 
     let _ = fs::remove_dir_all(&base);
     Ok(())
+}
+
+/// Obtiene un paquete AAC-LC real desde el encoder MFT del sistema para usarlo en el benchmark.
+fn paquete_aac_real_benchmark() -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        use mamba_audio::audio_encoder::AudioTrackEncoder;
+        use mamba_audio::sys::aac_mft::MfAacEncoder;
+
+        let mut encoder = MfAacEncoder::nuevo(TrackIndex::MASTER, "Master Mix", BitrateKbps(192))
+            .map_err(|e| format!("encoder AAC MFT: {e}"))?;
+        let mut left = [0.0f32; 480];
+        let mut right = [0.0f32; 480];
+        for i in 0..left.len() {
+            let muestra = ((i as f32) * 0.1).sin() * 0.2;
+            left[i] = muestra;
+            right[i] = muestra;
+        }
+        for intento in 0u32..16 {
+            let paquetes = encoder
+                .encode_block(&left, &right, Hns(i64::from(intento) * 10_000_000))
+                .map_err(|e| format!("encode_block AAC: {e}"))?;
+            if let Some(paquete) = paquetes.into_iter().next() {
+                return Ok(paquete.data);
+            }
+        }
+        Err("MfAacEncoder no produjo un paquete AAC representativo".to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("el encoder AAC real del benchmark solo está disponible en Windows".to_owned())
+    }
 }
 
 /// Genera un payload H.264 sintético del tamaño aproximado de un frame 1080p60 a `kbps`.
@@ -195,14 +225,20 @@ fn test_3_multitrack_60min_drift(
 ) -> Result<serde_json::Value, String> {
     let inicio = Instant::now();
     // 60 min completos (360 000 bloques de 10 ms) con fuente 44.1 kHz +150 ppm hacia 48 kHz QPC
-    let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(DEFAULT_TARGET_FILL_FRAMES * 16);
+    let target_fill_frames = target_fill_frames_for(44_100);
+    let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(target_fill_frames * 16);
 
     let mut resampler = AntiDriftResampler::nuevo(44_100).map_err(|e| e.to_string())?;
     let mut dsp = MicDspChain::nuevo(AudioDspConfig::default());
+    let mut fallos_push = 0u64;
 
-    for _ in 0..DEFAULT_TARGET_FILL_FRAMES {
-        let _ = prod.push(0.1);
-        let _ = prod.push(0.1);
+    for _ in 0..target_fill_frames {
+        if prod.push(0.1).is_err() {
+            fallos_push = fallos_push.saturating_add(1);
+        }
+        if prod.push(0.1).is_err() {
+            fallos_push = fallos_push.saturating_add(1);
+        }
     }
 
     let rate_with_drift = 44_100.0 * 1.000_150;
@@ -217,8 +253,12 @@ fn test_3_multitrack_60min_drift(
         acc_in -= to_push as f64;
         for i in 0..to_push {
             let s = ((i as f64 * 0.08).sin() * 0.25) as f32;
-            let _ = prod.push(s);
-            let _ = prod.push(s);
+            if prod.push(s).is_err() {
+                fallos_push = fallos_push.saturating_add(1);
+            }
+            if prod.push(s).is_err() {
+                fallos_push = fallos_push.saturating_add(1);
+            }
         }
         resampler.leer_bloque_10ms(&mut cons, &mut out_l, &mut out_r);
         // DSP completo en CADA bloque de la hora (no solo en los primeros 1000)
@@ -232,12 +272,19 @@ fn test_3_multitrack_60min_drift(
     assert_eq!(dsp_bloques, 360_000);
 
     let fill_final_frames = cons.slots() / 2;
-    let drift_frames = (fill_final_frames as f64 - DEFAULT_TARGET_FILL_FRAMES as f64).abs();
+    let drift_frames = (fill_final_frames as f64 - target_fill_frames as f64).abs();
     let drift_ms = ((drift_frames / 44.1) * 100.0).round() / 100.0;
+    let underruns = resampler.underrun_samples();
+    if fallos_push != 0 || underruns != 0 {
+        return Err(format!(
+            "el resampler anti-drift descartó datos: fallos_push={fallos_push}, underruns={underruns}"
+        ));
+    }
 
-    // Escribir fMP4 multipista real de 60 min (1 video + 5 audio) con paquetes de 100 ms
+    // Escribir fMP4 multipista real de 60 min (1 video + 6 audio) con paquetes de 100 ms
     let mp4_path = base.join("test3_multitrack.mp4");
-    let tracks: Vec<AudioTrackConfig> = (1u8..=5u8)
+    let paquete_aac_real = paquete_aac_real_benchmark()?;
+    let tracks: Vec<AudioTrackConfig> = (1u8..=6u8)
         .map(|i| {
             AudioTrackConfig::estandar(
                 TrackIndex::new(i).unwrap_or(TrackIndex::MASTER),
@@ -270,16 +317,16 @@ fn test_3_multitrack_60min_drift(
         codec_private_data: Some(sps_pps),
     })
     .map_err(|e| e.to_string())?;
-    // 36 000 paquetes por pista (100 ms) = 180 000 paquetes reales de 192 kbps AAC
+    // 36 000 paquetes por pista (100 ms) = 216 000 paquetes AAC-LC reales de 192 kbps
     for paso in 0u32..36_000 {
         let pts = Hns(i64::from(paso) * 100_000_000);
-        for i in 1u8..=5u8 {
+        for i in 1u8..=6u8 {
             mux.escribir_paquete_audio(&EncodedAudioPacket {
                 track: TrackIndex::new(i).unwrap_or(TrackIndex::MASTER),
                 codec: AudioCodec::AacLc,
                 pts,
                 duration: Hns(100_000_000),
-                data: vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C],
+                data: paquete_aac_real.clone(),
                 codec_private_data: None,
             })
             .map_err(|e| e.to_string())?;
@@ -294,7 +341,7 @@ fn test_3_multitrack_60min_drift(
     let proceso_ram_mb = sampler.ram_mb();
     let proceso_cpu_pct = sampler.cpu_pct();
 
-    if drift_ms >= 10.0 || audio_tracks.len() != 5 || !master_enabled {
+    if drift_ms >= 10.0 || audio_tracks.len() != 6 || !master_enabled {
         return Err(format!(
             "fallo test 3: drift={drift_ms} ms, audio_tracks={}, master={master_enabled}",
             audio_tracks.len()
@@ -310,9 +357,9 @@ fn test_3_multitrack_60min_drift(
         "pass": true,
         "simulated_minutes": 60,
         "dsp_blocks_processed": dsp_bloques,
-        "audio_packets_written": 180_000,
+        "audio_packets_written": 216_000,
         "drift_ms": drift_ms,
-        "underrun_samples": resampler.underrun_samples(),
+        "underrun_samples": underruns,
         "audio_tracks_verified": audio_tracks.len(),
         "master_track1_enabled": master_enabled,
         "fragments_written": stats_mux.fragments_written,
@@ -351,7 +398,7 @@ fn test_4_crash_recovery_fmp4(base: &Path) -> Result<serde_json::Value, String> 
         })
         .map_err(|e| e.to_string())?;
     }
-    let _ = mux.finalizar().map_err(|e| e.to_string())?;
+    mux.finalizar().map_err(|e| e.to_string())?;
 
     // Truncado REAL a mitad del último fragmento (no simple append de bytes)
     let raw = fs::read(&part_path).map_err(|e| e.to_string())?;
@@ -454,7 +501,7 @@ fn test_6_discord_10mb_90s(
             .map_err(|e| e.to_string())?;
         }
     }
-    let _ = mux.finalizar().map_err(|e| e.to_string())?;
+    mux.finalizar().map_err(|e| e.to_string())?;
 
     let size_in = fs::metadata(&clip_path).map(|m| m.len()).unwrap_or(0);
     if size_in <= 10_000_000 {

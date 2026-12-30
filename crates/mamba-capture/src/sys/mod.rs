@@ -75,4 +75,11 @@ impl FrameSource for WindowsCaptureSource {
             Self::Dxgi(s) => s.next_frame(timeout_ms),
         }
     }
+
+    fn coalesced_drops(&self) -> u64 {
+        match self {
+            Self::Wgc(s) => s.coalesced_drops(),
+            Self::Dxgi(s) => s.coalesced_drops(),
+        }
+    }
 }

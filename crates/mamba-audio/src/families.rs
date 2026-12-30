@@ -99,6 +99,12 @@ impl FamilyRuleConfig {
                 detalle: "la expresión regular no puede estar vacía".to_owned(),
             });
         }
+        if !regex_anclada(&self.exe_regex) {
+            return Err(MambaError::Validacion {
+                campo: format!("family.{}.exe_regex", self.id),
+                detalle: "exe_regex debe estar anclada con ^...$ para no capturar nombres de ejecutable parecidos (ej. opera.exe.bak)".to_owned(),
+            });
+        }
         if self
             .path_contains
             .as_ref()
@@ -133,6 +139,28 @@ impl FamilyRuleConfig {
 
 const fn default_track_extra() -> u8 {
     6
+}
+
+/// Verifica que una regex de ejecutable esté anclada de extremo a extremo (`^...$`),
+/// permitiendo banderas inline iniciales como `(?i)`. Evita coincidencias parciales peligrosas.
+fn regex_anclada(expr: &str) -> bool {
+    let mut resto = expr.trim();
+    while resto.starts_with("(?") {
+        let Some(fin) = resto.find(')') else {
+            break;
+        };
+        let banderas = &resto[2..fin];
+        if !banderas.is_empty()
+            && banderas
+                .chars()
+                .all(|c| matches!(c, 'i' | 'm' | 's' | 'U' | 'u' | 'x' | 'R' | '-'))
+        {
+            resto = &resto[fin + 1..];
+        } else {
+            break;
+        }
+    }
+    resto.starts_with('^') && resto.ends_with('$')
 }
 
 const fn default_volume_pct() -> u16 {
@@ -432,7 +460,7 @@ impl ProcessFamilyResolver {
     }
 
     /// Clasifica un proceso individual (usando también el mapa completo de procesos para detectar
-    /// subprocesos CEF/Chromium lanzados bajo FiveM).
+    /// subprocesos CEF/Chromium lanzados bajo FiveM). Construye el índice para una sola consulta.
     #[must_use]
     pub fn clasificar_proceso(
         &self,
@@ -442,6 +470,21 @@ impl ProcessFamilyResolver {
         let index = ProcessIndex::nuevo(all_processes);
         let mut cache = HashMap::new();
         self.clasificar_en_indice(proc_info.pid, &index, &mut cache)
+    }
+
+    /// Clasifica todos los procesos de una lista en una sola pasada, reutilizando el índice
+    /// de PIDs y la caché memoizada (O(N)) para listados WASAPI o resolución masiva.
+    #[must_use]
+    pub fn clasificar_procesos(
+        &self,
+        all_processes: &[ProcessSnapshot],
+    ) -> HashMap<Pid, Option<FamilyMatch>> {
+        let index = ProcessIndex::nuevo(all_processes);
+        let mut cache = HashMap::with_capacity(all_processes.len());
+        for proc_info in all_processes {
+            let _clasificado = self.clasificar_en_indice(proc_info.pid, &index, &mut cache);
+        }
+        cache
     }
 
     fn clasificar_en_indice(
@@ -1035,6 +1078,34 @@ exe_regex = "(?i)^Mala\\.exe$"
 default_track = 1
 "#;
         assert!(ProcessFamilyResolver::desde_toml_str(toml_invalido).is_err());
+
+        // Regex sin anclar se rechaza explícitamente (CAM-A5-010).
+        let sin_anclar = r#"
+version = 1
+[[family]]
+id = "parcial"
+display_name = "Parcial"
+group = "custom"
+exe_regex = "opera"
+default_track = 6
+"#;
+        assert!(ProcessFamilyResolver::desde_toml_str(sin_anclar).is_err());
+
+        // Clasificación masiva memoizada coincide con la consulta individual.
+        let snaps_masivos = vec![
+            proc_snap(1, None, "FiveM_b3258_GTAProcess.exe", None),
+            proc_snap(2, Some(1), "FiveM_b3258_ChromeBrowser.exe", None),
+            proc_snap(3, None, "explorer.exe", None),
+        ];
+        let clasificados = resolver.clasificar_procesos(&snaps_masivos);
+        assert_eq!(clasificados.len(), 3);
+        assert_eq!(
+            clasificados
+                .get(&Pid(2))
+                .and_then(|m| m.as_ref())
+                .map(|m| m.family_id.as_str()),
+            Some(FIVEM_NUI_FAMILY_ID)
+        );
 
         resolver.registrar_familia_personalizada(FamilyRuleConfig {
             id: "excluida".to_owned(),

@@ -117,6 +117,12 @@ pub trait FrameSource {
     ///
     /// Devuelve `Ok(None)` si venció el tiempo de espera sin nuevos cuadros.
     fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<Self::Frame>, MambaError>;
+
+    /// Cantidad acumulada de cuadros descartados por coalescing/rafaga cuando el backend
+    /// puede contabilizarlos (WGC/DXGI); `0` por defecto en fuentes simuladas.
+    fn coalesced_drops(&self) -> u64 {
+        0
+    }
 }
 
 /// Puerto hexagonal para enumerar monitores y ventanas capturables.
