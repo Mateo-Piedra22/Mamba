@@ -1909,7 +1909,7 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "windows",
  "windows-core 0.61.2",
@@ -1931,7 +1931,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.27",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -1955,7 +1955,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -2036,7 +2036,7 @@ dependencies = [
  "mamba-common",
  "regex",
  "serde",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "windows",
 ]
@@ -2236,7 +2236,7 @@ dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4139,7 +4139,6 @@ dependencies = [
  "serde",
  "serde_spanned 0.6.9",
  "toml_datetime 0.6.11",
- "toml_write",
  "winnow 0.7.15",
 ]
 
@@ -4163,12 +4162,6 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow 1.0.5",
 ]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "toml_writer"
