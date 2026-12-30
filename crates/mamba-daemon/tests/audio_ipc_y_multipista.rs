@@ -1,7 +1,7 @@
 //! Tests de integración de Fase M2:
 //! 1. Comandos IPC `audio.list_sessions`, `audio.set_channel` y `audio.set_fivem_mode` en `DaemonContext`.
 //! 2. Pipeline completo: Mezclador lock-free 6 pistas + DSP RNNoise + Media Foundation AAC-LC MFT real
-//!    + Opus + muxing `fMP4` crash-safe con inspección de las 7 pistas (1 video + 6 audio).
+//!    + muxing `fMP4` crash-safe con inspección de las 7 pistas (1 video + 6 audio).
 
 use core::f32::consts::PI;
 use std::sync::Arc;
@@ -161,17 +161,12 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
     let _ = std::fs::remove_dir_all(&dir);
     let archivo = dir.join("fivem_6_pistas_real_aac.mp4");
 
-    // 1. Preparamos 6 codificadores reales (Tracks 1..=5 con Media Foundation AAC-LC MFT real + Track 6 Opus)
+    // 1. Preparamos 6 codificadores reales AAC-LC con Media Foundation MFT
     let mut track_configs = Vec::with_capacity(6);
     let mut encoders: Vec<Box<dyn AudioTrackEncoder>> = Vec::with_capacity(6);
     for (idx, nombre) in DEFAULT_TRACK_NAMES.iter().enumerate() {
         let track = TrackIndex::new(u8::try_from(idx + 1).unwrap_or(1))?;
-        let codec = if idx == 5 {
-            AudioCodec::Opus
-        } else {
-            AudioCodec::AacLc
-        };
-        let cfg = AudioTrackConfig::estandar(track, *nombre, codec, BitrateKbps(192));
+        let cfg = AudioTrackConfig::estandar(track, *nombre, AudioCodec::AacLc, BitrateKbps(192));
         let enc = crear_codificador_pista(&cfg)?;
         track_configs.push(enc.track_config());
         encoders.push(enc);
@@ -179,7 +174,7 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
 
     // 2. Mezclador Lock-Free con 5 fuentes: FiveM Game, FiveM NUI, Mic (+RNNoise DSP), Discord, Spotify
     let mut mixer = AudioMatrixMixer::nuevo(Hns::ZERO);
-    let mut p_game = mixer.agregar_fuente(
+    let (_, mut p_game) = mixer.agregar_fuente(
         48_000,
         Arc::new(AtomicChannelControl::nuevo(
             "fivem-game",
@@ -189,8 +184,8 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
             1,
         )),
         None,
-    );
-    let mut p_nui = mixer.agregar_fuente(
+    )?;
+    let (_, mut p_nui) = mixer.agregar_fuente(
         48_000,
         Arc::new(AtomicChannelControl::nuevo(
             "fivem-nui",
@@ -200,8 +195,8 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
             1,
         )),
         None,
-    );
-    let mut p_mic = mixer.agregar_fuente(
+    )?;
+    let (_, mut p_mic) = mixer.agregar_fuente(
         48_000,
         Arc::new(AtomicChannelControl::nuevo(
             "mic",
@@ -211,8 +206,8 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
             1,
         )),
         Some(MicDspChain::nuevo(AudioDspConfig::default())),
-    );
-    let mut p_discord = mixer.agregar_fuente(
+    )?;
+    let (_, mut p_discord) = mixer.agregar_fuente(
         48_000,
         Arc::new(AtomicChannelControl::nuevo(
             "discord",
@@ -222,8 +217,8 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
             1,
         )),
         None,
-    );
-    let mut p_spotify = mixer.agregar_fuente(
+    )?;
+    let (_, mut p_spotify) = mixer.agregar_fuente(
         48_000,
         Arc::new(AtomicChannelControl::nuevo(
             "spotify",
@@ -233,7 +228,7 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
             1,
         )),
         None,
-    );
+    )?;
 
     // 3. Muxer fMP4 asíncrono con video 1080p60 + 6 pistas de audio
     let mux_cfg = Fmp4MuxerConfig::estandar(1920, 1080, 60, VideoCodec::H264)
@@ -328,7 +323,7 @@ fn integracion_mezclador_6_pistas_dsp_aac_mft_real_y_fmp4_crash_safe() -> Result
     assert_eq!(audio_tracks[0].name, "Master Mix");
     assert!(audio_tracks[0].enabled);
     assert_eq!(&audio_tracks[0].codec_fourcc, b"mp4a");
-    assert_eq!(&audio_tracks[5].codec_fourcc, b"Opus");
+    assert_eq!(&audio_tracks[5].codec_fourcc, b"mp4a");
     assert!(insp.timestamps_monotonicos());
     assert_eq!(insp.complete_fragments.len(), 2);
     assert_eq!(insp.complete_fragments[0].trafs.len(), 7);

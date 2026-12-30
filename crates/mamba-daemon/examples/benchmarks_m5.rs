@@ -196,7 +196,8 @@ fn test_3_multitrack_60min_drift(
     let inicio = Instant::now();
     // 60 min completos (360 000 bloques de 10 ms) con fuente 44.1 kHz +150 ppm hacia 48 kHz QPC
     let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(DEFAULT_TARGET_FILL_FRAMES * 16);
-    let mut resampler = AntiDriftResampler::nuevo(44_100, DEFAULT_TARGET_FILL_FRAMES);
+
+    let mut resampler = AntiDriftResampler::nuevo(44_100).map_err(|e| e.to_string())?;
     let mut dsp = MicDspChain::nuevo(AudioDspConfig::default());
 
     for _ in 0..DEFAULT_TARGET_FILL_FRAMES {

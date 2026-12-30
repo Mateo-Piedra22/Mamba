@@ -484,7 +484,10 @@ fn manejar_accion_tray(
             HotkeyAction::Screenshot => ctx.tomar_screenshot_local(),
             HotkeyAction::PushToTalk { pressed } => {
                 let aplicado = ctx.set_ptt_pressed(pressed);
-                debug!(pressed, aplicado, "Evento Push-to-Talk aplicado a la sesión de audio");
+                debug!(
+                    pressed,
+                    aplicado, "Evento Push-to-Talk aplicado a la sesión de audio"
+                );
             }
         },
         TrayAction::Salir => {
