@@ -283,6 +283,7 @@ impl<R: Read + Seek> LectorFmp4Streaming<R> {
                     let Some((moof_pos, moof_size, headers)) = self.pending_moof.take() else {
                         continue;
                     };
+                    let mdat_body_start = hdr.body_start;
                     let mdat_end = hdr.end();
                     let mut trafs = Vec::with_capacity(headers.len());
                     for h in headers {
@@ -292,6 +293,7 @@ impl<R: Read + Seek> LectorFmp4Streaming<R> {
                                 detalle: "data_offset de mdat fuera de rango".to_owned(),
                             })?;
                         if start_in_file < moof_pos.saturating_add(moof_size)
+                            || start_in_file < mdat_body_start
                             || start_in_file > mdat_end
                         {
                             return Err(MambaError::Muxer {
@@ -556,6 +558,13 @@ pub fn exportar_fmp4_frame_exact_y_remix(
 }
 
 /// Variante *streaming* de la exportación Frame-Exact con remix de audio.
+///
+/// El único remix posible sin decoder PCM en este crate es habilitar/silenciar pistas
+/// cambiando `track_enabled` en `tkhd` (nunca se mutan bytes comprimidos AAC/Opus).
+/// Se rechaza cualquier ganancia distinta de `muted == true` o `0 dB`.
+///
+/// Conserva el GOP completo desde el último IDR hasta `out_ms` (sin forzar keyframes ni
+/// descartar frames de referencia) y rebasa todas las pistas contra un ancla común.
 pub fn exportar_fmp4_frame_exact_y_remix_streaming<R: Read + Seek, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -573,8 +582,17 @@ pub fn exportar_fmp4_frame_exact_y_remix_streaming<R: Read + Seek, W: Write>(
     let in_audio_ticks = ms_a_ticks(in_ms.raw(), AUDIO_TIMESCALE);
     let out_audio_ticks = ms_a_ticks(out_ms.raw(), AUDIO_TIMESCALE);
 
+    // Validar semántica de ganancias antes de escribir nada.
     let gain_map: BTreeMap<u8, &TrackRemixGain> =
         track_gains.iter().map(|g| (g.track_index, g)).collect();
+    for gain in track_gains {
+        if !gain.muted && gain.gain_db.raw() != 0.0 {
+            return Err(MambaError::Validacion {
+                campo: "track_gains".to_owned(),
+                detalle: "sin decoder PCM en mamba-mux solo se admite silenciar (muted=true) o 0 dB; el remix con ganancia real requiere recodificar en el Composition Root".to_owned(),
+            });
+        }
+    }
     let audio_remixed = !track_gains.is_empty();
 
     // Ajustar banderas `tkhd` del segmento inicial para pistas muteadas (Track 1 siempre activo)
@@ -588,17 +606,16 @@ pub fn exportar_fmp4_frame_exact_y_remix_streaming<R: Read + Seek, W: Write>(
     let mut bytes_written = u64::try_from(init_segment.len()).unwrap_or(0);
 
     let mut seq = 1u32;
-    let mut cursor_ticks_por_pista: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut ancla_ticks: Option<u64> = None;
     let mut total_video_ticks = 0u64;
+    let mut video_iniciado = false;
 
     while let Some(frag) = lector.siguiente_fragmento()? {
         if frag.video_end_ms() <= in_ms.raw() || frag.video_start_ms() >= out_ms.raw() {
             continue;
         }
 
-        let mut trimmed_trafs: Vec<ParsedTraf> = Vec::with_capacity(frag.trafs.len());
-        let mut active_stem_samples: Vec<(f32, Vec<FragmentSample>)> = Vec::new();
-
+        let mut recortados: Vec<(ParsedTraf, u64)> = Vec::with_capacity(frag.trafs.len());
         for traf in &frag.trafs {
             let is_video = traf.track_id == VIDEO_TRACK_ID;
             let (win_start, win_end) = if is_video {
@@ -609,94 +626,122 @@ pub fn exportar_fmp4_frame_exact_y_remix_streaming<R: Read + Seek, W: Write>(
 
             let mut cur_t = traf.base_decode_time_ticks;
             let mut kept: Vec<FragmentSample> = Vec::new();
-            let mut has_leading_idr = !is_video;
+            let mut primer_ticks: Option<u64> = None;
 
-            for sample in &traf.samples {
-                let sample_end = cur_t.saturating_add(u64::from(sample.duration_ticks));
-                let overlaps = sample_end > win_start && cur_t < win_end;
-                if is_video && !has_leading_idr && sample.is_keyframe && cur_t <= win_start {
-                    // Preservar contexto IDR previo al punto de entrada si el corte cae intra-GOP
-                    kept.clear();
-                    kept.push(sample.clone());
-                    has_leading_idr = true;
-                } else if overlaps {
-                    if is_video && !has_leading_idr {
-                        let mut forced = sample.clone();
-                        forced.is_keyframe = true;
-                        kept.push(forced);
-                        has_leading_idr = true;
-                    } else {
-                        kept.push(sample.clone());
+            if is_video {
+                // Buscar el último IDR <= win_start dentro del fragmento; conservar desde allí
+                // todos los frames hasta que dejen de solapar la ventana (GOP completo).
+                let mut indice_idr: Option<usize> = None;
+                let mut t = traf.base_decode_time_ticks;
+                if video_iniciado {
+                    indice_idr = Some(0);
+                    primer_ticks = Some(traf.base_decode_time_ticks);
+                } else {
+                    for (idx, sample) in traf.samples.iter().enumerate() {
+                        if sample.is_keyframe && t <= win_start {
+                            indice_idr = Some(idx);
+                            primer_ticks = Some(t);
+                        }
+                        t = t.saturating_add(u64::from(sample.duration_ticks));
+                    }
+                    if indice_idr.is_none() {
+                        let primer_es_idr = traf.samples.first().is_some_and(|sm| sm.is_keyframe)
+                            && traf.base_decode_time_ticks <= win_start;
+                        if primer_es_idr {
+                            indice_idr = Some(0);
+                            primer_ticks = Some(traf.base_decode_time_ticks);
+                        } else {
+                            return Err(MambaError::Validacion {
+                                campo: "in_ms..out_ms".to_owned(),
+                                detalle: "el rango solicitado no tiene un IDR previo en el fragmento; frame-exact sin recodificar exige clave de referencia".to_owned(),
+                            });
+                        }
                     }
                 }
-                cur_t = sample_end;
+                let idr_idx = indice_idr.unwrap_or(0);
+                if !traf.samples.is_empty() {
+                    video_iniciado = true;
+                }
+                cur_t = traf.base_decode_time_ticks;
+                for (idx, sample) in traf.samples.iter().enumerate() {
+                    let sample_end = cur_t.saturating_add(u64::from(sample.duration_ticks));
+                    if idx >= idr_idx {
+                        let overlaps = sample_end > win_start && cur_t < win_end;
+                        if cur_t < win_end || overlaps {
+                            kept.push(sample.clone());
+                        } else {
+                            break;
+                        }
+                    }
+                    cur_t = sample_end;
+                }
+                // Recalcular primer_ticks desde el primer sample realmente conservado.
+                if !kept.is_empty() {
+                    let mut t2 = traf.base_decode_time_ticks;
+                    for idx in 0..traf.samples.len() {
+                        if idx == idr_idx {
+                            primer_ticks = Some(t2);
+                            break;
+                        }
+                        t2 = t2.saturating_add(u64::from(traf.samples[idx].duration_ticks));
+                    }
+                }
+            } else {
+                for sample in &traf.samples {
+                    let sample_end = cur_t.saturating_add(u64::from(sample.duration_ticks));
+                    if sample_end > win_start && cur_t < win_end {
+                        if primer_ticks.is_none() {
+                            primer_ticks = Some(cur_t);
+                        }
+                        kept.push(sample.clone());
+                    }
+                    cur_t = sample_end;
+                }
             }
 
             if kept.is_empty() {
                 continue;
             }
+            let inicio = primer_ticks.unwrap_or(traf.base_decode_time_ticks);
+            recortados.push((
+                ParsedTraf {
+                    track_id: traf.track_id,
+                    base_decode_time_ticks: 0,
+                    samples: kept,
+                },
+                inicio,
+            ));
+        }
 
-            if !is_video && audio_remixed {
-                let track_idx =
-                    u8::try_from(traf.track_id.saturating_sub(VIDEO_TRACK_ID)).unwrap_or(1);
-                if let Some(cfg) = gain_map.get(&track_idx) {
-                    if cfg.muted && track_idx > 1 {
-                        // Atenuación digital limpia para pista muteada
-                        for s in &mut kept {
-                            atenuar_payload_audio(&mut s.payload, 0.0);
-                        }
-                    } else {
-                        let factor = db_a_lineal(cfg.gain_db.raw());
-                        if track_idx > 1 {
-                            active_stem_samples.push((factor, kept.clone()));
-                        }
-                        if (factor - 1.0).abs() > 0.01 {
-                            for s in &mut kept {
-                                atenuar_payload_audio(&mut s.payload, factor);
-                            }
-                        }
-                    }
-                } else if track_idx > 1 {
-                    active_stem_samples.push((1.0, kept.clone()));
-                }
-            }
+        if recortados.is_empty() {
+            continue;
+        }
+        let ancla = *ancla_ticks.get_or_insert_with(|| {
+            let min_video = recortados
+                .iter()
+                .filter(|(t, _)| t.track_id == VIDEO_TRACK_ID)
+                .map(|(_, inicio)| *inicio)
+                .min();
+            let min_todas = recortados
+                .iter()
+                .map(|(_, inicio)| *inicio)
+                .min()
+                .unwrap_or(0);
+            min_video.map_or(min_todas, |v| v.min(min_todas))
+        });
 
-            let base_out = *cursor_ticks_por_pista.get(&traf.track_id).unwrap_or(&0);
-            let dur_kept: u64 = kept.iter().map(|s| u64::from(s.duration_ticks)).sum();
-            cursor_ticks_por_pista.insert(traf.track_id, base_out.saturating_add(dur_kept));
-            if is_video {
+        let mut trimmed_trafs: Vec<ParsedTraf> = Vec::with_capacity(recortados.len());
+        for (mut traf, inicio) in recortados {
+            traf.base_decode_time_ticks = inicio.saturating_sub(ancla);
+            let dur_kept: u64 = traf
+                .samples
+                .iter()
+                .map(|s| u64::from(s.duration_ticks))
+                .sum();
+            if traf.track_id == VIDEO_TRACK_ID {
                 total_video_ticks = total_video_ticks.saturating_add(dur_kept);
             }
-
-            trimmed_trafs.push(ParsedTraf {
-                track_id: traf.track_id,
-                base_decode_time_ticks: base_out,
-                samples: kept,
-            });
-        }
-
-        // Si hubo remix sobre T2..T6, regenerar Track 1 Master Mix (track_id = 2)
-        if audio_remixed
-            && !active_stem_samples.is_empty()
-            && let Some(master_traf) = trimmed_trafs
-                .iter_mut()
-                .find(|t| t.track_id == VIDEO_TRACK_ID + 1)
-        {
-            for (idx, sample) in master_traf.samples.iter_mut().enumerate() {
-                let mut energia_combinada = 0.0f32;
-                for (factor, stem_list) in &active_stem_samples {
-                    if let Some(stem) = stem_list.get(idx) {
-                        let mean = energia_payload(&stem.payload);
-                        energia_combinada += mean * *factor;
-                    }
-                }
-                let scale = energia_combinada.clamp(0.05, 1.0);
-                atenuar_payload_audio(&mut sample.payload, scale);
-            }
-        }
-
-        if trimmed_trafs.is_empty() {
-            continue;
+            trimmed_trafs.push(traf);
         }
 
         let refs: Vec<TrackFragmentData<'_>> = trimmed_trafs
@@ -715,7 +760,7 @@ pub fn exportar_fmp4_frame_exact_y_remix_streaming<R: Read + Seek, W: Write>(
         {
             return Err(MambaError::Validacion {
                 campo: "target_mb".to_owned(),
-                detalle: "el clip no entra en el objetivo sin cortar la duración; elegí un objetivo mayor o usá modo reencode"
+                detalle: "el clip no entra en el objetivo sin cortar la duración ni recodificar; elegí un objetivo mayor o usá modo reencode"
                     .to_owned(),
             });
         }
@@ -767,6 +812,7 @@ struct FirmaCompatibilidad {
     pistas: Vec<(u32, [u8; 4], [u8; 4], u32)>,
     dimensiones: Option<(u32, u32)>,
     ticks_video: Option<u32>,
+    init_segment: Vec<u8>,
 }
 
 fn firma_de_compatibilidad<R: Read + Seek>(
@@ -778,11 +824,19 @@ fn firma_de_compatibilidad<R: Read + Seek>(
         .map(|t| (t.track_id, t.handler_type, t.codec_fourcc, t.timescale))
         .collect();
     let dimensiones = leer_dimensiones_tkhd(lector.init_segment());
-    let (_, ticks_video) = lector.conteo_muestras_y_fps()?;
+    let (conteo, ticks_video) = lector.conteo_muestras_y_fps()?;
+    let fragmentos: usize = conteo.values().sum();
+    if fragmentos == 0 {
+        return Err(MambaError::Validacion {
+            campo: "clip_ids".to_owned(),
+            detalle: "uno de los clips no contiene muestras de audio/video para unir".to_owned(),
+        });
+    }
     Ok(FirmaCompatibilidad {
         pistas,
         dimensiones,
         ticks_video,
+        init_segment: lector.init_segment().to_vec(),
     })
 }
 
@@ -899,7 +953,7 @@ pub fn unir_clips_fmp4_streaming<'a, W: Write>(
             return Err(MambaError::Validacion {
                 campo: "clip_ids".to_owned(),
                 detalle:
-                    "los clips no son compatibles para unir (pistas, códec, dimensiones o FPS distintos)"
+                    "los clips no son compatibles para unir (pistas, códec, parámetros de sample entry, dimensiones o FPS distintos)"
                         .to_owned(),
             });
         }
@@ -964,7 +1018,11 @@ pub fn unir_clips_fmp4_streaming<'a, W: Write>(
 }
 
 /// Extrae el catálogo de pistas de audio embebidas y calcula formas de onda normalizadas
-/// (`0.0..=1.0`) para dibujar en el `<canvas>` multi-pista del Estudio Trimmer.
+/// Extrae el catálogo de pistas de audio embebidas y devuelve envolventes en cero.
+///
+/// No existe decoder AAC/Opus dentro de `mamba-mux` (DAG hexagonal: el decode/encode PCM
+/// vive en el Composition Root), por lo que no se inventan picos desde bytes comprimidos:
+/// se devuelven picos `0.0` explícitos hasta integrar waveforms reales desde PCM.
 pub fn extraer_waveforms_y_pistas(
     input: &[u8],
     bins: usize,
@@ -972,47 +1030,20 @@ pub fn extraer_waveforms_y_pistas(
     extraer_waveforms_y_pistas_streaming(&mut Cursor::new(input), bins)
 }
 
-/// Variante *streaming*: acumula únicamente el pico máximo por bin (sin `Vec` de todas
-/// las energías) y lee un fragmento `moof`+`mdat` por vez.
+/// Variante *streaming*: valida el segmento inicial y devuelve pistas con picos en cero.
 pub fn extraer_waveforms_y_pistas_streaming<R: Read + Seek>(
     reader: &mut R,
     bins: usize,
 ) -> Result<(Vec<ClipAudioTrackInfo>, Vec<TrackWaveform>), MambaError> {
-    let mut lector = LectorFmp4Streaming::nuevo(reader)?;
+    let lector = LectorFmp4Streaming::nuevo(reader)?;
     let audio_tracks = extraer_pistas_de_tracks(lector.tracks());
     let bin_count = bins.clamp(16, 256);
-    let (conteo, _) = lector.conteo_muestras_y_fps()?;
-
-    let mut acumuladores: BTreeMap<u8, AcumuladorWaveform> = BTreeMap::new();
-    for track in &audio_tracks {
-        acumuladores.insert(
-            track.track_index,
-            AcumuladorWaveform::nuevo(
-                conteo.get(&track.track_index).copied().unwrap_or(0),
-                bin_count,
-            ),
-        );
-    }
-
-    while let Some(frag) = lector.siguiente_fragmento()? {
-        for traf in &frag.trafs {
-            let idx = u8::try_from(traf.track_id.saturating_sub(VIDEO_TRACK_ID)).unwrap_or(1);
-            if let Some(ac) = acumuladores.get_mut(&idx) {
-                for sample in &traf.samples {
-                    ac.agregar(energia_payload(&sample.payload));
-                }
-            }
-        }
-    }
-
     let waveforms = audio_tracks
         .iter()
         .map(|track| TrackWaveform {
             track_index: track.track_index,
             label: track.name.clone(),
-            peaks: acumuladores
-                .get(&track.track_index)
-                .map_or_else(|| vec![0.12; bin_count], |ac| ac.finalizar()),
+            peaks: vec![0.0; bin_count],
         })
         .collect();
     Ok((audio_tracks, waveforms))
@@ -1039,60 +1070,6 @@ fn extraer_pistas_de_tracks(tracks: &[TrackSummary]) -> Vec<ClipAudioTrackInfo> 
         .collect()
 }
 
-struct AcumuladorWaveform {
-    total: usize,
-    indice: usize,
-    max_por_bin: Vec<f32>,
-}
-
-impl AcumuladorWaveform {
-    fn nuevo(total: usize, bins: usize) -> Self {
-        Self {
-            total,
-            indice: 0,
-            max_por_bin: vec![0.05; bins],
-        }
-    }
-
-    fn agregar(&mut self, energia: f32) {
-        let k = self.indice;
-        self.indice = self.indice.saturating_add(1);
-        if self.total == 0 || self.max_por_bin.is_empty() {
-            return;
-        }
-        let bins = self.max_por_bin.len();
-        let base = escalar(k, bins, self.total).min(bins - 1);
-        for i in base.saturating_sub(1)..=(base + 1).min(bins - 1) {
-            let start = escalar(i, self.total, bins);
-            let end = escalar(i + 1, self.total, bins)
-                .max(start + 1)
-                .min(self.total);
-            if k >= start && k < end && energia > self.max_por_bin[i] {
-                self.max_por_bin[i] = energia;
-            }
-        }
-    }
-
-    fn finalizar(&self) -> Vec<f32> {
-        if self.total == 0 {
-            return vec![0.12; self.max_por_bin.len()];
-        }
-        self.max_por_bin
-            .iter()
-            .map(|&v| (v * 100.0).round() / 100.0)
-            .collect()
-    }
-}
-
-fn escalar(a: usize, b: usize, divisor: usize) -> usize {
-    let a_u64 = u64::try_from(a).unwrap_or(u64::MAX);
-    let b_u64 = u64::try_from(b).unwrap_or(u64::MAX);
-    let d_u64 = u64::try_from(divisor).unwrap_or(u64::MAX).max(1);
-    let num = u128::from(a_u64).saturating_mul(u128::from(b_u64));
-    let res = num / u128::from(d_u64);
-    usize::try_from(res).unwrap_or(usize::MAX)
-}
-
 fn validar_rango_recorte(in_ms: Milliseconds, out_ms: Milliseconds) -> Result<(), MambaError> {
     if out_ms.raw() <= in_ms.raw() {
         return Err(MambaError::Validacion {
@@ -1107,44 +1084,6 @@ fn validar_rango_recorte(in_ms: Milliseconds, out_ms: Milliseconds) -> Result<()
 fn ms_a_ticks(ms: u64, timescale: u32) -> u64 {
     let num = u128::from(ms).saturating_mul(u128::from(timescale));
     u64::try_from(num / 1_000).unwrap_or(u64::MAX)
-}
-
-fn db_a_lineal(db: f32) -> f32 {
-    if db <= -90.0 {
-        0.0
-    } else {
-        10.0f32.powf(db / 20.0).clamp(0.0, 4.0)
-    }
-}
-
-fn energia_payload(payload: &[u8]) -> f32 {
-    if payload.is_empty() {
-        return 0.0;
-    }
-    let mut sum = 0.0f32;
-    for &b in payload.iter().take(64) {
-        let centered = (f32::from(b) - 128.0).abs() / 128.0;
-        sum += centered;
-    }
-    let count = payload.len().min(64) as f32;
-    (sum / count).clamp(0.08, 1.0)
-}
-
-fn atenuar_payload_audio(payload: &mut [u8], factor: f32) {
-    if factor <= 0.001 {
-        // Dejar primeros 2 bytes intactos para no romper encabezados ADTS/Opus TOC si existen
-        for byte in payload.iter_mut().skip(2) {
-            *byte = 0;
-        }
-        return;
-    }
-    let scale = factor.clamp(0.05, 1.0);
-    for byte in payload.iter_mut().skip(2) {
-        let centered = f32::from(*byte) - 128.0;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let adjusted = (128.0 + centered * scale).clamp(0.0, 255.0) as u8;
-        *byte = adjusted;
-    }
 }
 
 fn actualizar_flags_tkhd_en_init(init: &mut [u8], gain_map: &BTreeMap<u8, &TrackRemixGain>) {
@@ -1231,41 +1170,74 @@ struct ParsedTrafHeader {
 fn parsear_moof_headers(body: &[u8]) -> Result<Vec<ParsedTrafHeader>, MambaError> {
     let mut trafs = Vec::new();
     let mut pos = 0usize;
+    let mut cajas = 0usize;
     while pos + 8 <= body.len() {
-        let size =
-            u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
-        if size < 8 || pos + size > body.len() {
+        let Some(caja) = crate::inspect::leer_caja(body, pos, "moof-studio")? else {
+            break;
+        };
+        cajas += 1;
+        if cajas > 4096 {
             return Err(MambaError::Muxer {
-                detalle: "sub-box inválido dentro de moof al editar clip".to_owned(),
+                detalle: "demasiadas cajas dentro de moof al editar clip".to_owned(),
             });
         }
-        if &body[pos + 4..pos + 8] == b"traf" {
-            trafs.push(parsear_traf_header(&body[pos + 8..pos + size])?);
+        if &caja.fourcc == b"traf" {
+            trafs.push(parsear_traf_header(caja.body)?);
         }
-        pos += size;
+        pos += caja.total_len;
     }
     Ok(trafs)
+}
+
+fn leer_u32_opcional(data: &[u8], pos: usize) -> Option<u32> {
+    let b = data.get(pos..pos + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn parsear_traf_header(body: &[u8]) -> Result<ParsedTrafHeader, MambaError> {
     let mut track_id = 0u32;
     let mut tfdt = 0u64;
     let mut data_offset = 0i32;
-    let mut samples = Vec::new();
+    let mut default_duration = 0u32;
+    let mut default_size = 0u32;
+    let mut default_flags = 0u32;
+    let mut samples: Vec<SampleMeta> = Vec::new();
 
     let mut pos = 0usize;
+    let mut cajas = 0usize;
     while pos + 8 <= body.len() {
-        let size =
-            u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]) as usize;
-        if size < 8 || pos + size > body.len() {
+        let Some(caja) = crate::inspect::leer_caja(body, pos, "traf-studio")? else {
+            break;
+        };
+        cajas += 1;
+        if cajas > 4096 {
             return Err(MambaError::Muxer {
-                detalle: "sub-box inválido dentro de traf al editar clip".to_owned(),
+                detalle: "demasiadas cajas dentro de traf al editar clip".to_owned(),
             });
         }
-        let sub = &body[pos + 8..pos + size];
-        match &body[pos + 4..pos + 8] {
+        let sub = caja.body;
+        match &caja.fourcc {
             b"tfhd" if sub.len() >= 8 => {
-                track_id = u32::from_be_bytes([sub[4], sub[5], sub[6], sub[7]]);
+                let flags = u32::from_be_bytes([0, sub[1], sub[2], sub[3]]);
+                track_id = leer_u32_opcional(sub, 4).unwrap_or(0);
+                let mut cursor = 8usize;
+                if (flags & 0x00_0001) != 0 {
+                    cursor = cursor.saturating_add(8);
+                }
+                if (flags & 0x00_0002) != 0 {
+                    cursor = cursor.saturating_add(4);
+                }
+                if (flags & 0x00_0008) != 0 {
+                    default_duration = leer_u32_opcional(sub, cursor).unwrap_or(0);
+                    cursor = cursor.saturating_add(4);
+                }
+                if (flags & 0x00_0010) != 0 {
+                    default_size = leer_u32_opcional(sub, cursor).unwrap_or(0);
+                    cursor = cursor.saturating_add(4);
+                }
+                if (flags & 0x00_0020) != 0 {
+                    default_flags = leer_u32_opcional(sub, cursor).unwrap_or(0);
+                }
             }
             b"tfdt" if sub.len() >= 8 => {
                 if sub[0] == 1 && sub.len() >= 12 {
@@ -1273,93 +1245,140 @@ fn parsear_traf_header(body: &[u8]) -> Result<ParsedTrafHeader, MambaError> {
                         sub[4], sub[5], sub[6], sub[7], sub[8], sub[9], sub[10], sub[11],
                     ]);
                 } else {
-                    tfdt = u64::from(u32::from_be_bytes([sub[4], sub[5], sub[6], sub[7]]));
+                    tfdt = u64::from(leer_u32_opcional(sub, 4).unwrap_or(0));
                 }
             }
             b"trun" if sub.len() >= 8 => {
                 let flags = u32::from_be_bytes([0, sub[1], sub[2], sub[3]]);
-                let count = u32::from_be_bytes([sub[4], sub[5], sub[6], sub[7]]) as usize;
+                let count = leer_u32_opcional(sub, 4).unwrap_or(0);
+                if count > crate::inspect::MAX_MUESTRAS_POR_TRUN {
+                    return Err(MambaError::Muxer {
+                        detalle: format!(
+                            "trun declara {count} muestras, excede el máximo {}",
+                            crate::inspect::MAX_MUESTRAS_POR_TRUN
+                        ),
+                    });
+                }
+                let count_usize = count as usize;
                 let mut cursor = 8usize;
-                if (flags & 0x00_0001) != 0 && cursor + 4 <= sub.len() {
-                    data_offset = i32::from_be_bytes([
-                        sub[cursor],
-                        sub[cursor + 1],
-                        sub[cursor + 2],
-                        sub[cursor + 3],
-                    ]);
+                if (flags & 0x00_0001) != 0 {
+                    let Some(off) = leer_u32_opcional(sub, cursor) else {
+                        return Err(MambaError::Muxer {
+                            detalle: "trun con data_offset truncado al editar clip".to_owned(),
+                        });
+                    };
+                    let off_i32 = i32::from_be_bytes(off.to_be_bytes());
+                    if off_i32 < 0 {
+                        return Err(MambaError::Muxer {
+                            detalle: format!(
+                                "trun con data_offset negativo ({off_i32}) al editar clip"
+                            ),
+                        });
+                    }
+                    data_offset = off_i32;
                     cursor += 4;
                 }
+                let mut first_sample_flags: Option<u32> = None;
                 if (flags & 0x00_0004) != 0 {
+                    let Some(v) = leer_u32_opcional(sub, cursor) else {
+                        return Err(MambaError::Muxer {
+                            detalle: "trun con first_sample_flags truncado al editar clip"
+                                .to_owned(),
+                        });
+                    };
+                    first_sample_flags = Some(v);
                     cursor += 4;
                 }
                 let has_dur = (flags & 0x00_0100) != 0;
                 let has_size = (flags & 0x00_0200) != 0;
                 let has_flags = (flags & 0x00_0400) != 0;
                 let has_cts = (flags & 0x00_0800) != 0;
-
-                samples.reserve(count);
-                for _ in 0..count {
-                    let duration_ticks = if has_dur && cursor + 4 <= sub.len() {
-                        let d = u32::from_be_bytes([
-                            sub[cursor],
-                            sub[cursor + 1],
-                            sub[cursor + 2],
-                            sub[cursor + 3],
-                        ]);
+                let campos = usize::from(has_dur)
+                    + usize::from(has_size)
+                    + usize::from(has_flags)
+                    + usize::from(has_cts);
+                let bytes_requeridos = campos
+                    .checked_mul(count_usize)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| MambaError::Muxer {
+                        detalle: "tamaño de trun desbordado al editar clip".to_owned(),
+                    })?;
+                let restantes = sub.len().saturating_sub(cursor);
+                if bytes_requeridos > restantes {
+                    return Err(MambaError::Muxer {
+                        detalle: format!(
+                            "trun declara {count} muestras ({bytes_requeridos} bytes) pero solo quedan {restantes} bytes"
+                        ),
+                    });
+                }
+                samples
+                    .try_reserve(count_usize)
+                    .map_err(|_| MambaError::Muxer {
+                        detalle: "no hay memoria para las muestras del trun".to_owned(),
+                    })?;
+                for idx in 0..count_usize {
+                    let duration_ticks = if has_dur {
+                        let v =
+                            leer_u32_opcional(sub, cursor).ok_or_else(|| MambaError::Muxer {
+                                detalle: "trun truncado en duración".to_owned(),
+                            })?;
                         cursor += 4;
-                        d
+                        v
+                    } else {
+                        default_duration
+                    };
+                    let size_u32 = if has_size {
+                        let v =
+                            leer_u32_opcional(sub, cursor).ok_or_else(|| MambaError::Muxer {
+                                detalle: "trun truncado en tamaño".to_owned(),
+                            })?;
+                        cursor += 4;
+                        v
+                    } else {
+                        default_size
+                    };
+                    let sample_flags = if has_flags {
+                        let v =
+                            leer_u32_opcional(sub, cursor).ok_or_else(|| MambaError::Muxer {
+                                detalle: "trun truncado en flags".to_owned(),
+                            })?;
+                        cursor += 4;
+                        v
+                    } else if idx == 0 {
+                        first_sample_flags.unwrap_or(default_flags)
+                    } else {
+                        default_flags
+                    };
+                    let cts_offset_ticks = if has_cts {
+                        let v =
+                            leer_u32_opcional(sub, cursor).ok_or_else(|| MambaError::Muxer {
+                                detalle: "trun truncado en cts".to_owned(),
+                            })?;
+                        cursor += 4;
+                        i32::from_be_bytes(v.to_be_bytes())
                     } else {
                         0
                     };
-                    let sample_size = if has_size && cursor + 4 <= sub.len() {
-                        let sz = u32::from_be_bytes([
-                            sub[cursor],
-                            sub[cursor + 1],
-                            sub[cursor + 2],
-                            sub[cursor + 3],
-                        ]) as usize;
-                        cursor += 4;
-                        sz
-                    } else {
-                        0
-                    };
-                    let is_keyframe = if has_flags && cursor + 4 <= sub.len() {
-                        let sf = u32::from_be_bytes([
-                            sub[cursor],
-                            sub[cursor + 1],
-                            sub[cursor + 2],
-                            sub[cursor + 3],
-                        ]);
-                        cursor += 4;
-                        (sf & 0x0001_0000) == 0
-                    } else {
-                        false
-                    };
-                    let cts_offset_ticks = if has_cts && cursor + 4 <= sub.len() {
-                        let c = i32::from_be_bytes([
-                            sub[cursor],
-                            sub[cursor + 1],
-                            sub[cursor + 2],
-                            sub[cursor + 3],
-                        ]);
-                        cursor += 4;
-                        c
-                    } else {
-                        0
-                    };
+                    let size = usize::try_from(size_u32).map_err(|_| MambaError::Muxer {
+                        detalle: "tamaño de muestra fuera de rango usize".to_owned(),
+                    })?;
                     samples.push(SampleMeta {
                         duration_ticks,
-                        size: sample_size,
-                        is_keyframe,
+                        size,
+                        is_keyframe: (sample_flags & 0x0001_0000) == 0,
                         cts_offset_ticks,
                     });
                 }
             }
             _ => {}
         }
-        pos += size;
+        pos += caja.total_len;
     }
-
+    if track_id == 0 {
+        return Err(MambaError::Muxer {
+            detalle: "traf sin track_id válido en tfhd al editar clip".to_owned(),
+        });
+    }
     Ok(ParsedTrafHeader {
         track_id,
         base_decode_time_ticks: tfdt,
@@ -1612,6 +1631,122 @@ mod tests {
             Some(usize::try_from(limite).unwrap_or(1)),
         );
         assert!(mem.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remix_rechaza_ganancia_real_y_no_muta_payload_de_pista_muteada() -> Result<(), MambaError> {
+        let clip = construir_fmp4_prueba(4)?;
+        let rechazo = exportar_fmp4_frame_exact_y_remix(
+            &clip,
+            Milliseconds(0),
+            Milliseconds(2_000),
+            &[TrackRemixGain {
+                track_index: 2,
+                gain_db: Decibels(-6.0),
+                muted: false,
+            }],
+            None,
+        );
+        assert!(matches!(
+            rechazo,
+            Err(MambaError::Validacion { campo, .. }) if campo == "track_gains"
+        ));
+
+        let mut out = Vec::new();
+        let res = exportar_fmp4_frame_exact_y_remix_streaming(
+            &mut Cursor::new(&clip),
+            &mut out,
+            Milliseconds(0),
+            Milliseconds(2_000),
+            &[TrackRemixGain {
+                track_index: 3,
+                gain_db: Decibels(-96.0),
+                muted: true,
+            }],
+            None,
+        )?;
+        assert!(res.audio_remixed);
+        let insp = inspeccionar_fmp4(&out)?;
+        let t3 = insp.tracks.iter().find(|t| t.track_id == 4);
+        assert_eq!(t3.map(|t| t.enabled), Some(false));
+        // El payload comprimido de las pistas no se toca: nunca queda relleno de ceros ni bytes mutados.
+        let mut lector_in = LectorFmp4Streaming::nuevo(Cursor::new(&clip))?;
+        let mut lector_out = LectorFmp4Streaming::nuevo(Cursor::new(&out))?;
+        let mut originales: Vec<Vec<u8>> = Vec::new();
+        if let Some(frag) = lector_in.siguiente_fragmento()?
+            && let Some(t) = frag.trafs.iter().find(|t| t.track_id == 4)
+        {
+            originales = t.samples.iter().map(|s| s.payload.clone()).collect();
+        }
+        let mut salida: Vec<Vec<u8>> = Vec::new();
+        while let Some(frag) = lector_out.siguiente_fragmento()? {
+            if let Some(t) = frag.trafs.iter().find(|t| t.track_id == 4) {
+                salida.extend(t.samples.iter().map(|s| s.payload.clone()));
+            }
+        }
+        assert!(!salida.is_empty());
+        assert_eq!(
+            &salida[..originales.len().min(salida.len())],
+            &originales[..originales.len().min(salida.len())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frame_exact_conserva_gop_completo_desde_idr_sin_forzar_keyframes() -> Result<(), MambaError>
+    {
+        let clip = construir_fmp4_prueba(4)?;
+        let res = exportar_fmp4_frame_exact_y_remix(
+            &clip,
+            Milliseconds(500),
+            Milliseconds(3_500),
+            &[],
+            None,
+        )?;
+        let insp = inspeccionar_fmp4(&res.bytes)?;
+        assert!(insp.timestamps_monotonicos());
+        let total_video: u32 = insp.complete_fragments.iter().map(|f| f.sample_count).sum();
+        // 30 fps: GOP 0..2s = 60 frames + 2.0..3.5s = 45 frames -> 105 frames, todos los de referencia.
+        assert_eq!(total_video, 105);
+        assert!(res.duration_ms.raw() >= 3_450);
+        let mut lector = LectorFmp4Streaming::nuevo(Cursor::new(&res.bytes))?;
+        let primero = lector
+            .siguiente_fragmento()?
+            .ok_or_else(|| MambaError::Muxer {
+                detalle: "export sin fragmentos".to_owned(),
+            })?;
+        let video = primero.video_traf().ok_or_else(|| MambaError::Muxer {
+            detalle: "export sin video".to_owned(),
+        })?;
+        assert_eq!(video.samples.len(), 60);
+        assert!(video.samples[0].is_keyframe);
+        assert!(video.samples[1..].iter().all(|s| !s.is_keyframe));
+        Ok(())
+    }
+
+    #[test]
+    fn stitch_rechaza_clip_sin_fragmentos_y_clip_vacio() -> Result<(), MambaError> {
+        let clip = construir_fmp4_prueba(2)?;
+        let pos_moof = clip
+            .windows(4)
+            .position(|w| w == b"moof")
+            .unwrap_or(clip.len());
+        // Recortar justo tras el init (ftyp+moov) deja un clip sin muestras.
+        let solo_init = &clip[..pos_moof.saturating_sub(4)];
+        let vacio: &[u8] = &[];
+        let mut readers: Vec<Box<dyn ReadSeek + '_>> = vec![
+            Box::new(Cursor::new(&clip)),
+            Box::new(Cursor::new(solo_init)),
+        ];
+        let mut out = Vec::new();
+        let res = unir_clips_fmp4_streaming(&mut readers, &mut out);
+        assert!(res.is_err());
+        assert!(out.is_empty());
+
+        let mut readers2: Vec<Box<dyn ReadSeek + '_>> =
+            vec![Box::new(Cursor::new(&clip)), Box::new(Cursor::new(vacio))];
+        assert!(unir_clips_fmp4_streaming(&mut readers2, &mut Vec::new()).is_err());
         Ok(())
     }
 

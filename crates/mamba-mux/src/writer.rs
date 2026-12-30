@@ -5,9 +5,10 @@
 //! (`Track 1 = Master Mix` + `Tracks 2..6 = Stems aislados`, AAC-LC u Opus) sincronizadas
 //! bajo un reloj base común en unidades [`Hns`] (`100 ns`).
 
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -25,6 +26,25 @@ use crate::boxes::{
     hns_a_ticks_con_escala, hns_duracion_a_ticks_u32, mp4_track_id_para_audio,
 };
 use crate::nal::{CodecInitData, ParameterSetCollector, normalizar_paquete};
+
+/// Cota dura de paquetes de audio pendientes por pista antes de forzar flush o error.
+const MAX_AUDIO_PENDIENTE_POR_PISTA: usize = 2048;
+/// Cota dura de cuadros de video pendientes dentro de un mismo GOP.
+const MAX_VIDEO_PENDIENTE: usize = 10_000;
+
+/// Escritor de archivo que sincroniza a disco (`sync_data`) en cada `flush`.
+struct EscritorDurable(BufWriter<File>);
+
+impl Write for EscritorDurable {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()?;
+        self.0.get_ref().sync_data()
+    }
+}
 
 /// Configuración del muxer Fragmented MP4 crash-safe (video + 0..=6 pistas de audio).
 #[derive(Debug, Clone)]
@@ -113,6 +133,7 @@ struct PendingAudioTrack {
     samples_written: u64,
     last_pts_ticks: u64,
     fragment_base_ticks: u64,
+    pending_duration_ticks: u64,
     pending_samples: Vec<FragmentSample>,
 }
 
@@ -125,6 +146,7 @@ impl PendingAudioTrack {
             samples_written: 0,
             last_pts_ticks: 0,
             fragment_base_ticks: 0,
+            pending_duration_ticks: 0,
             pending_samples: Vec::with_capacity(128),
         }
     }
@@ -248,12 +270,25 @@ impl<W: Write> Fmp4Muxer<W> {
         let cts_offset = i32::try_from(i128::from(pts_ticks) - i128::from(dts_ticks)).unwrap_or(0);
         let duration_ticks = hns_duracion_a_ticks_u32(packet.duration, self.cfg.fps);
 
-        let max_frag_ticks = hns_a_ticks(self.cfg.max_fragment_duration).max(1);
-        let debe_volcar_antes = !self.pending_samples.is_empty()
-            && (normalizado.is_keyframe
-                || self.fragment_duration_ticks >= max_frag_ticks.saturating_mul(2));
+        if self.stats.frames_written == 0
+            && self.pending_samples.is_empty()
+            && !normalizado.is_keyframe
+        {
+            return Err(MambaError::Validacion {
+                campo: "video".to_owned(),
+                detalle: "el primer fragmento fMP4 debe iniciar en un cuadro clave (IDR/IRAP)"
+                    .to_owned(),
+            });
+        }
+        if self.pending_samples.len() >= MAX_VIDEO_PENDIENTE {
+            return Err(MambaError::Muxer {
+                detalle: "el GOP de video excede la cota de muestras pendientes sin keyframe"
+                    .to_owned(),
+            });
+        }
 
-        if debe_volcar_antes {
+        // Un fragmento crash-safe solo puede cerrarse en un keyframe: nunca a mitad de GOP.
+        if !self.pending_samples.is_empty() && normalizado.is_keyframe {
             self.volcar_fragmento_pendiente()?;
         }
 
@@ -293,16 +328,36 @@ impl<W: Write> Fmp4Muxer<W> {
             }
         };
 
-        let track_state = self
+        let track_idx = self
             .audio_tracks
-            .iter_mut()
-            .find(|t| t.config.track == packet.track)
+            .iter()
+            .position(|t| t.config.track == packet.track)
             .ok_or_else(|| MambaError::Muxer {
                 detalle: format!(
                     "pista de audio {} no declarada en Fmp4MuxerConfig",
                     packet.track
                 ),
             })?;
+        let max_frag_ticks = hns_a_ticks(self.cfg.max_fragment_duration).max(1);
+        if self.pending_samples.is_empty()
+            && self
+                .audio_tracks
+                .iter()
+                .any(|t| t.pending_duration_ticks >= max_frag_ticks.saturating_mul(2))
+        {
+            self.volcar_fragmento_pendiente()?;
+        }
+        if self.audio_tracks[track_idx].pending_samples.len() >= MAX_AUDIO_PENDIENTE_POR_PISTA {
+            if self.pending_samples.is_empty() {
+                self.volcar_fragmento_pendiente()?;
+            } else {
+                return Err(MambaError::Muxer {
+                    detalle: "demasiados paquetes de audio pendientes sin keyframe de video"
+                        .to_owned(),
+                });
+            }
+        }
+        let track_state = &mut self.audio_tracks[track_idx];
 
         if !self.init_written
             && let Some(priv_data) = &packet.codec_private_data
@@ -346,6 +401,9 @@ impl<W: Write> Fmp4Muxer<W> {
             track_state.fragment_base_ticks = pts_ticks;
         }
         track_state.last_pts_ticks = pts_ticks;
+        track_state.pending_duration_ticks = track_state
+            .pending_duration_ticks
+            .saturating_add(u64::from(dur_ticks));
         track_state.pending_samples.push(FragmentSample {
             duration_ticks: dur_ticks,
             cts_offset_ticks: 0,
@@ -472,6 +530,7 @@ impl<W: Write> Fmp4Muxer<W> {
             audio.samples_written = audio.samples_written.saturating_add(count);
             audio_en_frag = audio_en_frag.saturating_add(count);
             audio.pending_samples.clear();
+            audio.pending_duration_ticks = 0;
         }
 
         self.stats.frames_written = self.stats.frames_written.saturating_add(frames_en_frag);
@@ -526,6 +585,7 @@ enum IoCommand {
 pub struct AsyncFmp4Muxer {
     tx: Option<SyncSender<IoCommand>>,
     worker: Option<JoinHandle<Result<MuxStats, MambaError>>>,
+    rutas: Option<(PathBuf, PathBuf)>,
 }
 
 impl AsyncFmp4Muxer {
@@ -537,12 +597,17 @@ impl AsyncFmp4Muxer {
                 source,
             })?;
         }
-        let file = File::create(path).map_err(|source| MambaError::Io {
-            contexto: format!("crear archivo fMP4 {}", path.display()),
+        let mut parte_os = OsString::from(path.as_os_str());
+        parte_os.push(".mamba.part");
+        let parte = PathBuf::from(parte_os);
+        let file = File::create(&parte).map_err(|source| MambaError::Io {
+            contexto: format!("crear archivo temporal fMP4 {}", parte.display()),
             source,
         })?;
-        let writer = BufWriter::with_capacity(256 * 1024, file);
-        Self::con_writer(writer, cfg)
+        let writer = EscritorDurable(BufWriter::with_capacity(256 * 1024, file));
+        let mut muxer = Self::con_writer(writer, cfg)?;
+        muxer.rutas = Some((parte, path.to_path_buf()));
+        Ok(muxer)
     }
 
     /// Inicia el muxer asíncrono sobre cualquier destino [`Write`] + [`Send`] (útil en tests).
@@ -585,6 +650,7 @@ impl AsyncFmp4Muxer {
         Ok(Self {
             tx: Some(tx),
             worker: Some(worker),
+            rutas: None,
         })
     }
 
@@ -655,9 +721,20 @@ impl AsyncFmp4Muxer {
         let handle = self.worker.take().ok_or_else(|| MambaError::Muxer {
             detalle: "el hilo del muxer ya fue unido".to_owned(),
         })?;
-        handle.join().map_err(|_| MambaError::Muxer {
-            detalle: "fallo inesperado al esperar la finalización del hilo I/O fMP4".to_owned(),
-        })?
+        let stats = handle.join().map_err(|_| MambaError::Muxer {
+            detalle: "fallo inesperado al esperar la finalizacion del hilo I/O fMP4".to_owned(),
+        })??;
+        if let Some((parte, final_path)) = self.rutas.take() {
+            std::fs::rename(&parte, &final_path).map_err(|source| MambaError::Io {
+                contexto: format!(
+                    "renombrar {} a {} tras sincronizar",
+                    parte.display(),
+                    final_path.display()
+                ),
+                source,
+            })?;
+        }
+        Ok(stats)
     }
 }
 
@@ -875,6 +952,66 @@ mod tests {
         let res = Fmp4MuxerConfig::estandar(1920, 1080, 60, VideoCodec::H264)
             .con_pistas_audio(solo_track_2);
         assert!(res.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rechaza_primer_cuadro_no_keyframe() -> Result<(), MambaError> {
+        let cfg = Fmp4MuxerConfig::estandar(1280, 720, 60, VideoCodec::H264);
+        let mut muxer = Fmp4Muxer::nuevo(Cursor::new(Vec::new()), cfg)?;
+        let pkts = generar_paquetes_h264(2, 60, 2);
+        let no_kf = EncodedVideoPacket {
+            is_keyframe: false,
+            data: paquete_sintetico_h264(false, 1),
+            ..pkts[1].clone()
+        };
+        let res = muxer.escribir_paquete(&no_kf);
+        assert!(matches!(res, Err(MambaError::Validacion { campo, .. }) if campo == "video"));
+        Ok(())
+    }
+
+    #[test]
+    fn muxer_asincrono_usa_mamba_part_durable_y_renombra_al_finalizar() -> Result<(), MambaError> {
+        let dir = std::env::temp_dir().join(format!("mamba_mux_part_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archivo = dir.join("prueba_part.mp4");
+        let parte = dir.join("prueba_part.mp4.mamba.part");
+        let cfg = Fmp4MuxerConfig::estandar(1280, 720, 60, VideoCodec::H264);
+        let muxer = AsyncFmp4Muxer::crear_archivo(&archivo, cfg)?;
+        for pkt in generar_paquetes_h264(240, 60, 2) {
+            muxer.enviar_bloqueante(pkt)?;
+        }
+        // Mientras el muxer está activo solo existe el archivo temporal.
+        assert!(parte.exists());
+        assert!(!archivo.exists());
+        let stats = muxer.finalizar()?;
+        assert_eq!(stats.fragments_written, 2);
+        assert!(archivo.exists());
+        assert!(!parte.exists());
+
+        // Simulación de crash: sin finalizar, el `.mamba.part` queda recuperable e inspeccionable.
+        let archivo2 = dir.join("prueba_crash.mp4");
+        let parte2 = dir.join("prueba_crash.mp4.mamba.part");
+        {
+            let muxer2 = AsyncFmp4Muxer::crear_archivo(
+                &archivo2,
+                Fmp4MuxerConfig::estandar(1280, 720, 60, VideoCodec::H264),
+            )?;
+            for pkt in generar_paquetes_h264(240, 60, 2) {
+                muxer2.enviar_bloqueante(pkt)?;
+            }
+            std::mem::drop(muxer2);
+        }
+        assert!(parte2.exists());
+        assert!(!archivo2.exists());
+        let bytes = std::fs::read(&parte2).map_err(|source| MambaError::Io {
+            contexto: "leer .mamba.part tras crash simulado".to_owned(),
+            source,
+        })?;
+        let insp = inspeccionar_fmp4(&bytes)?;
+        assert!(insp.has_ftyp && insp.has_moov);
+        assert!(insp.playable_duration_ms() >= 3_900);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

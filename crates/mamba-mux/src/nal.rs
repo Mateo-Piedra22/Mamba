@@ -49,6 +49,7 @@ pub struct ParameterSetCollector {
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     av1_seq: Option<Vec<u8>>,
+    conflicto: Option<&'static str>,
 }
 
 impl ParameterSetCollector {
@@ -70,6 +71,11 @@ impl ParameterSetCollector {
             }
             VideoCodec::Av1 => {
                 if let Some(seq) = extraer_av1_sequence_header_obu(data) {
+                    if let Some(previo) = &self.av1_seq
+                        && previo != &seq
+                    {
+                        self.conflicto = Some("secuencia AV1 cambió en mitad del archivo");
+                    }
                     self.av1_seq = Some(seq);
                 }
             }
@@ -79,6 +85,9 @@ impl ParameterSetCollector {
     /// Intenta producir el [`CodecInitData`] completo para el codec dado.
     #[must_use]
     pub fn construir_init(&self, codec: VideoCodec) -> Option<CodecInitData> {
+        if self.conflicto.is_some() {
+            return None;
+        }
         match codec {
             VideoCodec::H264 => Some(CodecInitData::Avc {
                 sps: self.sps.clone()?,
@@ -95,13 +104,44 @@ impl ParameterSetCollector {
         }
     }
 
+    /// Indica si llegó un parameter set distinto al ya fijado en el `stsd`.
+    #[must_use]
+    pub fn conflicto_parameter_sets(&self) -> Option<&'static str> {
+        self.conflicto
+    }
+
+    fn fijar_sin_cambio(
+        destino: &mut Option<Vec<u8>>,
+        valor: &[u8],
+        conflicto: &mut Option<&'static str>,
+        etiqueta: &'static str,
+    ) {
+        if let Some(previo) = destino {
+            if previo.as_slice() != valor {
+                *conflicto = Some(etiqueta);
+            }
+        } else {
+            *destino = Some(valor.to_vec());
+        }
+    }
+
     fn absorber_nalu_h264(&mut self, nalu: &[u8]) {
         if let Some(&first) = nalu.first() {
             let nal_type = first & 0x1F;
             if nal_type == 7 && nalu.len() >= 4 {
-                self.sps = Some(nalu.to_vec());
+                Self::fijar_sin_cambio(
+                    &mut self.sps,
+                    nalu,
+                    &mut self.conflicto,
+                    "SPS H.264 cambió en caliente",
+                );
             } else if nal_type == 8 && !nalu.is_empty() {
-                self.pps = Some(nalu.to_vec());
+                Self::fijar_sin_cambio(
+                    &mut self.pps,
+                    nalu,
+                    &mut self.conflicto,
+                    "PPS H.264 cambió en caliente",
+                );
             }
         }
     }
@@ -110,9 +150,24 @@ impl ParameterSetCollector {
         if let Some(&first) = nalu.first() {
             let nal_type = (first >> 1) & 0x3F;
             match nal_type {
-                32 if nalu.len() >= 2 => self.vps = Some(nalu.to_vec()),
-                33 if nalu.len() >= 2 => self.sps = Some(nalu.to_vec()),
-                34 if nalu.len() >= 2 => self.pps = Some(nalu.to_vec()),
+                32 if nalu.len() >= 2 => Self::fijar_sin_cambio(
+                    &mut self.vps,
+                    nalu,
+                    &mut self.conflicto,
+                    "VPS HEVC cambió en caliente",
+                ),
+                33 if nalu.len() >= 2 => Self::fijar_sin_cambio(
+                    &mut self.sps,
+                    nalu,
+                    &mut self.conflicto,
+                    "SPS HEVC cambió en caliente",
+                ),
+                34 if nalu.len() >= 2 => Self::fijar_sin_cambio(
+                    &mut self.pps,
+                    nalu,
+                    &mut self.conflicto,
+                    "PPS HEVC cambió en caliente",
+                ),
                 _ => {}
             }
         }
@@ -136,6 +191,13 @@ pub fn normalizar_paquete(
     if let Some(priv_data) = codec_private_data {
         collector.absorber_private_data(codec, priv_data);
     }
+    if let Some(motivo) = collector.conflicto {
+        return Err(MambaError::Muxer {
+            detalle: format!(
+                "parameter sets incompatibles: {motivo}; se requiere iniciar un archivo nuevo"
+            ),
+        });
+    }
 
     match codec {
         VideoCodec::H264 => normalizar_h264(raw_data, hint_keyframe, collector),
@@ -144,25 +206,30 @@ pub fn normalizar_paquete(
     }
 }
 
+fn es_annex_b(data: &[u8]) -> bool {
+    buscar_start_code(data, 0).is_some()
+}
+
 fn normalizar_h264(
     raw_data: &[u8],
     hint_keyframe: bool,
     collector: &mut ParameterSetCollector,
 ) -> Result<NormalizedSample, MambaError> {
-    let nalus = iter_annex_b_nalus(raw_data);
-    if nalus.is_empty() {
-        // Si ya viene en formato length-prefixed AVCC, lo preservamos intacto
+    if !es_annex_b(raw_data) {
+        let (payload, keyframe_avcc) = preservar_avcc_o_nal(raw_data, VideoCodec::H264)?;
         return Ok(NormalizedSample {
-            payload: raw_data.to_vec(),
-            is_keyframe: hint_keyframe,
+            payload,
+            is_keyframe: hint_keyframe || keyframe_avcc,
             discovered_init: collector.construir_init(VideoCodec::H264),
         });
     }
 
     let mut payload = Vec::with_capacity(raw_data.len() + 16);
     let mut is_keyframe = hint_keyframe;
+    let mut tuvo_slice = false;
+    let mut parameter_sets: Vec<&[u8]> = Vec::new();
 
-    for nalu in nalus {
+    for nalu in iter_annex_b_nalus(raw_data) {
         if nalu.is_empty() {
             continue;
         }
@@ -171,19 +238,24 @@ fn normalizar_h264(
         if nal_type == 5 {
             is_keyframe = true;
         }
-        // Omitimos Access Unit Delimiter (9), SPS (7) y PPS (8) dentro de mdat
-        // cuando hay slices reales; se escriben en `avcC` de `stsd`.
         if matches!(nal_type, 7..=9) {
+            parameter_sets.push(nalu);
             continue;
         }
+        tuvo_slice = true;
         escribir_nalu_length_prefixed(&mut payload, nalu)?;
     }
 
-    if payload.is_empty() {
-        // Caso límite: paquete que contenía únicamente parameter sets
-        for nalu in iter_annex_b_nalus(raw_data) {
+    if !tuvo_slice {
+        // Paquete con solo parameter sets: los conservamos en mdat para no perder el acceso inicial.
+        for nalu in parameter_sets {
             escribir_nalu_length_prefixed(&mut payload, nalu)?;
         }
+    }
+    if let Some(motivo) = collector.conflicto {
+        return Err(MambaError::Muxer {
+            detalle: format!("parameter sets incompatibles: {motivo}"),
+        });
     }
 
     Ok(NormalizedSample {
@@ -198,19 +270,21 @@ fn normalizar_hevc(
     hint_keyframe: bool,
     collector: &mut ParameterSetCollector,
 ) -> Result<NormalizedSample, MambaError> {
-    let nalus = iter_annex_b_nalus(raw_data);
-    if nalus.is_empty() {
+    if !es_annex_b(raw_data) {
+        let (payload, keyframe_avcc) = preservar_avcc_o_nal(raw_data, VideoCodec::Hevc)?;
         return Ok(NormalizedSample {
-            payload: raw_data.to_vec(),
-            is_keyframe: hint_keyframe,
+            payload,
+            is_keyframe: hint_keyframe || keyframe_avcc,
             discovered_init: collector.construir_init(VideoCodec::Hevc),
         });
     }
 
     let mut payload = Vec::with_capacity(raw_data.len() + 16);
     let mut is_keyframe = hint_keyframe;
+    let mut tuvo_slice = false;
+    let mut parameter_sets: Vec<&[u8]> = Vec::new();
 
-    for nalu in nalus {
+    for nalu in iter_annex_b_nalus(raw_data) {
         if nalu.is_empty() {
             continue;
         }
@@ -220,15 +294,21 @@ fn normalizar_hevc(
             is_keyframe = true;
         }
         if matches!(nal_type, 32..=35) {
+            parameter_sets.push(nalu);
             continue;
         }
+        tuvo_slice = true;
         escribir_nalu_length_prefixed(&mut payload, nalu)?;
     }
-
-    if payload.is_empty() {
-        for nalu in iter_annex_b_nalus(raw_data) {
+    if !tuvo_slice {
+        for nalu in parameter_sets {
             escribir_nalu_length_prefixed(&mut payload, nalu)?;
         }
+    }
+    if let Some(motivo) = collector.conflicto {
+        return Err(MambaError::Muxer {
+            detalle: format!("parameter sets incompatibles: {motivo}"),
+        });
     }
 
     Ok(NormalizedSample {
@@ -243,17 +323,84 @@ fn normalizar_av1(
     hint_keyframe: bool,
     collector: &mut ParameterSetCollector,
 ) -> Result<NormalizedSample, MambaError> {
-    let has_seq_hdr = if let Some(seq) = extraer_av1_sequence_header_obu(raw_data) {
+    if let Some(seq) = extraer_av1_sequence_header_obu(raw_data) {
+        if let Some(previo) = &collector.av1_seq
+            && previo != &seq
+        {
+            collector.conflicto = Some("secuencia AV1 cambió en caliente");
+            return Err(MambaError::Muxer {
+                detalle:
+                    "secuencia AV1 incompatible en mitad del archivo; se requiere un archivo nuevo"
+                        .to_owned(),
+            });
+        }
         collector.av1_seq = Some(seq);
-        true
-    } else {
-        false
-    };
+    }
+    let keyframe_obu = av1_tiene_frame_keyframe(raw_data);
     Ok(NormalizedSample {
         payload: raw_data.to_vec(),
-        is_keyframe: hint_keyframe || has_seq_hdr,
+        is_keyframe: hint_keyframe || keyframe_obu,
         discovered_init: collector.construir_init(VideoCodec::Av1),
     })
+}
+
+fn preservar_avcc_o_nal(raw: &[u8], codec: VideoCodec) -> Result<(Vec<u8>, bool), MambaError> {
+    if avcc_valido(raw, codec) {
+        let key = avcc_contiene_keyframe(raw, codec);
+        return Ok((raw.to_vec(), key));
+    }
+    let mut out = Vec::with_capacity(raw.len() + 4);
+    escribir_nalu_length_prefixed(&mut out, raw)?;
+    Ok((out, false))
+}
+
+fn avcc_longitud_nalus(data: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < data.len() {
+        if pos + 4 > data.len() {
+            return None;
+        }
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos = pos.checked_add(4)?;
+        if len == 0 || pos.checked_add(len)? > data.len() {
+            return None;
+        }
+        pos += len;
+        count += 1;
+    }
+    Some(count)
+}
+
+fn avcc_valido(data: &[u8], _codec: VideoCodec) -> bool {
+    avcc_longitud_nalus(data).is_some_and(|count| count > 0)
+}
+
+fn avcc_contiene_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        let Some(end) = pos.checked_add(len) else {
+            return false;
+        };
+        if len == 0 || end > data.len() {
+            return false;
+        }
+        let header = data[pos];
+        let key = match codec {
+            VideoCodec::H264 => (header & 0x1F) == 5,
+            VideoCodec::Hevc => (16..=21).contains(&((header >> 1) & 0x3F)),
+            VideoCodec::Av1 => false,
+        };
+        if key {
+            return true;
+        }
+        pos = end;
+    }
+    false
 }
 
 fn escribir_nalu_length_prefixed(dst: &mut Vec<u8>, nalu: &[u8]) -> Result<(), MambaError> {
@@ -265,41 +412,103 @@ fn escribir_nalu_length_prefixed(dst: &mut Vec<u8>, nalu: &[u8]) -> Result<(), M
     Ok(())
 }
 
-/// Divide un buffer Annex-B (`00 00 01` o `00 00 00 01`) en slices individuales de NALUs.
-#[must_use]
-pub fn iter_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0usize;
-
+fn buscar_start_code(data: &[u8], desde: usize) -> Option<(usize, usize)> {
+    let mut i = desde;
     while i + 2 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 {
             if data[i + 2] == 1 {
-                starts.push((i, i + 3));
-                i += 3;
-                continue;
+                return Some((i, i + 3));
             }
             if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, i + 4));
-                i += 4;
-                continue;
+                return Some((i, i + 4));
             }
         }
         i += 1;
     }
+    None
+}
 
-    let mut nalus = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let (_, payload_start) = starts[idx];
-        let payload_end = if idx + 1 < starts.len() {
-            starts[idx + 1].0
-        } else {
-            data.len()
-        };
-        if payload_start < payload_end {
-            nalus.push(&data[payload_start..payload_end]);
+/// Iterador sin alocaciones sobre NALUs Annex-B (`00 00 01` / `00 00 00 01`).
+#[derive(Debug, Clone)]
+pub struct AnnexBNalus<'a> {
+    data: &'a [u8],
+    desde: usize,
+}
+
+impl<'a> Iterator for AnnexBNalus<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (_, payload_start) = buscar_start_code(self.data, self.desde)?;
+            let next_start = buscar_start_code(self.data, payload_start);
+            let payload_end = next_start.map_or(self.data.len(), |(idx, _)| idx);
+            self.desde = payload_end;
+            if payload_start < payload_end {
+                return Some(&self.data[payload_start..payload_end]);
+            }
+            next_start?;
         }
     }
-    nalus
+}
+
+/// Divide un buffer Annex-B (`00 00 01` o `00 00 00 01`) en slices individuales de NALUs.
+#[must_use]
+pub fn iter_annex_b_nalus(data: &[u8]) -> AnnexBNalus<'_> {
+    AnnexBNalus { data, desde: 0 }
+}
+
+fn av1_tiene_frame_keyframe(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let header = data[pos];
+        pos += 1;
+        if (header & 0x80) != 0 {
+            return false;
+        }
+        let obu_type = (header >> 3) & 0x0F;
+        let has_extension = (header & 0x04) != 0;
+        let has_size_field = (header & 0x02) != 0;
+        if has_extension {
+            if pos >= data.len() {
+                return false;
+            }
+            pos += 1;
+        }
+        let payload_len = if has_size_field {
+            let Some((len, consumed)) = leer_leb128(&data[pos..]) else {
+                return false;
+            };
+            pos = match pos.checked_add(consumed) {
+                Some(v) => v,
+                None => return false,
+            };
+            len
+        } else {
+            match data.len().checked_sub(pos) {
+                Some(v) => v,
+                None => return false,
+            }
+        };
+        let Some(end) = pos.checked_add(payload_len) else {
+            return false;
+        };
+        if end > data.len() {
+            return false;
+        }
+        if matches!(obu_type, 3 | 6) && payload_len > 0 {
+            let first = data[pos];
+            let show_existing = (first & 0x80) != 0;
+            if !show_existing {
+                let frame_type = (first >> 5) & 0x03;
+                if frame_type == 0 {
+                    return true;
+                }
+            }
+        }
+        pos = end;
+    }
+    false
 }
 
 /// Extrae el primer Sequence Header OBU (`obu_type == 1`) con campo de tamaño presente.
@@ -388,25 +597,163 @@ pub fn construir_avcc(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, MambaError> {
     Ok(out)
 }
 
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit: 0 }
+    }
+
+    fn read_bits(&mut self, count: u32) -> Option<u64> {
+        if count > 64 {
+            return None;
+        }
+        let total_bits = self.data.len().checked_mul(8)?;
+        let end = self.bit.checked_add(count as usize)?;
+        if end > total_bits {
+            return None;
+        }
+        let mut value = 0u64;
+        for _ in 0..count {
+            let byte = *self.data.get(self.bit / 8)?;
+            let shift = 7 - (self.bit % 8);
+            value = (value << 1) | u64::from((byte >> shift) & 1);
+            self.bit += 1;
+        }
+        Some(value)
+    }
+
+    fn skip_bits(&mut self, count: u32) -> Option<()> {
+        let total_bits = self.data.len().checked_mul(8)?;
+        let end = self.bit.checked_add(count as usize)?;
+        if end > total_bits {
+            return None;
+        }
+        self.bit = end;
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0u32;
+        while self.read_bits(1)? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return None;
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        let base = (1u64 << leading_zeros) - 1;
+        u32::try_from(base + suffix).ok()
+    }
+}
+
+fn rbsp_sin_epb(ebsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ebsp.len());
+    let mut zeros = 0usize;
+    for &byte in ebsp {
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(byte);
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+struct HevcSpsInfo {
+    profile_space: u8,
+    tier: u8,
+    profile_idc: u8,
+    compatibility: u32,
+    constraint: u64,
+    level_idc: u8,
+    chroma_format: u8,
+    bit_depth_luma_minus8: u8,
+    bit_depth_chroma_minus8: u8,
+}
+
+fn parsear_sps_hevc(sps: &[u8]) -> Option<HevcSpsInfo> {
+    if sps.len() < 4 {
+        return None;
+    }
+    let rbsp = rbsp_sin_epb(&sps[2..]);
+    let mut br = BitReader::new(&rbsp);
+    let _vps_id = br.read_bits(4)?;
+    let max_sub_layers_minus1 = br.read_bits(3)?;
+    let _nesting = br.read_bits(1)?;
+    let profile_space = u8::try_from(br.read_bits(2)?).ok()?;
+    let tier = u8::try_from(br.read_bits(1)?).ok()?;
+    let profile_idc = u8::try_from(br.read_bits(5)?).ok()?;
+    let compatibility = u32::try_from(br.read_bits(32)?).ok()?;
+    let constraint = br.read_bits(48)?;
+    let level_idc = u8::try_from(br.read_bits(8)?).ok()?;
+    if max_sub_layers_minus1 != 0 {
+        // Con capas temporales adicionales el PT L tiene flags extra; no arriesgamos hvcC inválido.
+        return None;
+    }
+    let _sps_id = br.read_ue()?;
+    let chroma_format = u8::try_from(br.read_ue()?.min(3)).ok()?;
+    if chroma_format == 3 {
+        let _separate_planes = br.read_bits(1)?;
+    }
+    let _width = br.read_ue()?;
+    let _height = br.read_ue()?;
+    let conformance = br.read_bits(1)?;
+    if conformance != 0 {
+        for _ in 0..4 {
+            let _ = br.read_ue()?;
+        }
+    }
+    let bit_depth_luma_minus8 = u8::try_from(br.read_ue()?.min(7)).ok()?;
+    let bit_depth_chroma_minus8 = u8::try_from(br.read_ue()?.min(7)).ok()?;
+    Some(HevcSpsInfo {
+        profile_space,
+        tier,
+        profile_idc,
+        compatibility,
+        constraint,
+        level_idc,
+        chroma_format,
+        bit_depth_luma_minus8,
+        bit_depth_chroma_minus8,
+    })
+}
+
 /// Construye el payload binario de `hvcC` (`HEVCDecoderConfigurationRecord`, ISO/IEC 14496-15).
 pub fn construir_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, MambaError> {
-    if vps.len() < 2 || sps.len() < 2 || pps.len() < 2 {
+    if vps.len() < 2 || sps.len() < 4 || pps.len() < 2 {
         return Err(MambaError::Muxer {
             detalle: "VPS/SPS/PPS inválidos para construir el registro hvcC de HEVC".to_owned(),
         });
     }
+    let info = parsear_sps_hevc(sps).ok_or_else(|| MambaError::Muxer {
+        detalle: "no se pudo derivar perfil/bit depth del SPS HEVC para hvcC".to_owned(),
+    })?;
 
     let mut out = Vec::with_capacity(38 + vps.len() + sps.len() + pps.len());
     out.push(1); // configurationVersion
-    out.push(0x01); // general_profile_space=0, tier=0, profile_idc=1 (Main)
-    out.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]); // general_profile_compatibility_flags
-    out.extend_from_slice(&[0xB0, 0x00, 0x00, 0x00, 0x00, 0x00]); // constraint_indicator_flags
-    out.push(120); // general_level_idc (4.0)
+    out.push((info.profile_space << 6) | (info.tier << 5) | (info.profile_idc & 0x1F));
+    out.extend_from_slice(&info.compatibility.to_be_bytes());
+    for shift in [40u32, 32, 24, 16, 8, 0] {
+        out.push(u8::try_from((info.constraint >> shift) & 0xFF).unwrap_or(0));
+    }
+    out.push(info.level_idc);
     out.extend_from_slice(&[0xF0, 0x00]); // min_spatial_segmentation_idc
     out.push(0xFC); // parallelismType
-    out.push(0xFD); // chromaFormat = 1 (4:2:0)
-    out.push(0xF8); // bitDepthLumaMinus8 = 0
-    out.push(0xF8); // bitDepthChromaMinus8 = 0
+    out.push(0xFC | (info.chroma_format & 0x03));
+    out.push(0xF8 | (info.bit_depth_luma_minus8 & 0x07));
+    out.push(0xF8 | (info.bit_depth_chroma_minus8 & 0x07));
     out.extend_from_slice(&[0x00, 0x00]); // avgFrameRate
     out.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
     out.push(3); // numOfArrays (VPS, SPS, PPS)
@@ -424,13 +771,187 @@ pub fn construir_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, Mam
     Ok(out)
 }
 
-/// Construye el payload binario de `av1C` (`AV1CodecConfigurationRecord`).
+struct Av1SequenceInfo {
+    profile: u8,
+    level: u8,
+    tier: u8,
+    high_bitdepth: bool,
+    twelve_bit: bool,
+    mono_chrome: bool,
+    subsampling_x: bool,
+    subsampling_y: bool,
+}
+
+fn payload_sequence_header_av1(obu: &[u8]) -> Option<&[u8]> {
+    let header = *obu.first()?;
+    if (header & 0x80) != 0 {
+        return None;
+    }
+    let has_extension = (header & 0x04) != 0;
+    let has_size_field = (header & 0x02) != 0;
+    let mut pos = 1usize;
+    if has_extension {
+        pos += 1;
+    }
+    if has_size_field {
+        let (len, consumed) = leer_leb128(obu.get(pos..)?)?;
+        pos = pos.checked_add(consumed)?;
+        let end = pos.checked_add(len)?;
+        obu.get(pos..end)
+    } else {
+        obu.get(pos..)
+    }
+}
+
+fn parsear_sequence_header_av1(obu: &[u8]) -> Option<Av1SequenceInfo> {
+    let payload = payload_sequence_header_av1(obu)?;
+    let mut br = BitReader::new(payload);
+    let profile = u8::try_from(br.read_bits(3)?).ok()?;
+    let _still_picture = br.read_bits(1)?;
+    let reduced = br.read_bits(1)? != 0;
+    let mut level = 0u8;
+    let mut tier = 0u8;
+    if reduced {
+        level = u8::try_from(br.read_bits(5)?).ok()?;
+    } else {
+        let timing_info = br.read_bits(1)? != 0;
+        if timing_info {
+            let _num_units = br.read_bits(32)?;
+            let _time_scale = br.read_bits(32)?;
+            let equal_picture = br.read_bits(1)? != 0;
+            if equal_picture {
+                return None;
+            }
+        }
+        let decoder_model = br.read_bits(1)? != 0;
+        if decoder_model {
+            let _buffer_delay_len = br.read_bits(5)?;
+            let _num_units = br.read_bits(32)?;
+            let _buffer_removal_len = br.read_bits(5)?;
+            let _frame_presentation_len = br.read_bits(5)?;
+        }
+        let initial_delay = br.read_bits(1)? != 0;
+        let operating_points = br.read_bits(5)? as usize;
+        if operating_points > 31 {
+            return None;
+        }
+        for idx in 0..=operating_points {
+            let _op_idc = br.read_bits(12)?;
+            let op_level = u8::try_from(br.read_bits(5)?).ok()?;
+            let op_tier = if op_level > 7 {
+                u8::try_from(br.read_bits(1)?).ok()?
+            } else {
+                0
+            };
+            if idx == 0 {
+                level = op_level;
+                tier = op_tier;
+            }
+            if decoder_model && br.read_bits(1)? != 0 {
+                return None;
+            }
+            if initial_delay && br.read_bits(1)? != 0 {
+                let _delay_minus1 = br.read_bits(4)?;
+            }
+        }
+    }
+    let width_bits = br.read_bits(4)? + 1;
+    let height_bits = br.read_bits(4)? + 1;
+    if width_bits > 16 || height_bits > 16 {
+        return None;
+    }
+    br.skip_bits(u32::try_from(width_bits).ok()?)?;
+    br.skip_bits(u32::try_from(height_bits).ok()?)?;
+    let frame_id_numbers = if reduced {
+        false
+    } else {
+        br.read_bits(1)? != 0
+    };
+    if frame_id_numbers {
+        br.skip_bits(7)?;
+    }
+    br.skip_bits(3)?; // use_128x128_superblock, enable_filter_intra, enable_intra_edge_filter
+    if !reduced {
+        br.skip_bits(4)?; // interintra, masked, warped, dual
+        let order_hint = br.read_bits(1)? != 0;
+        if order_hint {
+            br.skip_bits(2)?;
+        }
+        let choose_tools = br.read_bits(1)? != 0;
+        let force_tools = if choose_tools { 2 } else { br.read_bits(1)? };
+        if force_tools > 0 && br.read_bits(1)? == 0 {
+            br.skip_bits(1)?;
+        }
+        if order_hint {
+            br.skip_bits(3)?;
+        }
+    }
+    br.skip_bits(3)?; // enable_superres, enable_cdef, enable_restoration
+
+    let high_bitdepth = br.read_bits(1)? != 0;
+    let twelve_bit = profile == 2 && high_bitdepth && br.read_bits(1)? != 0;
+    let mono_chrome = profile != 1 && br.read_bits(1)? != 0;
+    let color_description = br.read_bits(1)? != 0;
+    if color_description {
+        br.skip_bits(24)?;
+    }
+    let (subsampling_x, subsampling_y) = if mono_chrome {
+        let _range = br.read_bits(1)?;
+        (true, true)
+    } else {
+        let _range = br.read_bits(1)?;
+        if profile == 0 {
+            (true, true)
+        } else if profile == 1 {
+            (false, false)
+        } else if twelve_bit {
+            let sx = br.read_bits(1)? != 0;
+            let sy = if sx { br.read_bits(1)? != 0 } else { false };
+            (sx, sy)
+        } else {
+            (true, false)
+        }
+    };
+    if subsampling_x && subsampling_y {
+        let _chroma_sample_pos = br.read_bits(2)?;
+    }
+
+    Some(Av1SequenceInfo {
+        profile,
+        level,
+        tier,
+        high_bitdepth,
+        twelve_bit,
+        mono_chrome,
+        subsampling_x,
+        subsampling_y,
+    })
+}
+
+/// Construye el payload binario de `av1C` (`AV1CodecConfigurationRecord`) derivado del bitstream.
 #[must_use]
 pub fn construir_av1c(sequence_header_obu: &[u8]) -> Vec<u8> {
+    let info = parsear_sequence_header_av1(sequence_header_obu).unwrap_or(Av1SequenceInfo {
+        profile: 0,
+        level: 8,
+        tier: 0,
+        high_bitdepth: false,
+        twelve_bit: false,
+        mono_chrome: false,
+        subsampling_x: true,
+        subsampling_y: true,
+    });
     let mut out = Vec::with_capacity(4 + sequence_header_obu.len());
     out.push(0x81); // marker=1, version=1
-    out.push(0x08); // seq_profile=0 (Main), seq_level_idx_0=8 (4.0)
-    out.push(0x0C); // seq_tier_0=0, high_bitdepth=0, twelve_bit=0, mono=0, subsampling_x=1, subsampling_y=1
+    out.push(((info.profile & 0x07) << 5) | (info.level & 0x1F));
+    out.push(
+        ((info.tier & 0x01) << 7)
+            | (u8::from(info.high_bitdepth) << 6)
+            | (u8::from(info.twelve_bit) << 5)
+            | (u8::from(info.mono_chrome) << 4)
+            | (u8::from(info.subsampling_x) << 3)
+            | (u8::from(info.subsampling_y) << 2),
+    );
     out.push(0x00); // initial_presentation_delay_present=0
     out.extend_from_slice(sequence_header_obu);
     out

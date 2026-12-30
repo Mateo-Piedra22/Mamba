@@ -401,7 +401,7 @@ fn escribir_tkhd_audio(dst: &mut Vec<u8>, track_id: u32, flags: u32) {
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&[0u8; 8]);
     body.extend_from_slice(&0i16.to_be_bytes()); // layer
-    body.extend_from_slice(&1i16.to_be_bytes()); // alternate_group = 1 (pistas alternativas de audio)
+    body.extend_from_slice(&0i16.to_be_bytes()); // alternate_group = 0: stems visibles/activables en paralelo
     body.extend_from_slice(&0x0100i16.to_be_bytes()); // volume = 1.0 (8.8 fixed)
     body.extend_from_slice(&0u16.to_be_bytes());
     escribir_matriz_identidad(&mut body);
@@ -783,18 +783,34 @@ fn escribir_matriz_identidad(dst: &mut Vec<u8>) {
 }
 
 fn escribir_box(dst: &mut Vec<u8>, fourcc: &[u8; 4], body: &[u8]) {
-    let size = u32::try_from(body.len() + 8).unwrap_or(u32::MAX);
-    dst.extend_from_slice(&size.to_be_bytes());
-    dst.extend_from_slice(fourcc);
+    let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let normal = body_len.saturating_add(8);
+    if normal <= u64::from(u32::MAX) {
+        dst.extend_from_slice(&(normal as u32).to_be_bytes());
+        dst.extend_from_slice(fourcc);
+    } else {
+        // Box con largesize de 64 bits (ISO/IEC 14496-12): size=1 + tipo + 8 bytes de tamaño.
+        dst.extend_from_slice(&1u32.to_be_bytes());
+        dst.extend_from_slice(fourcc);
+        dst.extend_from_slice(&body_len.saturating_add(16).to_be_bytes());
+    }
     dst.extend_from_slice(body);
 }
 
 fn escribir_full_box(dst: &mut Vec<u8>, fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) {
-    let size = u32::try_from(body.len() + 12).unwrap_or(u32::MAX);
+    let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let normal = body_len.saturating_add(12);
     let vf = (u32::from(version) << 24) | (flags & 0x00FF_FFFF);
-    dst.extend_from_slice(&size.to_be_bytes());
-    dst.extend_from_slice(fourcc);
-    dst.extend_from_slice(&vf.to_be_bytes());
+    if normal <= u64::from(u32::MAX) {
+        dst.extend_from_slice(&(normal as u32).to_be_bytes());
+        dst.extend_from_slice(fourcc);
+        dst.extend_from_slice(&vf.to_be_bytes());
+    } else {
+        dst.extend_from_slice(&1u32.to_be_bytes());
+        dst.extend_from_slice(fourcc);
+        dst.extend_from_slice(&body_len.saturating_add(20).to_be_bytes());
+        dst.extend_from_slice(&vf.to_be_bytes());
+    }
     dst.extend_from_slice(body);
 }
 
