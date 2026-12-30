@@ -528,7 +528,7 @@ fn leer_version_windows_legible() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mamba_common::ipc::{DaemonMode, FivemAudioMode, TrayState};
+    use mamba_common::ipc::{AudioCaptureHealth, DaemonMode, FivemAudioMode, TrayState};
     use mamba_common::types::{Milliseconds, Pid};
 
     fn status_demo() -> DaemonStatus {
@@ -554,6 +554,7 @@ mod tests {
             hud_ok: false,
             replay_ring_ok: false,
             last_error: None,
+            audio_health: AudioCaptureHealth::default(),
         }
     }
 
@@ -579,6 +580,7 @@ mod tests {
             process_loopback_supported: true,
             channels: vec![],
             warnings: vec![],
+            health: AudioCaptureHealth::default(),
         };
 
         let res =

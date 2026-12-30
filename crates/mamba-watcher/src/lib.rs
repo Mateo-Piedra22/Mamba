@@ -12,6 +12,7 @@
 #![warn(missing_docs)]
 
 pub mod hotkeys;
+pub mod process_cache;
 pub mod profiles;
 pub mod recovery;
 #[cfg(windows)]
@@ -22,6 +23,7 @@ pub use hotkeys::{
     HotkeyAction, HotkeyBindingEntry, HotkeyBindings, HotkeyModifiers, HotkeyTrigger,
     MouseHotkeyButton, parse_hotkey_binding,
 };
+pub use process_cache::{CachingProcessInspector, ProcessCacheConfig};
 pub use profiles::{
     FakeProcessInspector, FivemFamilyPatterns, ForegroundWindowInfo, GameDetectionOutcome,
     GameProfileMatcher, GameProfileRule, ProcessInspector, ProcessSnapshot,

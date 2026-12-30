@@ -14,6 +14,9 @@ pub mod fake;
 #[cfg(windows)]
 pub mod sys;
 
+#[cfg(windows)]
+pub use sys::audio_mft::{MfAacDecoder, MfAacEncoder};
+
 use mamba_common::error::MambaError;
 use mamba_common::media::{EncodedVideoPacket, EncoderInfo, GpuSurfaceLease, GpuVendor};
 use mamba_common::types::Hns;

@@ -72,11 +72,12 @@ impl Drop for MfGuard {
 pub struct MfBufferLockGuard<'a> {
     buffer: &'a IMFMediaBuffer,
     ptr: *mut u8,
+    max_len: usize,
     current_len: usize,
 }
 
 impl<'a> MfBufferLockGuard<'a> {
-    /// Bloquea el buffer de Media Foundation para leer los bytes comprimidos (pocos KB).
+    /// Bloquea el buffer de Media Foundation para leer/escribir sus bytes.
     pub fn bloquear(buffer: &'a IMFMediaBuffer) -> Result<Self, MambaError> {
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut max_len = 0u32;
@@ -90,6 +91,7 @@ impl<'a> MfBufferLockGuard<'a> {
         Ok(Self {
             buffer,
             ptr,
+            max_len: max_len as usize,
             current_len: current_len as usize,
         })
     }
@@ -102,6 +104,17 @@ impl<'a> MfBufferLockGuard<'a> {
         }
         // SAFETY: el buffer está bloqueado mientras viva `self` y `current_len` fue entregado por MF.
         unsafe { std::slice::from_raw_parts(self.ptr, self.current_len) }
+    }
+
+    /// Vista mutable de toda la capacidad reservada del buffer (para escribir PCM de entrada).
+    pub fn as_mut_slice(&mut self) -> Result<&mut [u8], MambaError> {
+        if self.ptr.is_null() || self.max_len == 0 {
+            return Err(MambaError::Encoder {
+                detalle: "IMFMediaBuffer::Lock devolvió puntero nulo o capacidad 0".to_owned(),
+            });
+        }
+        // SAFETY: el buffer está bloqueado en exclusiva con capacidad `max_len` mientras viva `self`.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.max_len) })
     }
 }
 

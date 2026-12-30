@@ -438,6 +438,9 @@ pub struct DaemonStatus {
     /// Último error operativo relevante (si existe), en español.
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Salud de captura de audio vigente (hot-swap, Modo Exclusivo, descartes) con avisos.
+    #[serde(default)]
+    pub audio_health: AudioCaptureHealth,
 }
 
 /// Parámetros del comando `capture.start_recording`.
@@ -692,6 +695,108 @@ pub struct WarningEvent {
     pub message: String,
 }
 
+/// Códigos estables de las advertencias de salud de captura de audio (`CaptureHealth`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AudioHealthWarningCode {
+    /// El endpoint de audio fue invalidado por un hot-swap (auriculares/parlante/micrófono).
+    #[serde(rename = "audio_device_invalidated")]
+    DeviceInvalidated,
+    /// Otra aplicación bloqueó el dispositivo en Modo Exclusivo.
+    #[serde(rename = "audio_exclusive_conflict")]
+    ExclusiveConflict,
+    /// Se contabilizaron errores transitorios en los capturadores WASAPI.
+    #[serde(rename = "audio_capture_errors")]
+    CaptureErrors,
+    /// El ring SPSC descartó frames estéreo por saturación del consumidor.
+    #[serde(rename = "audio_frames_dropped")]
+    FramesDropped,
+    /// Se detectaron discontinuidades temporales en el flujo WASAPI.
+    #[serde(rename = "audio_discontinuities")]
+    Discontinuities,
+    /// La sesión de audio no pudo iniciar (encoders o capturadores).
+    #[serde(rename = "audio_session_start_failed")]
+    SessionStartFailed,
+}
+
+impl AudioHealthWarningCode {
+    /// Lista exhaustiva de códigos en cable, en el mismo orden que el enum.
+    pub const ALL_CODES: &'static [&'static str] = &[
+        "audio_device_invalidated",
+        "audio_exclusive_conflict",
+        "audio_capture_errors",
+        "audio_frames_dropped",
+        "audio_discontinuities",
+        "audio_session_start_failed",
+    ];
+
+    /// Devuelve el código canónico en cable de la advertencia.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeviceInvalidated => "audio_device_invalidated",
+            Self::ExclusiveConflict => "audio_exclusive_conflict",
+            Self::CaptureErrors => "audio_capture_errors",
+            Self::FramesDropped => "audio_frames_dropped",
+            Self::Discontinuities => "audio_discontinuities",
+            Self::SessionStartFailed => "audio_session_start_failed",
+        }
+    }
+}
+
+/// Aviso de salud de captura de audio listo para mostrar como aviso no intrusivo en la UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioCaptureWarning {
+    /// Código estable de la advertencia.
+    pub code: AudioHealthWarningCode,
+    /// Mensaje legible en español rioplatense (`es-AR`) con la acción sugerida incluida.
+    pub message: String,
+}
+
+/// Instantánea de salud de captura de audio con contadores y avisos accionables.
+///
+/// Un valor `Default` representa una captura sana (sin sesión activa y sin incidencias).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AudioCaptureHealth {
+    /// Hay una sesión de grabación de audio en curso.
+    #[serde(default)]
+    pub session_active: bool,
+    /// La última sesión de audio no pudo iniciar o terminó con error de arranque.
+    #[serde(default)]
+    pub session_failed: bool,
+    /// El endpoint fue invalidado por hot-swap y WASAPI reinicializó el capturador.
+    #[serde(default)]
+    pub device_invalidated: bool,
+    /// Se detectó un conflicto de Modo Exclusivo en algún dispositivo de audio.
+    #[serde(default)]
+    pub exclusive_conflict: bool,
+    /// Errores transitorios acumulados en los capturadores (máximo entre capturadores activos).
+    #[serde(default)]
+    pub capture_errors: u64,
+    /// Frames estéreo descartados por ring SPSC lleno.
+    #[serde(default)]
+    pub frames_dropped: u64,
+    /// Paquetes WASAPI con discontinuidad temporal.
+    #[serde(default)]
+    pub discontinuities: u64,
+    /// Avisos accionables derivados de los contadores (vacío si la captura está sana).
+    #[serde(default)]
+    pub warnings: Vec<AudioCaptureWarning>,
+}
+
+impl AudioCaptureHealth {
+    /// Indica si la captura registró alguna incidencia o aviso que mostrar al usuario.
+    #[must_use]
+    pub fn hay_incidencias(&self) -> bool {
+        self.session_failed
+            || self.device_invalidated
+            || self.exclusive_conflict
+            || self.capture_errors > 0
+            || self.frames_dropped > 0
+            || self.discontinuities > 0
+            || !self.warnings.is_empty()
+    }
+}
+
 /// Respuesta del comando `audio.list_sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListAudioSessionsResult {
@@ -706,6 +811,9 @@ pub struct ListAudioSessionsResult {
     /// Avisos no intrusivos (ej. degradación en Windows antiguo o conflicto Exclusive Mode).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Salud de captura de audio (hot-swap, Modo Exclusivo, descartes) y avisos accionables.
+    #[serde(default)]
+    pub health: AudioCaptureHealth,
 }
 
 /// Parámetros del comando `audio.set_channel`.
@@ -1009,5 +1117,82 @@ mod tests {
         assert!(decode_frame_header([0, 0, 0, 0]).is_err());
         let demasiado = u32::try_from(IPC_MAX_FRAME_BYTES + 1).unwrap_or(u32::MAX);
         assert!(decode_frame_header(demasiado.to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn codigos_de_salud_audio_mapean_serde_y_all_codes() {
+        let variantes = [
+            AudioHealthWarningCode::DeviceInvalidated,
+            AudioHealthWarningCode::ExclusiveConflict,
+            AudioHealthWarningCode::CaptureErrors,
+            AudioHealthWarningCode::FramesDropped,
+            AudioHealthWarningCode::Discontinuities,
+            AudioHealthWarningCode::SessionStartFailed,
+        ];
+        assert_eq!(variantes.len(), AudioHealthWarningCode::ALL_CODES.len());
+        for (indice, variante) in variantes.iter().enumerate() {
+            assert_eq!(variante.as_str(), AudioHealthWarningCode::ALL_CODES[indice]);
+            let serializado = serde_json::to_value(variante).unwrap_or(Value::Null);
+            assert_eq!(serializado, Value::String(variante.as_str().to_owned()));
+            let parseado = serde_json::from_str::<AudioHealthWarningCode>(&format!(
+                "\"{}\"",
+                variante.as_str()
+            ));
+            assert_eq!(parseado.ok(), Some(*variante));
+        }
+    }
+
+    #[test]
+    fn salud_captura_default_es_sana_y_tolera_json_legacy() {
+        let sana = AudioCaptureHealth::default();
+        assert!(!sana.hay_incidencias());
+        assert!(sana.warnings.is_empty());
+        assert!(!sana.session_active);
+
+        let desde_vacio = serde_json::from_str::<AudioCaptureHealth>("{}");
+        assert_eq!(desde_vacio.ok(), Some(sana.clone()));
+
+        // Un ListAudioSessionsResult de una versión previa (sin `health`) sigue deserializando.
+        let legacy = r#"{"sessions":[],"fivem_mode":"pro_split",
+            "process_loopback_supported":true,"channels":[]}"#;
+        let resultado = serde_json::from_str::<ListAudioSessionsResult>(legacy);
+        assert!(resultado.is_ok());
+        if let Ok(res) = resultado {
+            assert_eq!(res.health, sana);
+        }
+
+        let aviso = AudioCaptureWarning {
+            code: AudioHealthWarningCode::ExclusiveConflict,
+            message: "Otra aplicación está usando el dispositivo en Modo Exclusivo.".to_owned(),
+        };
+        let serializado = serde_json::to_value(&aviso).unwrap_or(Value::Null);
+        assert_eq!(
+            serializado.get("code"),
+            Some(&Value::String("audio_exclusive_conflict".to_owned()))
+        );
+
+        let con_incidencia = AudioCaptureHealth {
+            exclusive_conflict: true,
+            warnings: vec![aviso],
+            ..AudioCaptureHealth::default()
+        };
+        assert!(con_incidencia.hay_incidencias());
+        let payload = serde_json::to_value(ListAudioSessionsResult {
+            sessions: Vec::new(),
+            fivem_mode: FivemAudioMode::ProSplit,
+            process_loopback_supported: true,
+            channels: Vec::new(),
+            warnings: Vec::new(),
+            health: con_incidencia.clone(),
+        })
+        .unwrap_or(Value::Null);
+        assert_eq!(
+            payload.pointer("/health/exclusive_conflict"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            payload.pointer("/health/warnings/0/code"),
+            Some(&Value::String("audio_exclusive_conflict".to_owned()))
+        );
     }
 }

@@ -1908,6 +1908,7 @@ dependencies = [
  "regex",
  "rtrb",
  "serde",
+ "serde_json",
  "toml 0.8.23",
  "tracing",
  "windows",

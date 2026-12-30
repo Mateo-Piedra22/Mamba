@@ -28,6 +28,49 @@ use windows::core::PWSTR;
 
 use crate::profiles::{ForegroundWindowInfo, ProcessInspector, ProcessSnapshot};
 
+/// Patrones ASCII (en minúsculas) de los ejecutables cuya ruta completa se resuelve en cada
+/// enumeración: familia FiveM/CEF, navegadores embebidos y el propio Mamba (PRB-A7-018).
+const PATRONES_RUTA_RELEVANTES: [&str; 4] = ["fivem", "chrome", "gta", "mamba"];
+
+/// Compara un carácter UTF-16 con un byte ASCII en minúsculas ignorando mayúsculas/minúsculas.
+///
+/// Sólo pliega el rango ASCII `A-Z`; cualquier otro carácter (incluidos los no ASCII) se compara
+/// tal cual, por lo que nunca produce falsos positivos con nombres UTF-16 arbitrarios.
+fn coincide_ascii(caracter: u16, byte_minuscula: u8) -> bool {
+    let plegado = if (u16::from(b'A')..=u16::from(b'Z')).contains(&caracter) {
+        caracter + 0x20
+    } else {
+        caracter
+    };
+    plegado == u16::from(byte_minuscula)
+}
+
+/// Indica si `aguja` (ASCII en minúsculas) aparece dentro de `pajar` (UTF-16) sin distinguir
+/// mayúsculas de minúsculas y sin asignar memoria (evita un `String` en minúsculas por proceso).
+fn contiene_ascii_insensible(pajar: &[u16], aguja: &str) -> bool {
+    let aguja = aguja.as_bytes();
+    if aguja.is_empty() {
+        return true;
+    }
+    if pajar.len() < aguja.len() {
+        return false;
+    }
+    pajar.windows(aguja.len()).any(|ventana| {
+        ventana
+            .iter()
+            .zip(aguja)
+            .all(|(caracter, byte)| coincide_ascii(*caracter, *byte))
+    })
+}
+
+/// Decide si un nombre de ejecutable (UTF-16, sin NUL final) es candidato para resolver su ruta
+/// completa, insumo de las reglas `path_contains` y de la familia FiveM/CEF.
+fn es_candidato_ruta(nombre_ejecutable: &[u16]) -> bool {
+    PATRONES_RUTA_RELEVANTES
+        .iter()
+        .any(|patron| contiene_ascii_insensible(nombre_ejecutable, patron))
+}
+
 /// Resuelve la ruta completa de un ejecutable mediante APIs públicas (sin `ReadProcessMemory`).
 /// Devuelve `None` si el proceso ya terminó, es protegido o del sistema.
 fn resolver_ruta_ejecutable(pid: u32) -> Option<String> {
@@ -102,15 +145,13 @@ impl ProcessInspector for WindowsProcessInspector {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                let nombre_utf16 = &entry.szExeFile[..nul_pos];
+                let exe_name = String::from_utf16_lossy(nombre_utf16);
                 // Resolvemos la ruta completa sólo para candidatos relevantes a `path_contains`
                 // (FiveM/CEF y Mamba) para no abrir cientos de handles por ciclo de sondeo.
-                let exe_lower = exe_name.to_ascii_lowercase();
-                let exe_path = if exe_lower.contains("fivem")
-                    || exe_lower.contains("chrome")
-                    || exe_lower.contains("gta")
-                    || exe_lower.contains("mamba")
-                {
+                // El filtro se evalúa sobre UTF-16 para no asignar un `String` en minúsculas por
+                // cada proceso enumerado (PRB-A7-018).
+                let exe_path = if es_candidato_ruta(nombre_utf16) {
                     resolver_ruta_ejecutable(entry.th32ProcessID)
                 } else {
                     None
@@ -172,5 +213,59 @@ impl ProcessInspector for WindowsProcessInspector {
             title,
             exe_name,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Convierte un nombre de ejecutable de prueba a su representación UTF-16 sin NUL final,
+    /// equivalente a `PROCESSENTRY32W::szExeFile` recortado.
+    fn utf16(nombre: &str) -> Vec<u16> {
+        nombre.encode_utf16().collect()
+    }
+
+    #[test]
+    fn es_candidato_ruta_detecta_la_familia_fivem_cef_y_mamba() {
+        // Familia FiveM: juego, CEF y navegador embebido.
+        assert!(es_candidato_ruta(&utf16("FiveM_b3258_GTAProcess.exe")));
+        assert!(es_candidato_ruta(&utf16("FiveM_b3258_ChromeBrowser.exe")));
+        assert!(es_candidato_ruta(&utf16("chrome.exe")));
+        // El propio Mamba también necesita su ruta para `path_contains`.
+        assert!(es_candidato_ruta(&utf16("mamba.exe")));
+        assert!(es_candidato_ruta(&utf16("MAMBA_DAEMON.EXE")));
+    }
+
+    #[test]
+    fn es_candidato_ruta_ignora_mayusculas_y_descarta_ajenos() {
+        // Plegado ASCII insensible a mayúsculas/minúsculas.
+        assert!(es_candidato_ruta(&utf16("FIVEM.EXE")));
+        assert!(es_candidato_ruta(&utf16("fIvEm_b3258_gTaPrOcEsS.ExE")));
+        assert!(es_candidato_ruta(&utf16("ChRoMe.EXE")));
+        // Procesos ajenos: no se les abre handle ni se resuelve ruta.
+        assert!(!es_candidato_ruta(&utf16("explorer.exe")));
+        assert!(!es_candidato_ruta(&utf16("Discord.exe")));
+        assert!(!es_candidato_ruta(&utf16("dwm.exe")));
+        assert!(!es_candidato_ruta(&utf16("")));
+        // Nombres más cortos que el patrón no deben entrar en pánico ni coincidir.
+        assert!(!es_candidato_ruta(&utf16("gt")));
+        assert!(es_candidato_ruta(&utf16("gta5.exe")));
+        // Caracteres no ASCII: se comparan tal cual, sin falsos positivos.
+        assert!(!es_candidato_ruta(&utf16("日本語.exe")));
+        assert!(es_candidato_ruta(&utf16("juego-日本語-gta5.exe")));
+    }
+
+    #[test]
+    fn contiene_ascii_insensible_no_asigna_y_maneja_bordes() {
+        assert!(contiene_ascii_insensible(&utf16("FiveM.exe"), "fivem"));
+        assert!(contiene_ascii_insensible(&utf16("Mamba"), "mamba"));
+        assert!(!contiene_ascii_insensible(&utf16("Mamba"), "chrome"));
+        // Aguja vacía: coincidencia trivial sin recorrer el pajar.
+        assert!(contiene_ascii_insensible(&[], ""));
+        // Pajar vacío con aguja no vacía.
+        assert!(!contiene_ascii_insensible(&[], "fivem"));
+        // Un carácter no ASCII con el mismo byte bajo no debe plegarse a ASCII (Ü != ü).
+        assert!(!contiene_ascii_insensible(&[0x00DC], "u"));
     }
 }

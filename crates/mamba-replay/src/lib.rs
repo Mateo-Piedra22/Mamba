@@ -15,16 +15,21 @@ pub mod gop;
 pub mod prepend;
 pub mod ring;
 pub mod screenshot;
+pub mod spsc;
 pub mod storage;
 
 pub use gop::{GopSegment, GopSegmentMeta, ReplayBookmark};
 pub use prepend::{PrependClockMode, PrependPacket, PrependPlan, PrependStreamRebaser};
 pub use ring::{
-    DEFAULT_MAX_DISK_BYTES, DEFAULT_MAX_DUMP_BYTES, DEFAULT_MAX_RAM_BYTES, ReplayBufferConfig,
-    ReplayRingBuffer, ReplaySnapshot, ReplayStats,
+    DEFAULT_MAX_DISK_BYTES, DEFAULT_MAX_DUMP_BYTES, DEFAULT_MAX_RAM_BYTES, DumpPlan, DumpResumen,
+    ReplayBufferConfig, ReplayRingBuffer, ReplaySnapshot, ReplayStats,
 };
 pub use screenshot::{
     CapturaPantalla, SavedScreenshot, encode_png_lossless, encode_webp_lossless, guardar_captura,
     guardar_captura_pantalla, sanitizar_file_stem,
 };
-pub use storage::{DiskRingStorage, RamRingStorage, ReplayRingStorage, validar_session_prefix};
+pub use spsc::{ReplayIngesta, ReplayWorker};
+pub use storage::{
+    ContadoresLecturaGop, DiskRingStorage, EsperaEscritura, FuenteGop, IncidenteEscritura,
+    RamRingStorage, ReplayRingStorage, SaludAlmacenamiento, validar_session_prefix,
+};

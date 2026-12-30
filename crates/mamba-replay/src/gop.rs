@@ -81,7 +81,28 @@ impl GopSegment {
         }
         total
     }
+}
 
+impl GopSegmentMeta {
+    /// Estima de forma conservadora la huella en RAM de un segmento dado su tamaño serializado
+    /// en disco, para planificar volcados en streaming sin leer ni materializar el `.mgop`.
+    #[must_use]
+    pub fn ram_bytes_estimado(&self, bytes_archivo: u64) -> usize {
+        let base = usize::try_from(bytes_archivo).unwrap_or(usize::MAX);
+        base.saturating_add(core::mem::size_of::<GopSegment>())
+            .saturating_add(
+                self.video_packets
+                    .saturating_mul(core::mem::size_of::<EncodedVideoPacket>()),
+            )
+            .saturating_add(
+                self.audio_packets
+                    .saturating_mul(core::mem::size_of::<EncodedAudioPacket>()),
+            )
+            .saturating_add(512)
+    }
+}
+
+impl GopSegment {
     /// Serializa este segmento GOP a un formato binario compacto con verificación CRC-32
     /// para almacenamiento rotativo en `%LOCALAPPDATA%\Mamba\cache\replay\`.
     pub fn to_bytes(&self) -> Result<Vec<u8>, MambaError> {

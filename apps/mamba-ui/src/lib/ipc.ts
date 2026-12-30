@@ -171,6 +171,7 @@ export interface DaemonStatus {
   hud_ok?: boolean;
   replay_ring_ok?: boolean;
   last_error?: string | null;
+  audio_health?: AudioCaptureHealth;
 }
 
 /** Tipo de origen capturable en Windows. */
@@ -371,6 +372,40 @@ export interface WarningEvent {
   message: string;
 }
 
+/** Códigos estables de advertencia de salud de captura de audio (espejo de `AudioHealthWarningCode`). */
+export const AUDIO_HEALTH_WARNING_CODES = [
+  "audio_device_invalidated",
+  "audio_exclusive_conflict",
+  "audio_capture_errors",
+  "audio_frames_dropped",
+  "audio_discontinuities",
+  "audio_session_start_failed",
+] as const;
+
+/** Código de advertencia de salud de captura de audio. */
+export type AudioHealthWarningCode = (typeof AUDIO_HEALTH_WARNING_CODES)[number];
+
+/** Aviso de salud de captura de audio con acción sugerida en `es-AR`. */
+export interface AudioCaptureWarning {
+  code: AudioHealthWarningCode;
+  message: string;
+}
+
+/**
+ * Salud de captura de audio publicada en `daemon.status` y `audio.list_sessions`.
+ * Un objeto vacío equivale a una captura sana (`Default` en Rust).
+ */
+export interface AudioCaptureHealth {
+  session_active?: boolean;
+  session_failed?: boolean;
+  device_invalidated?: boolean;
+  exclusive_conflict?: boolean;
+  capture_errors?: number;
+  frames_dropped?: number;
+  discontinuities?: number;
+  warnings?: AudioCaptureWarning[];
+}
+
 /** Codec de audio soportado por el muxer multi-pista. */
 export type AudioCodec = "aac_lc" | "opus";
 
@@ -465,6 +500,7 @@ export interface ListAudioSessionsResult {
   process_loopback_supported: boolean;
   channels: AudioChannelConfig[];
   warnings: string[];
+  health?: AudioCaptureHealth;
 }
 
 /** Parámetros del comando `audio.set_channel`. */

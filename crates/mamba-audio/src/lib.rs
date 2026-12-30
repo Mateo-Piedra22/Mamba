@@ -30,9 +30,11 @@ pub use audio_encoder::FakeAudioEncoder;
 pub use audio_encoder::{AudioTrackEncoder, duracion_frame_aac_48k_hns};
 pub use clock::{AUDIO_BLOCK_HNS, AudioClock, DecisionPacing, RelojAudio, decidir_pacing};
 pub use dsp::{DSP_FRAME_SIZE, MicDspChain, SamplePeakLimiter, TruePeakLimiter};
+#[cfg(windows)]
+pub use engine::WasapiAudioSessionEnumerator;
 pub use engine::{
     AudioEngine, AudioPacketCallback, AudioSessionEnumerator, DEFAULT_TRACK_NAMES,
-    FakeAudioSessionEnumerator, VuSharedSink,
+    FakeAudioSessionEnumerator, VuSharedSink, enumerador_por_defecto,
 };
 pub use families::{
     AppFamiliesFile, DEFAULT_APP_FAMILIES_TOML, FIVEM_GAME_FAMILY_ID, FIVEM_GROUP_ID,
@@ -50,5 +52,6 @@ pub use resampler::{
     MIN_SOURCE_RATE_HZ, RESAMPLER_BLOCK_FRAMES, target_fill_frames_for,
 };
 pub use session::{
-    ActiveAudioRecording, AudioSessionHandle, AudioSessionStats, crear_codificador_pista,
+    ActiveAudioRecording, AudioHealthRegistry, AudioSessionHandle, AudioSessionStats,
+    crear_codificador_pista,
 };

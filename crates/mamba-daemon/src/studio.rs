@@ -13,6 +13,7 @@ use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 use std::time::Instant;
 
+use mamba_common::audio::AudioCodec;
 use mamba_common::config::MambaConfig;
 use mamba_common::costos::calcular_bitrate_discord;
 use mamba_common::error::MambaError;
@@ -22,11 +23,16 @@ use mamba_common::ipc::{
 };
 use mamba_common::types::{BitrateKbps, Milliseconds};
 use mamba_mux::studio::{
-    ReadSeek, exportar_fmp4_frame_exact_y_remix_streaming, extraer_waveforms_y_pistas_streaming,
-    recortar_fmp4_lossless_streaming, unir_clips_fmp4_streaming,
+    BackendAudioPcm, PcmDecoder, PcmEncoder, PistaAudioPcm, ReadSeek,
+    exportar_fmp4_frame_exact_y_remix_pcm_streaming, exportar_fmp4_frame_exact_y_remix_streaming,
+    extraer_waveforms_y_pistas_pcm_streaming, recortar_fmp4_lossless_streaming,
+    unir_clips_fmp4_streaming,
 };
 use rusqlite::{Connection, params};
 use tracing::{info, warn};
+
+#[cfg(windows)]
+use mamba_encode::{MfAacDecoder, MfAacEncoder};
 
 use crate::archivos::{
     EscrituraAtomica, LIMITE_DETALLE_BYTES, LIMITE_EDICION_BYTES, MAX_CLIPS_STITCH, escapar_xml,
@@ -42,6 +48,127 @@ const AUDIO_BITRATE_DISCORD_KBPS: u32 = 128;
 const MARGEN_DURACION_MS: u64 = 250;
 /// Intervalo de keyframe / flush del muxer fMP4 de captura (2 s).
 const INTERVALO_KEYFRAME_MS: u64 = 2_000;
+
+/// Bitrate AAC-LC nativo de Media Foundation más cercano al solicitado por la configuración.
+const fn bitrate_aac_mf_soportado(kbps: u32) -> u32 {
+    match kbps {
+        96 | 128 | 160 | 192 => kbps,
+        1..=127 => 128,
+        129..=159 => 160,
+        _ => 192,
+    }
+}
+
+/// Adaptador hexagonado que conecta `mamba-mux` con el decodificador AAC-LC MF real.
+#[cfg(windows)]
+struct DecoderPcmMf(MfAacDecoder);
+
+#[cfg(windows)]
+impl PcmDecoder for DecoderPcmMf {
+    fn decodificar(&mut self, paquete: &[u8]) -> Result<Vec<i16>, MambaError> {
+        self.0.decodificar(paquete)
+    }
+}
+
+/// Adaptador hexagonado que conecta `mamba-mux` con el encoder AAC-LC MF real.
+#[cfg(windows)]
+struct EncoderPcmMf(MfAacEncoder);
+
+#[cfg(windows)]
+impl PcmEncoder for EncoderPcmMf {
+    fn codificar(&mut self, pcm: &[i16]) -> Result<Vec<Vec<u8>>, MambaError> {
+        self.0.codificar(pcm)
+    }
+
+    fn drenar(&mut self) -> Result<Vec<Vec<u8>>, MambaError> {
+        self.0.drenar()
+    }
+}
+
+/// Backend PCM real basado en los MFT AAC de Windows.
+#[cfg(windows)]
+struct BackendPcmMf {
+    bitrate_kbps: u32,
+}
+
+#[cfg(windows)]
+impl BackendAudioPcm for BackendPcmMf {
+    fn crear_decodificador(
+        &mut self,
+        pista: &PistaAudioPcm,
+    ) -> Result<Box<dyn PcmDecoder>, MambaError> {
+        match pista.codec {
+            AudioCodec::AacLc => Ok(Box::new(DecoderPcmMf(MfAacDecoder::nuevo(
+                pista.sample_rate_hz,
+                pista.channels,
+            )?))),
+            AudioCodec::Opus => Err(MambaError::Validacion {
+                campo: "decoder_pcm".to_owned(),
+                detalle: "Opus no tiene decoder PCM en el backend Media Foundation actual"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    fn crear_codificador(
+        &mut self,
+        pista: &PistaAudioPcm,
+    ) -> Result<Box<dyn PcmEncoder>, MambaError> {
+        match pista.codec {
+            AudioCodec::AacLc => Ok(Box::new(EncoderPcmMf(MfAacEncoder::nuevo(
+                pista.sample_rate_hz,
+                pista.channels,
+                self.bitrate_kbps,
+            )?))),
+            AudioCodec::Opus => Err(MambaError::Validacion {
+                campo: "encoder_pcm".to_owned(),
+                detalle: "Opus no tiene encoder PCM en el backend Media Foundation actual"
+                    .to_owned(),
+            }),
+        }
+    }
+}
+
+/// Backend sin soporte PCM en plataformas no Windows (falla explícitamente, sin audio falso).
+#[cfg(not(windows))]
+struct BackendPcmNoDisponible;
+
+#[cfg(not(windows))]
+impl BackendAudioPcm for BackendPcmNoDisponible {
+    fn crear_decodificador(
+        &mut self,
+        _pista: &PistaAudioPcm,
+    ) -> Result<Box<dyn PcmDecoder>, MambaError> {
+        Err(MambaError::Validacion {
+            campo: "decoder_pcm".to_owned(),
+            detalle: "el remix PCM solo está disponible en Windows con AAC MF".to_owned(),
+        })
+    }
+
+    fn crear_codificador(
+        &mut self,
+        _pista: &PistaAudioPcm,
+    ) -> Result<Box<dyn PcmEncoder>, MambaError> {
+        Err(MambaError::Validacion {
+            campo: "encoder_pcm".to_owned(),
+            detalle: "el remix PCM solo está disponible en Windows con AAC MF".to_owned(),
+        })
+    }
+}
+
+fn crear_backend_pcm(bitrate_kbps: u32) -> Box<dyn BackendAudioPcm> {
+    #[cfg(windows)]
+    {
+        Box::new(BackendPcmMf {
+            bitrate_kbps: bitrate_aac_mf_soportado(bitrate_kbps),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bitrate_kbps;
+        Box::new(BackendPcmNoDisponible)
+    }
+}
 /// Desvío máximo aceptable antes de sugerir exportación `reencode`.
 const MARGEN_DESVIO_KEYFRAME_MS: u64 = 250;
 
@@ -379,7 +506,12 @@ pub fn obtener_detalle_clip(
                 }
                 Ok(archivo) => {
                     let mut reader = BufReader::new(archivo);
-                    match extraer_waveforms_y_pistas_streaming(&mut reader, bins) {
+                    let mut backend_pcm = crear_backend_pcm(192);
+                    match extraer_waveforms_y_pistas_pcm_streaming(
+                        &mut reader,
+                        bins,
+                        backend_pcm.as_mut(),
+                    ) {
                         Ok((tracks, waves)) if !tracks.is_empty() => (tracks, waves, true),
                         Ok(_) => {
                             warn!(
@@ -568,12 +700,23 @@ pub fn exportar_clip_estudio(
     let (mut archivo_destino, guarda) = EscrituraAtomica::nuevo(&out_path)?;
 
     let t_streaming = Instant::now();
+    let usar_remix_pcm = !params.track_gains.is_empty();
+    let mut backend_pcm = crear_backend_pcm(config.audio.track_bitrate_kbps.raw());
     let edit_res = match params.mode {
         ExportMode::Lossless => recortar_fmp4_lossless_streaming(
             &mut reader,
             &mut archivo_destino,
             params.in_ms,
             params.out_ms,
+        )?,
+        ExportMode::Reencode if usar_remix_pcm => exportar_fmp4_frame_exact_y_remix_pcm_streaming(
+            &mut reader,
+            &mut archivo_destino,
+            params.in_ms,
+            params.out_ms,
+            &params.track_gains,
+            None,
+            backend_pcm.as_mut(),
         )?,
         ExportMode::Reencode => exportar_fmp4_frame_exact_y_remix_streaming(
             &mut reader,
@@ -583,6 +726,17 @@ pub fn exportar_clip_estudio(
             &params.track_gains,
             None,
         )?,
+        ExportMode::DiscordTarget if usar_remix_pcm => {
+            exportar_fmp4_frame_exact_y_remix_pcm_streaming(
+                &mut reader,
+                &mut archivo_destino,
+                params.in_ms,
+                params.out_ms,
+                &params.track_gains,
+                max_target_bytes,
+                backend_pcm.as_mut(),
+            )?
+        }
         ExportMode::DiscordTarget => exportar_fmp4_frame_exact_y_remix_streaming(
             &mut reader,
             &mut archivo_destino,
@@ -1010,6 +1164,35 @@ mod tests {
     use super::*;
     use crate::db::Database;
 
+    /// Genera un frame AAC-LC real con el encoder MF del sistema para el fixture de Studio.
+    #[cfg(windows)]
+    fn paquete_aac_real_de_prueba() -> Result<Vec<u8>, MambaError> {
+        let mut pcm = Vec::with_capacity(1024 * 2);
+        for i in 0..1024u32 {
+            let muestra = ((i as f32 * 0.12).sin() * 0.3 * f32::from(i16::MAX))
+                .clamp(-32767.0, 32767.0) as i16;
+            pcm.push(muestra);
+            pcm.push(muestra);
+        }
+        let mut encoder = MfAacEncoder::nuevo(48_000, 2, 192)?;
+        let mut paquetes = encoder.codificar(&pcm)?;
+        paquetes.extend(encoder.drenar()?);
+        paquetes
+            .into_iter()
+            .next()
+            .ok_or_else(|| MambaError::Audio {
+                detalle: "el encoder AAC MF no generó un paquete para el fixture de Studio"
+                    .to_owned(),
+            })
+    }
+
+    #[cfg(not(windows))]
+    fn paquete_aac_real_de_prueba() -> Result<Vec<u8>, MambaError> {
+        Err(MambaError::Audio {
+            detalle: "fixture AAC real solo disponible en Windows".to_owned(),
+        })
+    }
+
     fn crear_fmp4_en_disco(
         path: &Path,
         segundos: u32,
@@ -1037,9 +1220,13 @@ mod tests {
         ];
         let cfg =
             Fmp4MuxerConfig::estandar(1920, 1080, 30, VideoCodec::H264).con_pistas_audio(tracks)?;
+        let paquete_aac = paquete_aac_real_de_prueba()?;
         let mut buf = Vec::new();
         let mut muxer = Fmp4Muxer::nuevo(&mut buf, cfg)?;
         let frame_hns = HNS_PER_SECOND / 30;
+        let aac_hns = 213_333i64; // 1024 muestras @ 48 kHz
+        let audio_total = (u64::from(segundos) * 48_000 / 1024).max(1) as usize;
+        let mut audio_idx = 0usize;
         for f in 0..(segundos * 30) {
             let idr = f % 60 == 0;
             let pts = Hns(i64::from(f) * frame_hns);
@@ -1061,16 +1248,38 @@ mod tests {
                 data,
                 codec_private_data: None,
             })?;
+            // Audio AAC real a cadencia de 1024 muestras/frame, intercalado con el video.
+            while audio_idx < audio_total
+                && Hns(i64::try_from(audio_idx).unwrap_or(0) * aac_hns)
+                    <= Hns(frame_hns * i64::from(f) + frame_hns)
+            {
+                let audio_pts = Hns(i64::try_from(audio_idx).unwrap_or(0) * aac_hns);
+                for t in 1..=3u8 {
+                    muxer.escribir_paquete_audio(&EncodedAudioPacket {
+                        track: TrackIndex::new(t)?,
+                        pts: audio_pts,
+                        duration: Hns(aac_hns),
+                        codec: AudioCodec::AacLc,
+                        data: paquete_aac.clone(),
+                        codec_private_data: None,
+                    })?;
+                }
+                audio_idx = audio_idx.saturating_add(1);
+            }
+        }
+        while audio_idx < audio_total {
+            let audio_pts = Hns(i64::try_from(audio_idx).unwrap_or(0) * aac_hns);
             for t in 1..=3u8 {
                 muxer.escribir_paquete_audio(&EncodedAudioPacket {
                     track: TrackIndex::new(t)?,
-                    pts,
-                    duration: Hns(frame_hns),
+                    pts: audio_pts,
+                    duration: Hns(aac_hns),
                     codec: AudioCodec::AacLc,
-                    data: vec![0x21, 0x10, 0xA0 + t * 10, 0xBB, 0xCC, 0xDD],
+                    data: paquete_aac.clone(),
                     codec_private_data: None,
                 })?;
             }
+            audio_idx = audio_idx.saturating_add(1);
         }
         let _ = muxer.finalizar()?;
         std::fs::write(path, &buf).map_err(|source| MambaError::Io {

@@ -79,6 +79,20 @@
       }
     ]
   },
+  "audio_health": {
+    "warning_codes": [
+      "audio_device_invalidated",
+      "audio_exclusive_conflict",
+      "audio_capture_errors",
+      "audio_frames_dropped",
+      "audio_discontinuities",
+      "audio_session_start_failed"
+    ],
+    "presupuestos": {
+      "list_sessions_ms": 50,
+      "sesiones_simultaneas": 10
+    }
+  },
   "costos": {
     "gb_por_hora": [
       {

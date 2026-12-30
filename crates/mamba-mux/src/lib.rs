@@ -24,8 +24,10 @@ pub use inspect::{
     truncar_y_validar_fmp4,
 };
 pub use studio::{
-    LectorFmp4Streaming, StudioEditResult, ValidacionPrefijoStreaming,
-    exportar_fmp4_frame_exact_y_remix, extraer_waveforms_y_pistas, recortar_fmp4_lossless,
-    unir_clips_fmp4,
+    BackendAudioPcm, LectorFmp4Streaming, PcmDecoder, PcmEncoder, PistaAudioPcm, StudioEditResult,
+    ValidacionPrefijoStreaming, exportar_fmp4_frame_exact_y_remix,
+    exportar_fmp4_frame_exact_y_remix_pcm, exportar_fmp4_frame_exact_y_remix_pcm_streaming,
+    extraer_waveforms_y_pistas, extraer_waveforms_y_pistas_pcm,
+    extraer_waveforms_y_pistas_pcm_streaming, recortar_fmp4_lossless, unir_clips_fmp4,
 };
 pub use writer::{AsyncAudioPacketSender, AsyncFmp4Muxer, Fmp4Muxer, Fmp4MuxerConfig, MuxStats};

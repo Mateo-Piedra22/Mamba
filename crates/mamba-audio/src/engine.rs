@@ -29,6 +29,7 @@ use crate::families::{
     ProcessSnapshot,
 };
 use crate::mixer::AtomicChannelControl;
+use crate::session::AudioHealthRegistry;
 #[cfg(windows)]
 use crate::sys::icons::ExeIconCache;
 #[cfg(windows)]
@@ -53,12 +54,54 @@ pub trait VuSharedSink: Send + Sync {
 }
 
 /// Puerto hexagonal para enumerar sesiones de audio activas (adaptador real WASAPI o Fake en CI).
-pub trait AudioSessionEnumerator {
+pub trait AudioSessionEnumerator: Send {
     /// Enumera sesiones activas enriquecidas con familia y actividad sonora.
     fn listar_sesiones(
         &mut self,
         resolver: &ProcessFamilyResolver,
     ) -> Result<Vec<AudioSessionInfo>, MambaError>;
+}
+
+/// Adaptador real que enumera sesiones WASAPI vivas con su propio caché de íconos `.exe`.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct WasapiAudioSessionEnumerator {
+    icon_cache: ExeIconCache,
+}
+
+#[cfg(windows)]
+impl WasapiAudioSessionEnumerator {
+    /// Crea el adaptador con un caché de íconos vacío.
+    #[must_use]
+    pub fn nuevo() -> Self {
+        Self {
+            icon_cache: ExeIconCache::nuevo(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl AudioSessionEnumerator for WasapiAudioSessionEnumerator {
+    fn listar_sesiones(
+        &mut self,
+        resolver: &ProcessFamilyResolver,
+    ) -> Result<Vec<AudioSessionInfo>, MambaError> {
+        let (sesiones, _procesos) = enumerar_sesiones_wasapi(resolver, &mut self.icon_cache)?;
+        Ok(sesiones)
+    }
+}
+
+/// Crea el enumerador por defecto: WASAPI real en Windows y un fake vacío en el resto de plataformas.
+#[must_use]
+pub fn enumerador_por_defecto() -> Box<dyn AudioSessionEnumerator + Send> {
+    #[cfg(windows)]
+    {
+        Box::new(WasapiAudioSessionEnumerator::nuevo())
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(FakeAudioSessionEnumerator::default())
+    }
 }
 
 /// Adaptador determinista en memoria para pruebas unitarias e integración sin hardware WASAPI.
@@ -121,8 +164,8 @@ pub struct AudioEngine {
     live_controls: HashMap<String, Arc<AtomicChannelControl>>,
     fivem_params: BTreeMap<String, (Decibels, bool)>,
     process_loopback_supported: bool,
-    #[cfg(windows)]
-    icon_cache: ExeIconCache,
+    salud_captura: Arc<AudioHealthRegistry>,
+    enumerador: Box<dyn AudioSessionEnumerator + Send>,
 }
 
 impl AudioEngine {
@@ -155,8 +198,8 @@ impl AudioEngine {
             live_controls: HashMap::new(),
             fivem_params: BTreeMap::new(),
             process_loopback_supported,
-            #[cfg(windows)]
-            icon_cache: ExeIconCache::nuevo(),
+            salud_captura: Arc::new(AudioHealthRegistry::nuevo()),
+            enumerador: enumerador_por_defecto(),
         };
         engine.inicializar_canales_por_defecto(mic_rnnoise_enabled);
         Ok(engine)
@@ -175,8 +218,8 @@ impl AudioEngine {
             live_controls: HashMap::new(),
             fivem_params: BTreeMap::new(),
             process_loopback_supported: false,
-            #[cfg(windows)]
-            icon_cache: ExeIconCache::nuevo(),
+            salud_captura: Arc::new(AudioHealthRegistry::nuevo()),
+            enumerador: enumerador_por_defecto(),
         };
         engine.inicializar_canales_por_defecto(mic_rnnoise_enabled);
         engine
@@ -388,7 +431,8 @@ impl AudioEngine {
         self.channels.values().cloned().collect()
     }
 
-    /// Enumera sesiones de audio activas de Windows vía WASAPI con actividad en vivo e íconos cacheados.
+    /// Enumera sesiones de audio activas a través del puerto [`AudioSessionEnumerator`] (WASAPI
+    /// real o fake inyectado) y publica la salud de captura vigente con sus avisos accionables.
     pub fn listar_sesiones(&mut self) -> Result<ListAudioSessionsResult, MambaError> {
         let _recargado = self.recargar_familias_si_cambio();
         let mut warnings = Vec::new();
@@ -398,14 +442,13 @@ impl AudioEngine {
             );
         }
 
-        #[cfg(windows)]
-        let sessions = {
-            let (sesiones, _procs) =
-                enumerar_sesiones_wasapi(&self.resolver, &mut self.icon_cache)?;
-            sesiones
-        };
-        #[cfg(not(windows))]
-        let sessions = Vec::new();
+        let sessions = self.enumerador.listar_sesiones(&self.resolver)?;
+        let health = self.salud_captura.resumen();
+        for aviso in &health.warnings {
+            if !warnings.iter().any(|existente| existente == &aviso.message) {
+                warnings.push(aviso.message.clone());
+            }
+        }
 
         Ok(ListAudioSessionsResult {
             sessions,
@@ -413,7 +456,19 @@ impl AudioEngine {
             process_loopback_supported: self.process_loopback_supported,
             channels: self.canales(),
             warnings,
+            health,
         })
+    }
+
+    /// Devuelve el registro lock-free de salud de captura compartido con la sesión de audio.
+    #[must_use]
+    pub fn salud_captura(&self) -> Arc<AudioHealthRegistry> {
+        Arc::clone(&self.salud_captura)
+    }
+
+    /// Reemplaza el enumerador de sesiones (permite inyectar un fake determinista en tests).
+    pub fn establecer_enumerador(&mut self, enumerador: Box<dyn AudioSessionEnumerator + Send>) {
+        self.enumerador = enumerador;
     }
 
     /// Actualiza o registra un canal del mezclador y aplica los parámetros lock-free en vivo.
@@ -650,6 +705,111 @@ mod tests {
             })?;
         assert!((game.volume_db.raw() + 10.0).abs() < f32::EPSILON);
         assert!(game.muted);
+        Ok(())
+    }
+
+    fn sesiones_fake(cantidad: usize) -> Vec<AudioSessionInfo> {
+        (0..cantidad)
+            .map(|i| AudioSessionInfo {
+                pid: mamba_common::types::Pid(1000 + u32::try_from(i).unwrap_or(0)),
+                parent_pid: None,
+                exe_name: format!("app{i}.exe"),
+                exe_path: None,
+                display_name: format!("App {i}"),
+                icon_b64: None,
+                is_emitting_audio: i % 2 == 0,
+                peak_level: 0.25,
+                matched_family: None,
+                matched_group: None,
+                is_internal_excluded: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn listar_sesiones_con_10_apps_cumple_presupuesto_50ms_y_payload_real() -> Result<(), MambaError>
+    {
+        let mut engine = AudioEngine::fallback_sin_reglas(FivemAudioMode::ProSplit, false);
+        engine.establecer_enumerador(Box::new(FakeAudioSessionEnumerator {
+            sessions: sesiones_fake(10),
+        }));
+
+        // Calentamiento para excluir la inicialización de estructuras del primer listado.
+        let _ = engine.listar_sesiones()?;
+
+        let repeticiones = 10u32;
+        let inicio = std::time::Instant::now();
+        let mut ultimo: Option<ListAudioSessionsResult> = None;
+        for _ in 0..repeticiones {
+            ultimo = Some(engine.listar_sesiones()?);
+        }
+        let promedio_ms = inicio.elapsed().as_secs_f64() * 1000.0 / f64::from(repeticiones);
+        eprintln!(
+            "audio.list_sessions con 10 apps fake: promedio {promedio_ms:.3} ms por llamada (presupuesto 50 ms)"
+        );
+        assert!(
+            promedio_ms < 50.0,
+            "promedio {promedio_ms:.3} ms supera el presupuesto de 50 ms con 10 apps"
+        );
+
+        let res = ultimo.ok_or_else(|| MambaError::Audio {
+            detalle: "listar_sesiones no devolvió resultado".to_owned(),
+        })?;
+        assert_eq!(res.sessions.len(), 10);
+        let payload = serde_json::to_string(&res).unwrap_or_default();
+        assert!(payload.len() > 100);
+        let valor =
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            valor
+                .pointer("/sessions/0/exe_name")
+                .and_then(|v| v.as_str()),
+            Some("app0.exe")
+        );
+        assert_eq!(
+            valor.pointer("/health/session_active"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert!(valor.get("health").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn salud_captura_se_propaga_a_listar_sesiones_y_a_warnings() -> Result<(), MambaError> {
+        let mut engine = AudioEngine::fallback_sin_reglas(FivemAudioMode::Unified, false);
+        engine.establecer_enumerador(Box::new(FakeAudioSessionEnumerator {
+            sessions: sesiones_fake(1),
+        }));
+        let salud = engine.salud_captura();
+        salud.iniciar_sesion();
+        salud.publicar(true, true, 2, 0, 1);
+
+        let res = engine.listar_sesiones()?;
+        assert!(res.health.session_active);
+        assert!(res.health.device_invalidated);
+        assert!(res.health.exclusive_conflict);
+        assert_eq!(res.health.capture_errors, 2);
+        assert_eq!(res.health.discontinuities, 1);
+        assert_eq!(res.health.frames_dropped, 0);
+        assert_eq!(res.health.warnings.len(), 4);
+        assert!(res.health.hay_incidencias());
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("dispositivo de audio durante la captura"))
+        );
+        assert!(res.warnings.iter().any(|w| w.contains("Modo Exclusivo")));
+
+        salud.finalizar_sesion();
+        let tras = engine.listar_sesiones()?;
+        assert!(!tras.health.session_active);
+        assert_eq!(tras.health.warnings.len(), 4);
+        assert!(
+            tras.health
+                .warnings
+                .iter()
+                .all(|w| w.message.starts_with("Última sesión de audio: "))
+        );
         Ok(())
     }
 }

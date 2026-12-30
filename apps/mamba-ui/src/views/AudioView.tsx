@@ -247,6 +247,14 @@ export function AudioView({
   const sessions = useMemo(() => audioState?.sessions ?? [], [audioState]);
   const fivemMode: FivemAudioMode = audioState?.fivem_mode ?? "pro_split";
 
+  const avisosAudio = useMemo(() => {
+    const mensajes = [
+      ...(audioState?.health?.warnings ?? []).map((aviso) => aviso.message),
+      ...(audioState?.warnings ?? []),
+    ].filter((mensaje) => mensaje.trim().length > 0);
+    return Array.from(new Set(mensajes));
+  }, [audioState]);
+
   const fivemPids = useMemo(() => {
     const fivemSessions = sessions.filter((s) => s.matched_family === "fivem");
     const game = fivemSessions.filter((s) => s.matched_group !== "nui");
@@ -384,6 +392,22 @@ export function AudioView({
           </ActionButton>
         </div>
       </div>
+
+      {/* Aviso no intrusivo de salud de captura (hot-swap, Modo Exclusivo, descartes). */}
+      {avisosAudio.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label="Avisos de salud del motor de audio"
+          className="mamba-border-default rounded-xl border bg-warn-soft px-3 py-2 text-xs text-warn"
+        >
+          <ul className="list-inside list-disc space-y-1">
+            {avisosAudio.map((aviso) => (
+              <li key={aviso}>{aviso}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Tarjeta destacada FiveM Smart Group */}
       <Panel

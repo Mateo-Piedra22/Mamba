@@ -14,8 +14,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mamba_audio::{
-    ActiveAudioRecording, AtomicChannelControl, AudioSessionHandle, ProcessFamilyResolver,
-    VuSharedSink,
+    ActiveAudioRecording, AtomicChannelControl, AudioHealthRegistry, AudioSessionHandle,
+    ProcessFamilyResolver, VuSharedSink,
 };
 use mamba_capture::sys::WindowsCaptureSource;
 use mamba_capture::sys::d3d11::D3D11GpuContext;
@@ -37,7 +37,7 @@ use mamba_encode::{EncoderDetector, VideoEncoder};
 use mamba_mux::{
     AsyncAudioPacketSender, AsyncFmp4Muxer, Fmp4Muxer, Fmp4MuxerConfig, MuxStats, inspeccionar_fmp4,
 };
-use mamba_replay::{PrependPlan, PrependStreamRebaser, ReplaySnapshot};
+use mamba_replay::{DumpPlan, PrependPacket, PrependPlan, PrependStreamRebaser, ReplaySnapshot};
 use mamba_watcher::recovery::{Fmp4PrefixValidator, ValidFmp4Prefix, ruta_temporal_grabacion};
 use tracing::{error, info, warn};
 
@@ -299,6 +299,8 @@ pub struct AudioRecordingPlan {
     pub vu_sink: Option<Arc<dyn VuSharedSink>>,
     /// Resolvedor de familias configurado (SSOT + overrides del usuario) para la sesión.
     pub resolver: Arc<ProcessFamilyResolver>,
+    /// Registro lock-free de salud de captura compartido entre la sesión y el IPC del daemon.
+    pub audio_health: Arc<AudioHealthRegistry>,
     /// Ranura compartida donde la sesión publica su handle de control en vivo.
     pub audio_handle: Arc<Mutex<Option<AudioSessionHandle>>>,
 }
@@ -1292,6 +1294,7 @@ fn ejecutar_hilo_grabacion_gpu(
             base_pts_hns,
             plan.vu_sink,
             plan.resolver,
+            plan.audio_health,
             on_packet,
         ) {
             Ok((ses, tracks_reales, handle)) => {
@@ -1588,6 +1591,63 @@ fn resolver_objetivo(
         .ok_or_else(|| MambaError::Captura {
             detalle: "no se detectó ningún monitor disponible para capturar".to_owned(),
         })
+}
+
+/// Vuelca un [`DumpPlan`] de Replay en streaming sin materializar el snapshot completo.
+///
+/// El plan se ejecuta GOP por GOP fuera del lock del ring; cada paquete se escribe directo al
+/// muxer fMP4 y el `.mamba.part` se publica atómicamente al terminar.
+pub fn volcar_replay_plan_a_fmp4(
+    final_mp4_path: &Path,
+    config: &MambaConfig,
+    audio_tracks: Vec<AudioTrackConfig>,
+    plan: &DumpPlan,
+) -> Result<MuxStats, MambaError> {
+    if let Some(parent) = final_mp4_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| MambaError::Io {
+            contexto: format!("crear carpeta para clip Replay {}", parent.display()),
+            source,
+        })?;
+    }
+
+    let part_path = ruta_temporal_grabacion(final_mp4_path);
+    let file = File::create(&part_path).map_err(|source| MambaError::Io {
+        contexto: format!("crear archivo temporal Replay {}", part_path.display()),
+        source,
+    })?;
+    let writer = BufWriter::with_capacity(256 * 1024, file);
+
+    let tracks_presentes: Vec<AudioTrackConfig> = if plan.tiene_audio() {
+        audio_tracks
+    } else {
+        Vec::new()
+    };
+
+    let mux_cfg = Fmp4MuxerConfig {
+        width: normalizar_dimension_par(config.video.width),
+        height: normalizar_dimension_par(config.video.height),
+        fps: config.video.fps,
+        codec: config.video.codec,
+        max_fragment_duration: Hns(i64::from(config.video.gop_secs.max(1)) * HNS_PER_SECOND),
+        is_hdr: !config.video.hdr_to_sdr,
+        io_queue_capacity: 32,
+        audio_tracks: tracks_presentes,
+    };
+
+    let mut muxer = Fmp4Muxer::nuevo(writer, mux_cfg)?;
+    let (capitulos, _origin, _end) = plan.capitulos_iniciales();
+    if !capitulos.is_empty() {
+        muxer.establecer_capitulos(capitulos);
+    }
+
+    plan.for_each_paquete(&mut |item| match item {
+        PrependPacket::Video(pkt) => muxer.escribir_paquete(&pkt),
+        PrependPacket::Audio(pkt) => muxer.escribir_paquete_audio(&pkt),
+    })?;
+
+    let (_writer, stats) = muxer.finalizar()?;
+    publicar_archivo(&part_path, final_mp4_path)?;
+    Ok(stats)
 }
 
 /// Vuelca un [`ReplaySnapshot`] ya comprimido (video + 0..=6 pistas de audio + capítulos `chpl`)

@@ -17,6 +17,7 @@ use mamba_common::ipc::GameDetectedEvent;
 use mamba_common::types::Pid;
 use tracing::{debug, info, warn};
 
+use crate::process_cache::{CachingProcessInspector, ProcessCacheConfig};
 use crate::profiles::{
     GameDetectionOutcome, GameProfileMatcher, GameProfileRule, ProcessInspector,
 };
@@ -221,10 +222,36 @@ pub struct GameWatcherService {
 
 impl GameWatcherService {
     /// Inicia el hilo del watcher y devuelve el servicio junto al receptor acotado de eventos.
+    ///
+    /// El inspector se envuelve en un [`CachingProcessInspector`] con la política derivada del
+    /// intervalo de sondeo pasivo (`1,5x` el intervalo, refresco por ciclo con juego activo): así
+    /// los snapshots de Toolhelp y las asignaciones de nombres se reducen a la mitad en reposo
+    /// (PRB-A7-018). Para inyectar otra política usar [`Self::iniciar_con_cache`].
     pub fn iniciar(
         inspector: Arc<dyn ProcessInspector>,
         rules: Vec<GameProfileRule>,
         config: GameWatcherConfig,
+    ) -> Result<(Self, Receiver<WatcherEvent>), MambaError> {
+        let intervalo_pasivo =
+            Duration::from_millis(u64::from(config.poll_interval_ms.clamp(100, 5_000)));
+        Self::iniciar_con_cache(
+            inspector,
+            rules,
+            config,
+            ProcessCacheConfig::para_poll_pasivo(intervalo_pasivo),
+        )
+    }
+
+    /// Inicia el hilo del watcher con una política explícita de caché de enumeración de procesos.
+    ///
+    /// El worker marca la caché como «juego activo» antes de cada ciclo de evaluación, de modo que
+    /// con FiveM en ejecución la lista se refresca en cada sondeo de ~150 ms y en reposo se
+    /// reutiliza la instantánea durante `cache_config.ttl_pasivo`.
+    pub fn iniciar_con_cache(
+        inspector: Arc<dyn ProcessInspector>,
+        rules: Vec<GameProfileRule>,
+        config: GameWatcherConfig,
+        cache_config: ProcessCacheConfig,
     ) -> Result<(Self, Receiver<WatcherEvent>), MambaError> {
         let mut evaluator = GameWatcherEvaluator::nuevo(
             rules,
@@ -239,6 +266,7 @@ impl GameWatcherService {
 
         let stop_worker = Arc::clone(&stop_flag);
         let privacy_worker = Arc::clone(&privacy_paused);
+        let cache_worker = Arc::new(CachingProcessInspector::nuevo(inspector, cache_config));
         let poll_base_ms = u64::from(config.poll_interval_ms.clamp(100, 5_000));
 
         let worker = thread::Builder::new()
@@ -259,7 +287,10 @@ impl GameWatcherService {
                             Err(err) => warn!(error = %err, "No se pudieron aplicar las nuevas reglas de perfiles"),
                         }
                     }
-                    match evaluator.evaluar_ciclo(inspector.as_ref()) {
+                    // PRB-A7-018: con juego activo se refresca la lista en cada sondeo (~150 ms);
+                    // en reposo se reutiliza la instantánea cacheada durante el TTL pasivo.
+                    cache_worker.establecer_juego_activo(ultimo_activo);
+                    match evaluator.evaluar_ciclo(cache_worker.as_ref()) {
                         Ok((outcome, events)) => {
                             errores_consecutivos = 0;
                             privacy_worker.store(outcome.privacy_paused, Ordering::Release);
@@ -557,6 +588,51 @@ mod tests {
         assert!(servicio.is_privacy_paused());
         servicio.detener();
         assert!(!servicio.is_privacy_paused());
+        Ok(())
+    }
+
+    /// Inspector de prueba que cuenta enumeraciones reales y devuelve una lista fija.
+    struct InspectorContador {
+        procesos: Vec<ProcessSnapshot>,
+        enumeraciones: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ProcessInspector for InspectorContador {
+        fn list_processes(&self) -> Result<Vec<ProcessSnapshot>, MambaError> {
+            self.enumeraciones.fetch_add(1, Ordering::SeqCst);
+            Ok(self.procesos.clone())
+        }
+
+        fn foreground_window(&self) -> Result<Option<ForegroundWindowInfo>, MambaError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn servicio_con_cache_pasivo_no_enumera_en_cada_ciclo() -> Result<(), MambaError> {
+        let enumeraciones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inspector: Arc<dyn ProcessInspector> = Arc::new(InspectorContador {
+            procesos: Vec::new(),
+            enumeraciones: Arc::clone(&enumeraciones),
+        });
+        let (mut servicio, _rx) = GameWatcherService::iniciar_con_cache(
+            inspector,
+            vec![GameProfileRule::fivem_predeterminado()],
+            GameWatcherConfig {
+                poll_interval_ms: 100,
+                auto_switch_profiles: true,
+                privacy_pause_on_alt_tab: true,
+            },
+            ProcessCacheConfig {
+                ttl_pasivo: Duration::from_secs(5),
+                ttl_activo: Duration::ZERO,
+            },
+        )?;
+
+        // Varios ciclos de sondeo dentro del TTL pasivo => una única enumeración real (PRB-A7-018).
+        thread::sleep(Duration::from_millis(350));
+        servicio.detener();
+        assert_eq!(enumeraciones.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

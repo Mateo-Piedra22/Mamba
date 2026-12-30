@@ -61,7 +61,7 @@ use crate::event_bus::EventBus;
 use crate::pipeline::{
     ActiveRecordingSession, AudioRecordingPlan, MuxFmp4Validator,
     detectar_etiqueta_encoder_principal, listar_objetivos_y_encoders, resolver_carpeta_grabaciones,
-    sanitizar_nombre, volcar_replay_snapshot_a_fmp4,
+    sanitizar_nombre, volcar_replay_plan_a_fmp4,
 };
 use crate::state::DaemonStateMachine;
 use crate::studio::{
@@ -161,6 +161,29 @@ impl EstadoInterno {
             replay_fill_sec: fill_sec,
         };
         self.emitir_evento(IpcEventName::StateChanged, &ev);
+    }
+
+    /// Invalida el caché de `audio.list_sessions` tras cerrar una grabación y publica un
+    /// `WarningEvent { code: "AUDIO_HEALTH" }` si la sesión de audio dejó incidencias.
+    fn publicar_salud_audio_post_grabacion(&mut self) {
+        self.audio_sessions_cache = None;
+        let salud = self.audio.salud_captura().resumen();
+        if !salud.hay_incidencias() {
+            return;
+        }
+        let mensaje = salud.warnings.first().map_or_else(
+            || {
+                "La última sesión de audio terminó con incidencias; revisá la configuración de sonido de Windows.".to_owned()
+            },
+            |aviso| aviso.message.clone(),
+        );
+        self.emitir_evento(
+            IpcEventName::Warning,
+            &WarningEvent {
+                code: "AUDIO_HEALTH".to_owned(),
+                message: mensaje,
+            },
+        );
     }
 
     fn sincronizar_hud_estado(&self, privacy_paused: bool) {
@@ -1758,6 +1781,7 @@ impl DaemonContext {
             hud_ok,
             replay_ring_ok,
             last_error: self.salud.ultimo_error(),
+            audio_health: guard.audio.salud_captura().resumen(),
         }
     }
 
@@ -1830,21 +1854,21 @@ impl DaemonContext {
     ) -> Result<SaveReplayResult, MambaError> {
         let inicio_dump = Instant::now();
 
-        let (snapshot, config_snap, audio_tracks, game_name, profile_id) = {
+        let (plan, config_snap, audio_tracks, game_name, profile_id) = {
             let mut guard = self.bloquear()?;
             guard.fsm.comenzar_guardado_replay()?;
             let privacy = self.privacy_paused.load(Ordering::Acquire);
             guard.sincronizar_hud_estado(privacy);
 
-            let snap_res = match &guard.replay_ring {
-                Some(ring) => ring.snapshot_for_dump(params.duration_sec),
+            let plan_res = match &guard.replay_ring {
+                Some(ring) => ring.planificar_dump(params.duration_sec),
                 None => Err(MambaError::Replay {
                     detalle: "el motor de Instant Replay no está armado".to_owned(),
                 }),
             };
 
-            let snapshot = match snap_res {
-                Ok(s) => s,
+            let plan = match plan_res {
+                Ok(p) => p,
                 Err(err) => {
                     let _ = guard.fsm.completar_guardado_replay();
                     guard.sincronizar_hud_estado(privacy);
@@ -1866,7 +1890,7 @@ impl DaemonContext {
                 .unwrap_or_else(|| "InstantReplay".to_owned());
 
             (
-                snapshot,
+                plan,
                 guard.config.clone(),
                 audio_tracks,
                 game_name,
@@ -1879,9 +1903,8 @@ impl DaemonContext {
         let file_name = format!("Mamba_Replay_{}_{stamp}.mp4", sanitizar_nombre(&game_name));
         let file_path = out_dir.join(file_name);
 
-        // Volcado directo sin recodificar fuera del mutex de control (< 100 ms)
-        let mux_res =
-            volcar_replay_snapshot_a_fmp4(&file_path, &config_snap, audio_tracks, &snapshot);
+        // Volcado en streaming GOP por GOP fuera del mutex de control (cero snapshot completo).
+        let mux_res = volcar_replay_plan_a_fmp4(&file_path, &config_snap, audio_tracks, &plan);
 
         let dump_elapsed_ms = u64::try_from(inicio_dump.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1928,7 +1951,8 @@ impl DaemonContext {
             })?;
 
             let mut bookmarks_attached = 0u32;
-            for bm in &snapshot.bookmarks {
+            let (capitulos_plan, _, _) = plan.capitulos_iniciales();
+            for bm in &capitulos_plan {
                 BookmarkRepository::new(db.conexion()).agregar(
                     clip_id,
                     bm.timestamp_ms,
@@ -2162,6 +2186,7 @@ impl DaemonContext {
                 fivem_mode: guard.audio.fivem_mode(),
                 vu_sink,
                 resolver: guard.audio.clonar_resolver(),
+                audio_health: guard.audio.salud_captura(),
                 audio_handle: Arc::new(Mutex::new(None)),
             };
 
@@ -2215,6 +2240,7 @@ impl DaemonContext {
         guard.last_dropped_frames = 0;
         guard.active_recording_bookmarks = prepended_bookmarks;
         guard.recording = Some(session);
+        guard.audio_sessions_cache = None;
 
         let privacy = self.privacy_paused.load(Ordering::Acquire);
         guard.sincronizar_hud_estado(privacy);
@@ -2258,12 +2284,14 @@ impl DaemonContext {
             Err(err) => {
                 // BUG-A3-027: sincronizar HUD/estado antes de propagar el error.
                 let privacy = self.privacy_paused.load(Ordering::Acquire);
+                guard.publicar_salud_audio_post_grabacion();
                 guard.sincronizar_hud_estado(privacy);
                 guard.emitir_estado();
                 return Err(err);
             }
         };
         guard.last_dropped_frames = finished.stats.dropped_frames;
+        guard.publicar_salud_audio_post_grabacion();
 
         let file_path_str = finished.info.file_path.to_string_lossy().into_owned();
         let clip_id = {
@@ -3035,6 +3063,100 @@ mod tests {
             params: json!({ "dry_run": true }),
         };
         assert!(ctx.manejar_solicitud(req_sim).ok);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn salud_audio_se_propaga_a_audio_list_sessions_y_daemon_status() {
+        let (ctx, base) = match contexto_temporal("salud_audio") {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("no se pudo crear contexto temporal: {err}");
+                return;
+            }
+        };
+        // Enumerador fake para no depender de WASAPI/COM en el test.
+        let preparado = {
+            match ctx.interno.lock() {
+                Ok(mut guard) => {
+                    guard.audio.establecer_enumerador(Box::new(
+                        mamba_audio::FakeAudioSessionEnumerator::default(),
+                    ));
+                    Some(guard.audio.salud_captura())
+                }
+                Err(_) => None,
+            }
+        };
+        let Some(salud) = preparado else {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        };
+        salud.iniciar_sesion();
+        salud.publicar(true, true, 2, 0, 1);
+        salud.finalizar_sesion();
+
+        let resp = ctx.manejar_solicitud(IpcRequest {
+            id: 1,
+            method: IpcMethod::AudioListSessions,
+            params: json!({}),
+        });
+        assert!(resp.ok, "audio.list_sessions falló: {:?}", resp.error);
+        let sesiones = resp
+            .result
+            .clone()
+            .and_then(|valor| {
+                serde_json::from_value::<mamba_common::ipc::ListAudioSessionsResult>(valor).ok()
+            })
+            .unwrap_or_else(|| mamba_common::ipc::ListAudioSessionsResult {
+                sessions: Vec::new(),
+                fivem_mode: FivemAudioMode::ProSplit,
+                process_loopback_supported: false,
+                channels: Vec::new(),
+                warnings: Vec::new(),
+                health: mamba_common::ipc::AudioCaptureHealth::default(),
+            });
+        assert!(sesiones.health.device_invalidated);
+        assert!(sesiones.health.exclusive_conflict);
+        assert_eq!(sesiones.health.capture_errors, 2);
+        assert_eq!(sesiones.health.discontinuities, 1);
+        assert!(sesiones.health.warnings.len() >= 3);
+        assert!(sesiones.health.hay_incidencias());
+        assert!(
+            sesiones
+                .warnings
+                .iter()
+                .any(|w| w.contains("Última sesión de audio"))
+        );
+
+        let resp_status = ctx.manejar_solicitud(IpcRequest {
+            id: 2,
+            method: IpcMethod::DaemonStatus,
+            params: json!({}),
+        });
+        assert!(
+            resp_status.ok,
+            "daemon.status falló: {:?}",
+            resp_status.error
+        );
+        let status = resp_status
+            .result
+            .clone()
+            .and_then(|valor| serde_json::from_value::<DaemonStatus>(valor).ok());
+        assert!(status.is_some());
+        if let Some(status) = status {
+            assert!(status.audio_health.device_invalidated);
+            assert!(status.audio_health.exclusive_conflict);
+            assert_eq!(status.audio_health.capture_errors, 2);
+            assert!(status.audio_health.hay_incidencias());
+            assert!(
+                status
+                    .audio_health
+                    .warnings
+                    .iter()
+                    .all(|w| w.message.starts_with("Última sesión de audio: "))
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

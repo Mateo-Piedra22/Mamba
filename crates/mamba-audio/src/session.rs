@@ -5,7 +5,7 @@
 //! topología separado: el hilo de audio solo recibe instantáneas inmutables y aplica
 //! attach/detach sobre el mezclador sin syscalls ni reglas en su ruta de tiempo real.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender, TryRecvError};
@@ -16,7 +16,9 @@ use mamba_common::audio::{
     AudioCaptureMode, AudioChannelConfig, AudioCodec, AudioDspConfig, AudioTrackConfig,
 };
 use mamba_common::error::MambaError;
-use mamba_common::ipc::FivemAudioMode;
+use mamba_common::ipc::{
+    AudioCaptureHealth, AudioCaptureWarning, AudioHealthWarningCode, FivemAudioMode,
+};
 use mamba_common::types::{Decibels, Hns, Pid};
 use tracing::{debug, warn};
 
@@ -73,6 +75,152 @@ pub struct AudioSessionStats {
     pub frames_dropped: u64,
     /// Paquetes WASAPI con discontinuidad temporal.
     pub discontinuities: u64,
+}
+
+/// Registro lock-free de salud de captura compartido entre la sesión activa y el IPC del daemon.
+///
+/// El hot path de 10 ms sólo escribe atómicos ([`Self::publicar`]): no hay locks ni alocaciones.
+/// Los avisos legibles en `es-AR` con acción sugerida se materializan recién en [`Self::resumen`],
+/// cuando la UI consulta `audio.list_sessions` o `daemon.status`.
+#[derive(Debug, Default)]
+pub struct AudioHealthRegistry {
+    sesion_activa: AtomicBool,
+    sesion_fallida: AtomicBool,
+    dispositivo_invalidado: AtomicBool,
+    conflicto_exclusivo: AtomicBool,
+    errores_captura: AtomicU64,
+    frames_descartados: AtomicU64,
+    discontinuidades: AtomicU64,
+}
+
+impl AudioHealthRegistry {
+    /// Crea un registro en reposo y sin incidencias.
+    #[must_use]
+    pub fn nuevo() -> Self {
+        Self::default()
+    }
+
+    /// Marca el comienzo de una sesión de audio y limpia las incidencias de la sesión anterior.
+    pub fn iniciar_sesion(&self) {
+        self.dispositivo_invalidado.store(false, Ordering::Release);
+        self.conflicto_exclusivo.store(false, Ordering::Release);
+        self.errores_captura.store(0, Ordering::Release);
+        self.frames_descartados.store(0, Ordering::Release);
+        self.discontinuidades.store(0, Ordering::Release);
+        self.sesion_fallida.store(false, Ordering::Release);
+        self.sesion_activa.store(true, Ordering::Release);
+    }
+
+    /// Publica la salud agregada de los capturadores activos (hot path de 10 ms, sólo atómicos).
+    pub fn publicar(
+        &self,
+        dispositivo_invalidado: bool,
+        conflicto_exclusivo: bool,
+        errores_captura: u64,
+        frames_descartados: u64,
+        discontinuidades: u64,
+    ) {
+        self.dispositivo_invalidado
+            .store(dispositivo_invalidado, Ordering::Release);
+        self.conflicto_exclusivo
+            .store(conflicto_exclusivo, Ordering::Release);
+        self.errores_captura
+            .store(errores_captura, Ordering::Release);
+        self.frames_descartados
+            .store(frames_descartados, Ordering::Release);
+        self.discontinuidades
+            .store(discontinuidades, Ordering::Release);
+    }
+
+    /// Marca el cierre ordenado de la sesión conservando las incidencias para el resumen posterior.
+    pub fn finalizar_sesion(&self) {
+        self.sesion_activa.store(false, Ordering::Release);
+    }
+
+    /// Marca que la sesión no pudo iniciar (encoders, capturadores o timeout de handshake).
+    pub fn marcar_sesion_fallida(&self) {
+        self.sesion_fallida.store(true, Ordering::Release);
+        self.sesion_activa.store(false, Ordering::Release);
+    }
+
+    /// Construye la instantánea pública de salud con avisos accionables en `es-AR`.
+    #[must_use]
+    pub fn resumen(&self) -> AudioCaptureHealth {
+        let session_active = self.sesion_activa.load(Ordering::Acquire);
+        let session_failed = self.sesion_fallida.load(Ordering::Acquire);
+        let device_invalidated = self.dispositivo_invalidado.load(Ordering::Acquire);
+        let exclusive_conflict = self.conflicto_exclusivo.load(Ordering::Acquire);
+        let capture_errors = self.errores_captura.load(Ordering::Acquire);
+        let frames_dropped = self.frames_descartados.load(Ordering::Acquire);
+        let discontinuities = self.discontinuidades.load(Ordering::Acquire);
+
+        // Si la sesión ya cerró, los avisos se muestran como diagnóstico de la última sesión.
+        let prefijo = if session_active {
+            ""
+        } else {
+            "Última sesión de audio: "
+        };
+        let mut warnings = Vec::new();
+        if device_invalidated {
+            warnings.push(AudioCaptureWarning {
+                code: AudioHealthWarningCode::DeviceInvalidated,
+                message: format!(
+                    "{prefijo}se cambió el dispositivo de audio durante la captura y WASAPI reinicializó el flujo; si dejás de escuchar el juego, elegí de nuevo la salida predeterminada en Windows o reiniciá la grabación."
+                ),
+            });
+        }
+        if exclusive_conflict {
+            warnings.push(AudioCaptureWarning {
+                code: AudioHealthWarningCode::ExclusiveConflict,
+                message: format!(
+                    "{prefijo}otra aplicación está usando el dispositivo en Modo Exclusivo; cerrala o desactivá \"Permitir aplicaciones en modo exclusivo\" en las propiedades de sonido del dispositivo."
+                ),
+            });
+        }
+        if capture_errors > 0 {
+            warnings.push(AudioCaptureWarning {
+                code: AudioHealthWarningCode::CaptureErrors,
+                message: format!(
+                    "{prefijo}se registraron {capture_errors} errores transitorios de captura WASAPI; si el audio se corta, revisá que el dispositivo de salida siga conectado y reiniciá la grabación."
+                ),
+            });
+        }
+        if frames_dropped > 0 {
+            warnings.push(AudioCaptureWarning {
+                code: AudioHealthWarningCode::FramesDropped,
+                message: format!(
+                    "{prefijo}se descartaron {frames_dropped} frames de audio por saturación del búfer; cerrá aplicaciones que estén consumiendo mucha CPU para evitar cortes."
+                ),
+            });
+        }
+        if discontinuities > 0 {
+            warnings.push(AudioCaptureWarning {
+                code: AudioHealthWarningCode::Discontinuities,
+                message: format!(
+                    "{prefijo}se detectaron {discontinuities} discontinuidades en el flujo de audio; revisá el dispositivo de salida predeterminado o reiniciá la grabación para descartar glitches."
+                ),
+            });
+        }
+        if session_failed {
+            warnings.push(AudioCaptureWarning {
+                code: AudioHealthWarningCode::SessionStartFailed,
+                message: format!(
+                    "{prefijo}no se pudo iniciar la captura de audio (encoders o dispositivos no disponibles); verificá el dispositivo de sonido y volvé a intentar la grabación."
+                ),
+            });
+        }
+
+        AudioCaptureHealth {
+            session_active,
+            session_failed,
+            device_invalidated,
+            exclusive_conflict,
+            capture_errors,
+            frames_dropped,
+            discontinuities,
+            warnings,
+        }
+    }
 }
 
 /// Comandos enviados desde IPC/engine al hilo de audio sin bloquear el hot path.
@@ -166,12 +314,15 @@ impl ActiveAudioRecording {
         base_pts_hns: Hns,
         vu_sink: Option<Arc<dyn VuSharedSink>>,
         resolver: Arc<ProcessFamilyResolver>,
+        salud_captura: Arc<AudioHealthRegistry>,
         on_packet: AudioPacketCallback,
     ) -> Result<(Self, Vec<AudioTrackConfig>, AudioSessionHandle), MambaError> {
+        salud_captura.iniciar_sesion();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
         let modo_fivem = Arc::new(AtomicU8::new(modo_a_u8(fivem_mode)));
         let modo_worker = Arc::clone(&modo_fivem);
+        let salud_worker = Arc::clone(&salud_captura);
 
         let reloj: Arc<dyn RelojAudio> = Arc::new(AudioClock::nuevo()?);
         let inicio_llamada = reloj.ahora_hns();
@@ -236,6 +387,7 @@ impl ActiveAudioRecording {
                     base_pts_hns,
                     vu_sink,
                     resolver,
+                    salud_worker,
                     topo_rx,
                     cmd_rx,
                     topologia_signals,
@@ -254,6 +406,7 @@ impl ActiveAudioRecording {
                     base_pts_hns,
                     vu_sink,
                     resolver,
+                    salud_worker,
                     cmd_rx,
                     &stop_worker,
                     &mut on_packet,
@@ -283,6 +436,7 @@ impl ActiveAudioRecording {
                 handle,
             )),
             Ok(Err(err)) => {
+                salud_captura.marcar_sesion_fallida();
                 stop_flag.store(true, Ordering::Release);
                 if let Err(panic) = worker.join() {
                     warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
@@ -299,6 +453,7 @@ impl ActiveAudioRecording {
                 Err(err)
             }
             Err(_) => {
+                salud_captura.marcar_sesion_fallida();
                 stop_flag.store(true, Ordering::Release);
                 if let Err(panic) = worker.join() {
                     warn!(error = ?panic, "El hilo de la sesión de audio terminó con pánico");
@@ -781,6 +936,7 @@ fn ejecutar_hilo_mezcla_y_encoding(
     base_pts_hns: Hns,
     vu_sink: Option<Arc<dyn VuSharedSink>>,
     _resolver: Arc<ProcessFamilyResolver>,
+    salud: Arc<AudioHealthRegistry>,
     topo_rx: mpsc::Receiver<InstantaneaTopologia>,
     cmd_rx: mpsc::Receiver<ComandoSesion>,
     topology_signals: Option<Arc<AudioTopologySignals>>,
@@ -805,6 +961,7 @@ fn ejecutar_hilo_mezcla_y_encoding(
                 let _ = init_tx.send(Err(MambaError::Audio {
                     detalle: err.to_string(),
                 }));
+                salud.marcar_sesion_fallida();
                 return Err(err);
             }
         }
@@ -981,9 +1138,23 @@ fn ejecutar_hilo_mezcla_y_encoding(
         }
 
         actualizar_salud_capturas(&capturas, &mut stats);
+        salud.publicar(
+            stats.device_invalidated,
+            stats.exclusive_conflict,
+            stats.capture_errors,
+            stats.frames_dropped,
+            stats.discontinuities,
+        );
     }
 
     actualizar_salud_capturas(&capturas, &mut stats);
+    salud.publicar(
+        stats.device_invalidated,
+        stats.exclusive_conflict,
+        stats.capture_errors,
+        stats.frames_dropped,
+        stats.discontinuities,
+    );
     for cap in capturas.drain(..) {
         cap.handle.detener();
     }
@@ -999,6 +1170,7 @@ fn ejecutar_hilo_mezcla_y_encoding(
         }
     }
 
+    salud.finalizar_sesion();
     Ok(stats)
 }
 
@@ -1037,6 +1209,7 @@ fn ejecutar_hilo_mezcla_sin_windows(
     base_pts_hns: Hns,
     vu_sink: Option<Arc<dyn VuSharedSink>>,
     _resolver: Arc<ProcessFamilyResolver>,
+    salud: Arc<AudioHealthRegistry>,
     _cmd_rx: mpsc::Receiver<ComandoSesion>,
     stop_flag: &AtomicBool,
     on_packet: &mut AudioPacketCallback,
@@ -1055,6 +1228,7 @@ fn ejecutar_hilo_mezcla_sin_windows(
                 let _ = init_tx.send(Err(MambaError::Audio {
                     detalle: err.to_string(),
                 }));
+                salud.marcar_sesion_fallida();
                 return Err(err);
             }
         }
@@ -1107,6 +1281,7 @@ fn ejecutar_hilo_mezcla_sin_windows(
             }
         }
     }
+    salud.finalizar_sesion();
     Ok(stats)
 }
 
@@ -1183,5 +1358,70 @@ mod tests {
             u8_a_modo(modo_a_u8(FivemAudioMode::ProSplit)),
             FivemAudioMode::ProSplit
         );
+    }
+
+    #[test]
+    fn registro_salud_publica_resumen_sano_y_con_incidencias() {
+        let registro = AudioHealthRegistry::nuevo();
+        assert!(!registro.resumen().hay_incidencias());
+
+        registro.iniciar_sesion();
+        let activo = registro.resumen();
+        assert!(activo.session_active);
+        assert!(!activo.hay_incidencias());
+        assert!(activo.warnings.is_empty());
+
+        registro.publicar(true, true, 3, 5, 2);
+        let con_incidencias = registro.resumen();
+        assert!(con_incidencias.session_active);
+        assert!(con_incidencias.device_invalidated);
+        assert!(con_incidencias.exclusive_conflict);
+        assert_eq!(con_incidencias.capture_errors, 3);
+        assert_eq!(con_incidencias.frames_dropped, 5);
+        assert_eq!(con_incidencias.discontinuities, 2);
+        assert_eq!(con_incidencias.warnings.len(), 5);
+        assert!(con_incidencias.hay_incidencias());
+        assert!(
+            con_incidencias
+                .warnings
+                .iter()
+                .all(|w| !w.message.starts_with("Última sesión de audio: "))
+        );
+        assert!(con_incidencias.warnings.iter().any(|w| {
+            w.code == AudioHealthWarningCode::ExclusiveConflict
+                && w.message.contains("Modo Exclusivo")
+        }));
+
+        registro.finalizar_sesion();
+        let cerrado = registro.resumen();
+        assert!(!cerrado.session_active);
+        assert_eq!(cerrado.warnings.len(), 5);
+        assert!(
+            cerrado
+                .warnings
+                .iter()
+                .all(|w| w.message.starts_with("Última sesión de audio: "))
+        );
+    }
+
+    #[test]
+    fn sesion_fallida_expone_aviso_y_se_resetea_al_iniciar() {
+        let registro = AudioHealthRegistry::nuevo();
+        registro.iniciar_sesion();
+        registro.marcar_sesion_fallida();
+        let fallida = registro.resumen();
+        assert!(fallida.session_failed);
+        assert!(!fallida.session_active);
+        assert!(fallida.warnings.iter().any(|w| {
+            w.code == AudioHealthWarningCode::SessionStartFailed
+                && w.message.starts_with("Última sesión de audio: ")
+        }));
+
+        registro.iniciar_sesion();
+        let nueva = registro.resumen();
+        assert!(nueva.session_active);
+        assert!(!nueva.session_failed);
+        assert!(nueva.warnings.is_empty());
+        assert!(!nueva.hay_incidencias());
     }
 }

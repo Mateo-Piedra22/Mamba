@@ -102,20 +102,71 @@ function main() {
 
   const rustMethods = extraerBloqueRust(rustSource, "IpcMethod");
   const rustEvents = extraerBloqueRust(rustSource, "IpcEventName");
+  const rustAudioHealthCodes = extraerBloqueRust(rustSource, "AudioHealthWarningCode");
   const tsMethods = extraerArrayTs(tsSource, "IPC_METHODS");
   const tsEvents = extraerArrayTs(tsSource, "IPC_EVENTS");
+  const tsAudioHealthCodes = extraerArrayTs(tsSource, "AUDIO_HEALTH_WARNING_CODES");
 
   const fixtureMethods = Array.isArray(fixture?.ipc?.methods) ? fixture.ipc.methods : [];
   const fixtureEvents = Array.isArray(fixture?.ipc?.events) ? fixture.ipc.events : [];
+  const fixtureAudioHealthCodes = Array.isArray(fixture?.audio_health?.warning_codes)
+    ? fixture.audio_health.warning_codes
+    : [];
 
   if (rustMethods.length === 0 || rustEvents.length === 0) {
     errores.push("No se pudieron extraer métodos o eventos IPC desde Rust.");
+  }
+  if (rustAudioHealthCodes.length === 0) {
+    errores.push("No se pudieron extraer los códigos de AudioHealthWarningCode desde Rust.");
   }
 
   compararConjuntos("Métodos IPC", "Rust (mamba-common)", rustMethods, "TypeScript (mamba-ui)", tsMethods, errores);
   compararConjuntos("Métodos IPC", "Rust (mamba-common)", rustMethods, "fixtures/vectores_paridad.json", fixtureMethods, errores);
   compararConjuntos("Eventos IPC", "Rust (mamba-common)", rustEvents, "TypeScript (mamba-ui)", tsEvents, errores);
   compararConjuntos("Eventos IPC", "Rust (mamba-common)", rustEvents, "fixtures/vectores_paridad.json", fixtureEvents, errores);
+  compararConjuntos(
+    "Códigos de salud de audio",
+    "Rust (AudioHealthWarningCode)",
+    rustAudioHealthCodes,
+    "TypeScript (AUDIO_HEALTH_WARNING_CODES)",
+    tsAudioHealthCodes,
+    errores,
+  );
+  compararConjuntos(
+    "Códigos de salud de audio",
+    "Rust (AudioHealthWarningCode)",
+    rustAudioHealthCodes,
+    "fixtures/vectores_paridad.json (audio_health.warning_codes)",
+    fixtureAudioHealthCodes,
+    errores,
+  );
+
+  if (!rustSource.includes("pub enum AudioHealthWarningCode")) {
+    errores.push("[IPC Tipado] Falta 'pub enum AudioHealthWarningCode' en crates/mamba-common/src/ipc.rs");
+  }
+  if (!tsSource.includes("export type AudioHealthWarningCode")) {
+    errores.push("[IPC Tipado] Falta 'export type AudioHealthWarningCode' en apps/mamba-ui/src/lib/ipc.ts");
+  }
+
+  const presupuestosAudio = fixture?.audio_health?.presupuestos;
+  if (
+    typeof presupuestosAudio?.list_sessions_ms !== "number" ||
+    presupuestosAudio.list_sessions_ms <= 0 ||
+    presupuestosAudio.list_sessions_ms !== 50
+  ) {
+    errores.push(
+      "fixtures/vectores_paridad.json debe declarar audio_health.presupuestos.list_sessions_ms = 50.",
+    );
+  }
+  if (
+    typeof presupuestosAudio?.sesiones_simultaneas !== "number" ||
+    presupuestosAudio.sesiones_simultaneas <= 0 ||
+    presupuestosAudio.sesiones_simultaneas !== 10
+  ) {
+    errores.push(
+      "fixtures/vectores_paridad.json debe declarar audio_health.presupuestos.sesiones_simultaneas = 10.",
+    );
+  }
 
   if (!Array.isArray(fixture?.costos?.gb_por_hora) || fixture.costos.gb_por_hora.length === 0) {
     errores.push("fixtures/vectores_paridad.json no contiene vectores de 'costos.gb_por_hora'.");
@@ -130,6 +181,8 @@ function main() {
   // Verificar presencia de contratos tipados de audio (M2), replay/watcher (M3) y Studio (M4)
   const tiposRequeridos = [
     "ListAudioSessionsResult",
+    "AudioCaptureWarning",
+    "AudioCaptureHealth",
     "SetAudioChannelParams",
     "SetAudioChannelResult",
     "SetFivemModeParams",
